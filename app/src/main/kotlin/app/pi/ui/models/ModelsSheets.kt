@@ -1065,8 +1065,7 @@ private data class ParsedModelsJson(
     val root: JsonObject?,
     val providers: JsonObject?,
     val hasComments: Boolean,
-    val modelIds: List<String>,
-    val missingMetaCount: Int,
+    val modelCount: Int,
     val error: String?,
 )
 
@@ -1097,8 +1096,6 @@ internal fun ModelsJsonImportSheet(
         mutableStateOf(existingProviders.isNotEmpty() && corruptError == null && initialText.isEmpty())
     }
     var saving by remember { mutableStateOf(false) }
-    var enriching by remember { mutableStateOf(false) }
-    var infoNotice by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1109,7 +1106,6 @@ internal fun ModelsJsonImportSheet(
                 error = tr("所选文件为空", "Selected file is empty")
             } else {
                 error = null
-                infoNotice = null
                 text = content
                 if (existingProviders.isNotEmpty() && corruptError == null) mergeExisting = true
             }
@@ -1121,7 +1117,7 @@ internal fun ModelsJsonImportSheet(
     val parsed = remember(text) {
         val raw = text.trim()
         if (raw.isEmpty()) {
-            ParsedModelsJson(null, null, false, emptyList(), 0, null)
+            ParsedModelsJson(null, null, false, 0, null)
         } else {
             val stripped = PiJsonComments.strip(raw)
             val hasComments = stripped != raw
@@ -1131,7 +1127,6 @@ internal fun ModelsJsonImportSheet(
                         null,
                         null,
                         hasComments,
-                        emptyList(),
                         0,
                         tr("根元素必须是 JSON 对象", "Root must be a JSON object"),
                     )
@@ -1140,29 +1135,18 @@ internal fun ModelsJsonImportSheet(
                         null,
                         null,
                         hasComments,
-                        emptyList(),
                         0,
                         tr("缺少 providers 对象（官方 models.json 格式：{ \"providers\": { … } }）", "Missing \"providers\" object (official models.json format: { \"providers\": { … } })"),
                     )
-                val ids = ArrayList<String>()
-                var missingMeta = 0
+                var modelCount = 0
                 for ((_, pVal) in providers) {
                     val pObj = pVal as? JsonObject ?: continue
                     val arr = pObj["models"] as? JsonArray ?: continue
-                    for (item in arr) {
-                        val mObj = item as? JsonObject ?: continue
-                        val id = (mObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
-                        if (id.isNotEmpty()) {
-                            ids += id
-                            val hasInput = mObj["input"] is JsonArray
-                            val hasCtx = mObj["contextWindow"] != null
-                            if (!hasInput || !hasCtx) missingMeta++
-                        }
-                    }
+                    modelCount += arr.count { it is JsonObject }
                 }
-                ParsedModelsJson(el, providers, hasComments, ids.distinct(), missingMeta, null)
+                ParsedModelsJson(el, providers, hasComments, modelCount, null)
             }.getOrElse {
-                ParsedModelsJson(null, null, hasComments, emptyList(), 0, tr("JSON 语法有误", "Invalid JSON syntax"))
+                ParsedModelsJson(null, null, hasComments, 0, tr("JSON 语法有误", "Invalid JSON syntax"))
             }
         }
     }
@@ -1187,8 +1171,8 @@ internal fun ModelsJsonImportSheet(
                 )
                 Text(
                     tr(
-                        "遵循官方 ~/.pi/agent/models.json（支持 JSONC 注释），保存时由 Pi SDK 实时校验并热同步当前会话。",
-                        "Follows official ~/.pi/agent/models.json (JSONC comments supported), validated by Pi SDK with live session sync.",
+                        "遵循官方 ~/.pi/agent/models.json（支持 JSONC 注释），保存时由 Pi SDK 实时校验并生效。",
+                        "Follows official ~/.pi/agent/models.json (JSONC comments supported), validated live by Pi SDK.",
                     ),
                     style = PiTheme.text.meta,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1224,7 +1208,6 @@ internal fun ModelsJsonImportSheet(
                         if (pasted.isNotBlank()) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             error = null
-                            infoNotice = null
                             text = pasted
                         }
                     },
@@ -1246,78 +1229,12 @@ internal fun ModelsJsonImportSheet(
                         }
                     },
                 )
-                FormActionChip(
-                    label = if (enriching) tr("补全中…", "Enriching…") else tr("补全能力", "Auto-Fill"),
-                    icon = PiIcons.Magic,
-                    accent = parsed.missingMetaCount > 0,
-                    loading = enriching,
-                    enabled = !enriching && !saving && parsed.root != null && parsed.modelIds.isNotEmpty(),
-                    onClick = {
-                        val h = host() ?: run {
-                            error = tr("引擎没在运行。", "Engine is not running.")
-                            return@FormActionChip
-                        }
-                        val rootObj = parsed.root ?: return@FormActionChip
-                        scope.launch {
-                            enriching = true
-                            error = null
-                            infoNotice = null
-                            runCatching {
-                                val matches = h.advanced.matchCatalogModels(parsed.modelIds)
-                                val refs = matches.associate { m ->
-                                    m.id to ProviderForm.fromProbedModel(
-                                        id = m.id,
-                                        name = m.name,
-                                        contextWindow = m.contextWindow,
-                                        maxTokens = m.maxTokens,
-                                        reasoning = m.reasoning,
-                                        acceptsImages = m.acceptsImages,
-                                        thinkingLevelMap = m.thinkingLevelMap,
-                                        costInput = m.cost?.input,
-                                        costOutput = m.cost?.output,
-                                        costCacheRead = m.cost?.cacheRead,
-                                        costCacheWrite = m.cost?.cacheWrite,
-                                        costImageOutput = m.cost?.imageOutput,
-                                        inputLimits = m.inputLimits,
-                                    )
-                                }
-                                ProviderForm.enrichModelsConfigJson(rootObj, refs)
-                            }.onSuccess { (enrichedRoot, enrichedCount) ->
-                                enriching = false
-                                if (enrichedCount > 0) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    text = prettyModelsJson.encodeToString(JsonObject.serializer(), enrichedRoot)
-                                    infoNotice = tr(
-                                        "已按 Pi 内置目录为 $enrichedCount 个模型补全缺失能力（视觉 / 推理 / 上下文 / 价格），保留了你已填写的全部字段。",
-                                        "Enriched $enrichedCount model(s) from Pi's built-in catalog without overwriting your existing fields.",
-                                    )
-                                } else {
-                                    infoNotice = tr(
-                                        "未发现可从内置目录补充的新字段（已有配置完整，或模型不在内置目录中）。",
-                                        "No additional built-in metadata to fill (models are already complete or not in the built-in catalog).",
-                                    )
-                                }
-                            }.onFailure { err ->
-                                enriching = false
-                                error = err.message ?: tr("补全失败", "Auto-fill failed")
-                            }
-                        }
-                    },
-                )
             }
             if (existingProviders.isNotEmpty() && corruptError == null) {
                 McpSegmentedTrack(
                     options = listOf(tr("合并到现有配置", "Merge with Existing"), tr("整份覆盖", "Replace Entire File")),
                     selectedIndex = if (mergeExisting) 0 else 1,
                     onSelect = { idx -> mergeExisting = idx == 0 },
-                )
-            }
-            infoNotice?.let { msg ->
-                FormBanner(
-                    text = msg,
-                    tone = palette.success,
-                    icon = PiIcons.CheckCircle,
-                    onDismiss = { infoNotice = null },
                 )
             }
             PiEditorField(
@@ -1360,8 +1277,8 @@ internal fun ModelsJsonImportSheet(
                             Text(
                                 buildString {
                                     append(tr("检测到 ${detectedProviders.size} 个供应商", "Detected ${detectedProviders.size} provider(s)"))
-                                    if (parsed.modelIds.isNotEmpty()) {
-                                        append(tr(" · ${parsed.modelIds.size} 个模型", " · ${parsed.modelIds.size} model(s)"))
+                                    if (parsed.modelCount > 0) {
+                                        append(tr(" · ${parsed.modelCount} 个模型", " · ${parsed.modelCount} model(s)"))
                                     }
                                 },
                                 style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
@@ -1378,16 +1295,6 @@ internal fun ModelsJsonImportSheet(
                             detectedProviders.keys.forEach { key ->
                                 TagPill(key)
                             }
-                        }
-                        if (parsed.missingMetaCount > 0) {
-                            Text(
-                                tr(
-                                    "有 ${parsed.missingMetaCount} 个模型未声明视觉/上下文等字段，可点上方「补全能力」一键从 Pi 内置目录补齐。",
-                                    "${parsed.missingMetaCount} model(s) omit vision/context fields — tap \"Auto-Fill\" above to fill from Pi's catalog.",
-                                ),
-                                style = PiTheme.text.meta,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
                     }
                 }
@@ -1417,7 +1324,7 @@ internal fun ModelsJsonImportSheet(
                 )
                 PiPrimaryButton(
                     label = if (saving) tr("保存中…", "Saving…") else tr("校验并保存", "Validate & Save"),
-                    enabled = !saving && !enriching && detectedProviders != null && parseError == null,
+                    enabled = !saving && detectedProviders != null && parseError == null,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val h = host() ?: run {
@@ -1425,22 +1332,43 @@ internal fun ModelsJsonImportSheet(
                             return@PiPrimaryButton
                         }
                         val incoming = detectedProviders ?: return@PiPrimaryButton
-                        val finalProviders = if (mergeExisting && existingProviders.isNotEmpty()) {
-                            LinkedHashMap<String, JsonElement>(existingProviders).apply {
-                                incoming.forEach { (k, v) -> put(k, v) }
-                            }
-                        } else {
-                            incoming
-                        }
-                        val baseRoot = parsed.root ?: JsonObject(emptyMap())
-                        val payload = JsonObject(
-                            LinkedHashMap<String, JsonElement>(baseRoot).apply {
-                                put("providers", JsonObject(finalProviders))
-                            },
-                        )
                         scope.launch {
                             saving = true
                             error = null
+                            // 静默为本次导入 JSON 中未显式声明能力的已知模型补齐 Pi 内置目录能力（不覆盖任何显式字段）
+                            val enrichedIncoming = runCatching {
+                                val candidateIds = LinkedHashSet<String>()
+                                for ((_, pVal) in incoming) {
+                                    val arr = (pVal as? JsonObject)?.get("models") as? JsonArray ?: continue
+                                    for (item in arr) {
+                                        val mObj = item as? JsonObject ?: continue
+                                        val id = (mObj["id"] as? JsonPrimitive)?.content?.trim().orEmpty()
+                                        if (id.isNotEmpty()) candidateIds += id
+                                    }
+                                }
+                                if (candidateIds.isEmpty()) return@runCatching incoming
+                                val matched = h.advanced.matchCatalogModels(ids = candidateIds.toList())
+                                if (matched.isEmpty()) return@runCatching incoming
+                                val refs = matched.associate { it.id.trim() to probedToModelForm(it) }
+                                val (enrichedRoot, count) = ProviderForm.enrichModelsConfigJson(
+                                    JsonObject(mapOf("providers" to incoming)),
+                                    refs,
+                                )
+                                if (count > 0) (enrichedRoot["providers"] as? JsonObject) ?: incoming else incoming
+                            }.getOrDefault(incoming)
+                            val finalProviders = if (mergeExisting && existingProviders.isNotEmpty()) {
+                                LinkedHashMap<String, JsonElement>(existingProviders).apply {
+                                    enrichedIncoming.forEach { (k, v) -> put(k, v) }
+                                }
+                            } else {
+                                enrichedIncoming
+                            }
+                            val baseRoot = parsed.root ?: JsonObject(emptyMap())
+                            val payload = JsonObject(
+                                LinkedHashMap<String, JsonElement>(baseRoot).apply {
+                                    put("providers", JsonObject(finalProviders))
+                                },
+                            )
                             runCatching { h.advanced.setModelsConfig(payload) }
                                 .onSuccess {
                                     onSaved(

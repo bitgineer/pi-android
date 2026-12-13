@@ -640,8 +640,8 @@ data class ProviderForm(
         }
 
         /**
-         * 批量为整份 `models.json` 对象中所有供应商的 `models[]` 非破坏性补全缺失能力，
-         * 用于「导入 / 编辑 models.json」弹窗的一键智能补全。
+         * 批量为整份 `models.json` 对象中所有供应商的 `models[]` 非破坏性补全缺失能力：
+         * 仅填充原始 JSON 中未声明的字段，绝不覆盖用户显式写出的 `input` / `reasoning` 等配置。
          */
         fun enrichModelsConfigJson(
             root: JsonObject,
@@ -653,21 +653,53 @@ data class ProviderForm(
             val nextProviders = LinkedHashMap<String, JsonElement>(providers.size)
             for ((pid, pEl) in providers) {
                 val pObj = pEl as? JsonObject
-                if (pObj == null || pObj["models"] !is JsonArray) {
+                val rawModels = pObj?.get("models") as? JsonArray
+                if (pObj == null || rawModels == null) {
                     nextProviders[pid] = pEl
                     continue
+                }
+                val rawById = LinkedHashMap<String, JsonObject>(rawModels.size)
+                for (item in rawModels) {
+                    val mObj = item as? JsonObject ?: continue
+                    val id = str(mObj["id"]).trim()
+                    if (id.isNotEmpty() && id !in rawById) rawById[id] = mObj
                 }
                 val parsed = from(pid, pObj)
-                val res = enrichExistingModels(parsed.models, referencesById.values.toList())
-                if (res.enrichedModelCount == 0) {
+                var providerEnriched = 0
+                val updatedModels = parsed.models.map { cur ->
+                    val id = cur.id.trim()
+                    val ref = referencesById[id] ?: return@map cur
+                    val (enriched, delta) = enrichModel(cur, ref)
+                    if (delta == 0) return@map cur
+                    val raw = rawById[id]
+                    val keepInput = raw?.containsKey("input") == true
+                    val keepReasoning = raw?.containsKey("reasoning") == true
+                    val finalModel = enriched.copy(
+                        acceptsImages = if (keepInput) cur.acceptsImages else enriched.acceptsImages,
+                        reasoning = if (keepReasoning) cur.reasoning else enriched.reasoning,
+                        thinkingLevelMap = if (keepReasoning && !cur.reasoning) cur.thinkingLevelMap else enriched.thinkingLevelMap,
+                        extra = if (keepInput && !cur.acceptsImages && !cur.extra.containsKey("inputLimits")) {
+                            JsonObject(enriched.extra - "inputLimits")
+                        } else {
+                            enriched.extra
+                        },
+                    )
+                    if (finalModel != cur) {
+                        providerEnriched++
+                        finalModel
+                    } else {
+                        cur
+                    }
+                }
+                if (providerEnriched == 0) {
                     nextProviders[pid] = pEl
                     continue
                 }
-                val updatedForm = parsed.copy(models = res.models)
+                val updatedForm = parsed.copy(models = updatedModels)
                 val serialized = updatedForm.toJson()
                 if (serialized is Result.Ok) {
                     nextProviders[pid] = serialized.json
-                    totalEnrichedModels += res.enrichedModelCount
+                    totalEnrichedModels += providerEnriched
                 } else {
                     nextProviders[pid] = pEl
                 }

@@ -423,5 +423,28 @@ class ProviderFormTest {
         assertEquals(listOf("text", "image"), outModel["input"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals(limits, outModel["inputLimits"]!!.jsonObject)
         assertEquals("131072", outModel["contextWindow"]!!.jsonPrimitive.content)
+
+        // Explicit input/reasoning fields in raw JSON must NOT be overwritten
+        val explicitRoot = Json.parseToJsonElement(
+            """
+            {
+              "providers": {
+                "local-proxy": {
+                  "baseUrl": "http://127.0.0.1:7863/v1",
+                  "api": "openai-completions",
+                  "models": [
+                    { "id": "global:deepseek-v4.1-flash-sg", "input": ["text"], "reasoning": false }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val (explicitOut, explicitCount) = ProviderForm.enrichModelsConfigJson(explicitRoot, mapOf(ref.id to ref))
+        assertEquals(1, explicitCount)
+        val explicitModel = explicitOut["providers"]!!.jsonObject["local-proxy"]!!.jsonObject["models"]!!.jsonArray.first().jsonObject
+        assertTrue(explicitModel["input"] == null)
+        assertTrue(explicitModel["reasoning"] == null)
+        assertEquals("131072", explicitModel["contextWindow"]!!.jsonPrimitive.content)
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,7 @@ import app.pi.ui.settings.PiSettingsToggleRow
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 内置供应商参考信息与外层凭据状态（从已加载的 SDK 状态透传，避免表单误导）。 */
@@ -78,7 +80,7 @@ private sealed interface ModelEditTarget {
     data class Existing(val index: Int) : ModelEditTarget
 }
 
-private enum class ProbeFilter { All, OnlyNew, Enrichable, Vision, Reasoning }
+private enum class ProbeFilter { All, OnlyNew, Vision, Reasoning }
 
 private val CONTEXT_PRESETS = listOf(
     "32K" to "32768",
@@ -115,9 +117,8 @@ internal fun probedToModelForm(m: HostAdvanced.ProbedModel): ProviderForm.ModelF
 
 /**
  * 自定义供应商（`models.json`）表单：新增、编辑，以及覆盖内置供应商。
- * 字段严格对齐 Pi SDK `ProviderConfigSchema` / `ModelDefinitionSchema`：
- * `name` `baseUrl` `api` `apiKey` `authHeader` `headers` `compat` `models[]`（含视觉/多模态、推理档位、价格、单模型覆盖与 `inputLimits`），
- * 其余高级字段（`modelOverrides`、`oauth`、`samplingParams` 等）无损往返保留。
+ * 字段严格对齐 Pi SDK `ProviderConfigSchema` / `ModelDefinitionSchema`，
+ * 上游探测与内置目录能力自动对齐，无需手工「补全」操作。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -142,7 +143,6 @@ internal fun ProviderFormSheet(
     var modelSearch by remember(initial) { mutableStateOf("") }
     var providerCompatOpen by remember(initial) { mutableStateOf(initial.compat.hasUiFields) }
     var probing by remember(initial) { mutableStateOf(false) }
-    var enriching by remember(initial) { mutableStateOf(false) }
     var probeError by remember(initial) { mutableStateOf<String?>(null) }
     var probeNotice by remember(initial) { mutableStateOf<String?>(null) }
     var probeResult by remember(initial) { mutableStateOf<HostAdvanced.ProbeModelsResult?>(null) }
@@ -196,7 +196,7 @@ internal fun ProviderFormSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        tr("保存后热更新当前会话，无需重启或重选模型", "Hot-reloads the active session on save — no restart needed"),
+                        tr("写入 ~/.pi/agent/models.json，保存后即时生效", "Writes to ~/.pi/agent/models.json and applies immediately"),
                         style = PiTheme.text.meta,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -450,141 +450,94 @@ internal fun ProviderFormSheet(
                 }
             }
 
-            // ---- 4. 模型列表与能力补全 ----
+            // ---- 4. 模型列表 ----
             ModelsSectionLabel(
                 if (overriding && f.models.isEmpty()) tr("模型（可选：沿用内置目录）", "Models (optional: inherits built-in)")
                 else tr("模型（${f.models.size}）", "Models (${f.models.size})"),
-                subtitle = if (f.models.isNotEmpty()) {
-                    tr("轻点任意模型即可展开完整参数面板（支持视觉 / 推理 / 额度 / 价格）", "Tap any model to edit vision, reasoning, limits & pricing")
-                } else {
-                    null
+                trailing = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FormActionChip(
+                            label = if (probing) tr("拉取中…", "Fetching…") else tr("拉取模型", "Fetch"),
+                            icon = PiIcons.Refresh,
+                            accent = true,
+                            loading = probing,
+                            enabled = !probing && !saving,
+                            onClick = {
+                                probeError = null
+                                probeNotice = null
+                                val effectiveBaseUrl = f.baseUrl.trim().ifBlank { activeHint?.defaultBaseUrl.orEmpty().trim() }
+                                if (effectiveBaseUrl.isEmpty()) {
+                                    probeError = tr("请先在上方填写 Base URL，再点「拉取模型」。", "Enter a Base URL above before fetching models.")
+                                    return@FormActionChip
+                                }
+                                val parsedHeaders = ProviderForm.parseHeaders(f.headersText)
+                                if (parsedHeaders == null) {
+                                    probeError = tr("自定义请求头格式有误（需每行「名称: 值」），请修正后再拉取。", "Invalid custom headers (use one 'Name: Value' per line). Fix before fetching.")
+                                    return@FormActionChip
+                                }
+                                val h = host()
+                                if (h == null) {
+                                    probeError = tr("引擎没在运行。", "Engine is not running.")
+                                    return@FormActionChip
+                                }
+                                val effectiveApi = f.api.trim().ifBlank { activeHint?.defaultApi.orEmpty().trim() }
+                                probing = true
+                                scope.launch {
+                                    runCatching {
+                                        h.advanced.probeProviderModels(
+                                            baseUrl = effectiveBaseUrl,
+                                            api = effectiveApi.ifBlank { null },
+                                            apiKey = f.apiKey.trim().ifBlank { null },
+                                            authHeader = f.authHeader,
+                                            headers = parsedHeaders,
+                                            providerId = activeId.ifBlank { null },
+                                        )
+                                    }.onSuccess { result ->
+                                        probing = false
+                                        if (result.models.isEmpty()) {
+                                            probeNotice = tr(
+                                                "接口未返回可用模型（${result.endpoint}），可点「添加模型」手动录入。",
+                                                "Endpoint returned 0 models (${result.endpoint}). You can still add models manually.",
+                                            )
+                                        } else {
+                                            // 自动静默同步已有模型缺失的上游/内置能力（绝不覆盖用户已手填字段）
+                                            if (f.models.isNotEmpty()) {
+                                                val refs = result.models.map(::probedToModelForm)
+                                                val synced = ProviderForm.enrichExistingModels(f.models, refs)
+                                                if (synced.enrichedModelCount > 0) {
+                                                    f = f.copy(models = synced.models)
+                                                    probeNotice = tr(
+                                                        "已自动同步 ${synced.enrichedModelCount} 个已有模型的最新能力，记得点「保存配置」生效。",
+                                                        "Synced updated capabilities for ${synced.enrichedModelCount} existing model(s). Tap Save to apply.",
+                                                    )
+                                                }
+                                            }
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            probeResult = result
+                                        }
+                                    }.onFailure { err ->
+                                        probing = false
+                                        probeError = err.message?.takeIf { it.isNotBlank() }
+                                            ?: tr("拉取模型失败，可改用「添加模型」手动录入。", "Failed to fetch models. You can still add models manually.")
+                                    }
+                                }
+                            },
+                        )
+                        FormActionChip(
+                            label = tr("添加模型", "Add"),
+                            icon = PiIcons.Add,
+                            enabled = !saving,
+                            onClick = {
+                                probeNotice = null
+                                editingModel = ModelEditTarget.New
+                            },
+                        )
+                    }
                 },
             )
-
-            // 紧凑单排动作条：拉取模型 / 补全能力 / 添加模型（避免挤在段头右侧换行变形）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = PiSettingsMetrics.pageHorizontal),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FormActionChip(
-                    label = if (probing) tr("拉取中…", "Fetching…") else tr("拉取模型", "Fetch Models"),
-                    icon = PiIcons.Refresh,
-                    accent = true,
-                    loading = probing,
-                    enabled = !probing && !enriching && !saving,
-                    onClick = {
-                        probeError = null
-                        probeNotice = null
-                        val effectiveBaseUrl = f.baseUrl.trim().ifBlank { activeHint?.defaultBaseUrl.orEmpty().trim() }
-                        if (effectiveBaseUrl.isEmpty()) {
-                            probeError = tr("请先在上方填写 Base URL，再点「拉取模型」。", "Enter a Base URL above before fetching models.")
-                            return@FormActionChip
-                        }
-                        val parsedHeaders = ProviderForm.parseHeaders(f.headersText)
-                        if (parsedHeaders == null) {
-                            probeError = tr("自定义请求头格式有误（需每行「名称: 值」），请修正后再拉取。", "Invalid custom headers (use one 'Name: Value' per line). Fix before fetching.")
-                            return@FormActionChip
-                        }
-                        val h = host()
-                        if (h == null) {
-                            probeError = tr("引擎没在运行。", "Engine is not running.")
-                            return@FormActionChip
-                        }
-                        val effectiveApi = f.api.trim().ifBlank { activeHint?.defaultApi.orEmpty().trim() }
-                        probing = true
-                        scope.launch {
-                            runCatching {
-                                h.advanced.probeProviderModels(
-                                    baseUrl = effectiveBaseUrl,
-                                    api = effectiveApi.ifBlank { null },
-                                    apiKey = f.apiKey.trim().ifBlank { null },
-                                    authHeader = f.authHeader,
-                                    headers = parsedHeaders,
-                                    providerId = activeId.ifBlank { null },
-                                )
-                            }.onSuccess { result ->
-                                probing = false
-                                if (result.models.isEmpty()) {
-                                    probeNotice = tr(
-                                        "接口未返回可用模型（${result.endpoint}），可点「添加模型」手动录入。",
-                                        "Endpoint returned 0 models (${result.endpoint}). You can still add models manually.",
-                                    )
-                                } else {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    probeResult = result
-                                }
-                            }.onFailure { err ->
-                                probing = false
-                                probeError = err.message?.takeIf { it.isNotBlank() }
-                                    ?: tr("拉取模型失败，可改用「添加模型」手动录入。", "Failed to fetch models. You can still add models manually.")
-                            }
-                        }
-                    },
-                )
-                if (f.models.isNotEmpty()) {
-                    FormActionChip(
-                        label = if (enriching) tr("补全中…", "Enriching…") else tr("补全能力", "Auto-Fill Capabilities"),
-                        icon = PiIcons.Magic,
-                        loading = enriching,
-                        enabled = !probing && !enriching && !saving,
-                        onClick = {
-                            probeError = null
-                            probeNotice = null
-                            val ids = f.models.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }
-                            if (ids.isEmpty()) return@FormActionChip
-                            val h = host()
-                            if (h == null) {
-                                probeError = tr("引擎没在运行。", "Engine is not running.")
-                                return@FormActionChip
-                            }
-                            val effectiveApi = f.api.trim().ifBlank { activeHint?.defaultApi.orEmpty().trim() }
-                            enriching = true
-                            scope.launch {
-                                runCatching {
-                                    h.advanced.matchCatalogModels(
-                                        ids = ids,
-                                        providerId = activeId.ifBlank { null },
-                                        api = effectiveApi.ifBlank { null },
-                                    )
-                                }.onSuccess { matches ->
-                                    enriching = false
-                                    val refs = matches.map(::probedToModelForm)
-                                    val res = ProviderForm.enrichExistingModels(f.models, refs)
-                                    if (res.enrichedModelCount > 0) {
-                                        f = f.copy(models = res.models)
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        probeNotice = tr(
-                                            "已为 ${res.enrichedModelCount} 个模型自动补全 ${res.enrichedFieldCount} 项能力（视觉 / 推理 / 上下文 / 价格），记得点「保存配置」生效。",
-                                            "Auto-filled ${res.enrichedFieldCount} capability field(s) across ${res.enrichedModelCount} model(s). Tap Save to apply.",
-                                        )
-                                    } else {
-                                        probeNotice = tr(
-                                            "已有模型的能力参数已完整（或未在内置目录找到更多可补全字段），不会覆盖你手调的设置。",
-                                            "All existing models are already complete (or no extra built-in fields matched). Custom settings untouched.",
-                                        )
-                                    }
-                                }.onFailure { err ->
-                                    enriching = false
-                                    probeError = err.message ?: tr("能力匹配失败。", "Capability match failed.")
-                                }
-                            }
-                        },
-                    )
-                }
-                FormActionChip(
-                    label = tr("添加模型", "Add Model"),
-                    icon = PiIcons.Add,
-                    enabled = !saving,
-                    onClick = {
-                        probeNotice = null
-                        editingModel = ModelEditTarget.New
-                    },
-                )
-            }
 
             probeError?.let { msg ->
                 FormBanner(
@@ -607,24 +560,15 @@ internal fun ProviderFormSheet(
 
             if (f.models.isEmpty() && !overriding) {
                 ModelsCard {
-                    Column(
+                    Text(
+                        tr(
+                            "尚未添加模型。填写 Base URL 后点右上角「拉取模型」自动识别能力，或点「添加模型」手动录入。",
+                            "No models yet. Fill Base URL then tap \"Fetch\" to discover models, or tap \"Add\" to enter manually.",
+                        ),
+                        style = PiTheme.text.meta,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(ModelsCardPadding),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            tr("还没有配置模型", "No models configured yet"),
-                            style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            tr(
-                                "填好 Base URL 后点「拉取模型」会自动识别上游视觉、推理、上下文与价格，并用 Pi 内置目录补全缺失能力；也可点「添加模型」手动录入。",
-                                "Enter your Base URL and tap \"Fetch Models\" to auto-detect vision, reasoning, limits & pricing (with built-in catalog fallback), or tap \"Add Model\" manually.",
-                            ),
-                            style = PiTheme.text.meta,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    )
                 }
             } else if (f.models.isNotEmpty()) {
                 if (f.models.size >= 5) {
@@ -802,52 +746,28 @@ internal fun ProviderFormSheet(
         )
     }
 
-    // ---- 上游拉取多选 + 一键补全 Sheet ----
+    // ---- 上游拉取多选 Sheet ----
     probeResult?.let { result ->
+        val existingIds = remember(f.models) {
+            f.models.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }.toSet()
+        }
         ProbeModelsPickerSheet(
             result = result,
-            existingModels = f.models,
+            existingIds = existingIds,
             onDismiss = { probeResult = null },
-            onEnrichExisting = { toEnrich ->
-                val refs = toEnrich.map(::probedToModelForm)
-                val res = ProviderForm.enrichExistingModels(f.models, refs)
-                if (res.enrichedModelCount > 0) {
-                    f = f.copy(models = res.models)
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    probeNotice = tr(
-                        "已为 ${res.enrichedModelCount} 个已有模型补全 ${res.enrichedFieldCount} 项缺失能力（视觉 / 推理 / 上下文 / 价格），点「保存配置」生效。",
-                        "Enriched ${res.enrichedModelCount} existing model(s) with ${res.enrichedFieldCount} missing capability field(s). Tap Save to apply.",
-                    )
-                }
-            },
             onConfirm = { picked ->
                 val incoming = picked.map(::probedToModelForm)
                 val beforeIds = f.models.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }.toSet()
                 val merged = ProviderForm.mergeProbedModels(f.models, incoming)
                 val addedModels = merged.filter { it.id.trim().isNotEmpty() && it.id.trim() !in beforeIds }
-                val addedIds = addedModels.map { it.id.trim() }.toSet()
                 val addedCount = addedModels.size
-                val visionCount = addedModels.count { it.acceptsImages }
-                val extendedCount = addedModels.count { m ->
-                    val eff = ProviderForm.effectiveThinkingLevels(m.thinkingLevelMap)
-                    m.reasoning && ("xhigh" in eff || "max" in eff)
-                }
-                val enrichedCount = picked.count {
-                    it.id.trim() in addedIds && (it.metadataSource == "builtin" || it.metadataSource == "merged")
-                }
                 f = f.copy(models = merged)
                 probeResult = null
                 if (addedCount > 0) {
                     probeError = null
-                    val detailParts = buildList {
-                        if (visionCount > 0) add(tr("$visionCount 个支持视觉", "$visionCount vision"))
-                        if (extendedCount > 0) add(tr("$extendedCount 个含 xhigh/max 档位", "$extendedCount xhigh/max"))
-                        if (enrichedCount > 0) add(tr("$enrichedCount 个已自动补全内置能力", "$enrichedCount catalog-enriched"))
-                    }
-                    val detailSuffix = if (detailParts.isNotEmpty()) "（${detailParts.joinToString(" · ")}）" else ""
                     probeNotice = tr(
-                        "已导入 $addedCount 个模型$detailSuffix，可轻点任意模型微调参数，最后点「保存配置」生效。",
-                        "Imported $addedCount model(s)$detailSuffix. Tap any model to fine-tune, then tap Save.",
+                        "已导入 $addedCount 个模型，轻点任意模型可微调参数，最后点「保存配置」生效。",
+                        "Imported $addedCount model(s). Tap any model to fine-tune, then tap Save.",
                     )
                 }
             },
@@ -958,7 +878,7 @@ private fun ConfiguredModelRow(
                 }
             } else {
                 Text(
-                    tr("仅文本 · 轻点配置能力或点上方「补全能力」", "Text only · tap to configure or use Auto-Fill"),
+                    tr("纯文本", "Text only"),
                     style = PiTheme.text.meta,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
                     maxLines = 1,
@@ -975,7 +895,7 @@ private fun ConfiguredModelRow(
     }
 }
 
-/** 独立的单模型详情编辑器：清晰分区、智能补全、数字键盘与一键额度预设，告别手风琴嵌套滚动。 */
+/** 独立的单模型详情编辑器：新增模型输入 ID 时自动静默匹配内置目录默认值，手改后绝不覆盖。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ModelDetailEditorSheet(
@@ -990,8 +910,6 @@ private fun ModelDetailEditorSheet(
     onSave: (ProviderForm.ModelForm) -> Unit,
 ) {
     val palette = PiTheme.palette
-    val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
     var draft by remember(initial) { mutableStateOf(initial) }
     val hasAdvancedInitially = remember(initial) {
         initial.api.isNotBlank() ||
@@ -1001,9 +919,36 @@ private fun ModelDetailEditorSheet(
             initial.compat.extra.isNotEmpty()
     }
     var advancedOpen by remember(initial) { mutableStateOf(hasAdvancedInitially) }
-    var matching by remember(initial) { mutableStateOf(false) }
-    var matchNotice by remember(initial) { mutableStateOf<String?>(null) }
+    var userTouchedVision by remember(initial) { mutableStateOf(!isNew) }
+    var userTouchedReasoning by remember(initial) { mutableStateOf(!isNew) }
+    var lastAutoMatchedId by remember(initial) { mutableStateOf("") }
     var validationError by remember(initial) { mutableStateOf<String?>(null) }
+
+    // 新增模型输入 ID 后防抖自动静默匹配 Pi 内置目录，填补空白能力（不覆盖任何已手调项）
+    LaunchedEffect(isNew, draft.id) {
+        if (!isNew) return@LaunchedEffect
+        val cleanId = draft.id.trim()
+        if (cleanId.length < 3 || cleanId == lastAutoMatchedId) return@LaunchedEffect
+        delay(420L)
+        val h = host() ?: return@LaunchedEffect
+        val matched = runCatching {
+            h.advanced.matchCatalogModels(
+                ids = listOf(cleanId),
+                providerId = providerId.ifBlank { null },
+                api = providerApi.ifBlank { null },
+            ).firstOrNull()
+        }.getOrNull() ?: return@LaunchedEffect
+        if (draft.id.trim() != cleanId) return@LaunchedEffect
+        lastAutoMatchedId = cleanId
+        val ref = probedToModelForm(matched)
+        val (enriched, delta) = ProviderForm.enrichModel(draft, ref)
+        if (delta > 0) {
+            draft = enriched.copy(
+                acceptsImages = if (userTouchedVision) draft.acceptsImages else enriched.acceptsImages,
+                reasoning = if (userTouchedReasoning) draft.reasoning else enriched.reasoning,
+            )
+        }
+    }
 
     val hasAdvancedNow = draft.api.isNotBlank() ||
         draft.baseUrl.isNotBlank() ||
@@ -1097,64 +1042,6 @@ private fun ModelDetailEditorSheet(
                         } else {
                             null
                         },
-                        labelTrailing = {
-                            FormActionChip(
-                                label = if (matching) tr("匹配中…", "Matching…") else tr("智能补全", "Auto-Fill"),
-                                icon = PiIcons.Magic,
-                                accent = true,
-                                loading = matching,
-                                enabled = draft.id.isNotBlank() && !matching,
-                                onClick = {
-                                    matchNotice = null
-                                    validationError = null
-                                    val cleanId = draft.id.trim()
-                                    if (cleanId.isEmpty()) return@FormActionChip
-                                    val h = host()
-                                    if (h == null) {
-                                        validationError = tr("引擎没在运行。", "Engine is not running.")
-                                        return@FormActionChip
-                                    }
-                                    matching = true
-                                    scope.launch {
-                                        runCatching {
-                                            h.advanced.matchCatalogModels(
-                                                ids = listOf(cleanId),
-                                                providerId = providerId.ifBlank { null },
-                                                api = providerApi.ifBlank { null },
-                                            )
-                                        }.onSuccess { matches ->
-                                            matching = false
-                                            val matched = matches.firstOrNull()
-                                            if (matched == null) {
-                                                matchNotice = tr(
-                                                    "内置目录未找到「$cleanId」，请按实际情况在下方开启视觉 / 推理与上下文。",
-                                                    "\"$cleanId\" was not found in the built-in catalog. Configure vision, reasoning & limits below.",
-                                                )
-                                            } else {
-                                                val (enriched, delta) = ProviderForm.enrichModel(draft, probedToModelForm(matched))
-                                                draft = enriched
-                                                if (delta > 0) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    val refTag = matched.matchedCatalogId?.let { "（参考 $it）" }.orEmpty()
-                                                    matchNotice = tr(
-                                                        "已自动补全 $delta 项能力$refTag，不会覆盖你手填的值。",
-                                                        "Auto-filled $delta capability field(s)$refTag without overwriting your edits.",
-                                                    )
-                                                } else {
-                                                    matchNotice = tr(
-                                                        "当前参数已完整，无需额外补全。",
-                                                        "All known capabilities are already filled in.",
-                                                    )
-                                                }
-                                            }
-                                        }.onFailure { err ->
-                                            matching = false
-                                            validationError = err.message ?: tr("能力匹配失败。", "Capability match failed.")
-                                        }
-                                    }
-                                },
-                            )
-                        },
                     ) { draft = draft.copy(id = it) }
                     LabeledField(
                         label = tr("显示名（可选）", "Display Name (optional)"),
@@ -1164,16 +1051,6 @@ private fun ModelDetailEditorSheet(
                         clearable = true,
                     ) { draft = draft.copy(name = it) }
                 }
-            }
-
-            matchNotice?.let { msg ->
-                FormBanner(
-                    text = msg,
-                    tone = palette.accent,
-                    icon = PiIcons.Magic,
-                    onDismiss = { matchNotice = null },
-                    modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
-                )
             }
 
             // ---- 2. 核心能力 ----
@@ -1196,14 +1073,20 @@ private fun ModelDetailEditorSheet(
                         title = tr("支持视觉图片输入", "Accepts Images (Vision)"),
                         supporting = visionSupporting,
                         checked = draft.acceptsImages,
-                        onCheckedChange = { draft = draft.copy(acceptsImages = it) },
+                        onCheckedChange = {
+                            userTouchedVision = true
+                            draft = draft.copy(acceptsImages = it)
+                        },
                     )
                     ModelsDivider()
                     PiSettingsToggleRow(
                         title = tr("支持深度思考（推理模型）", "Reasoning Model"),
                         supporting = tr("开启后在聊天栏显示思考深度切换器", "Shows thinking effort selector in chat"),
                         checked = draft.reasoning,
-                        onCheckedChange = { draft = draft.copy(reasoning = it) },
+                        onCheckedChange = {
+                            userTouchedReasoning = true
+                            draft = draft.copy(reasoning = it)
+                        },
                     )
                     if (draft.reasoning) {
                         ModelsDivider()
@@ -1645,42 +1528,18 @@ private fun CompatTriStateRow(
     }
 }
 
-/**
- * 从上游 `/models` 接口拉取后的移动端多选导入面板：
- * - 自动识别视觉、推理、思考档位、上下文、价格与 `inputLimits`（并融合 Pi 内置目录兜底）；
- * - 支持按「全部 / 未添加 / 可补全 / 视觉 / 推理」快速筛选；
- * - 若已有模型缺失视觉或上下文等能力，顶部直接提供「一键补全」，绝不覆盖用户已手调字段。
- */
+/** 从上游 `/models` 接口拉取后的移动端多选导入面板（能力已自动识别并对齐，支持按未添加/视觉/推理筛选）。 */
 @Composable
 private fun ProbeModelsPickerSheet(
     result: HostAdvanced.ProbeModelsResult,
-    existingModels: List<ProviderForm.ModelForm>,
+    existingIds: Set<String>,
     onDismiss: () -> Unit,
-    onEnrichExisting: (List<HostAdvanced.ProbedModel>) -> Unit,
     onConfirm: (List<HostAdvanced.ProbedModel>) -> Unit,
 ) {
     val palette = PiTheme.palette
     var query by remember(result) { mutableStateOf("") }
     var filter by remember(result) { mutableStateOf(ProbeFilter.All) }
     var selectedIds by remember(result) { mutableStateOf<Set<String>>(emptySet()) }
-
-    val existingById = remember(existingModels) {
-        existingModels.mapNotNull { m ->
-            val id = m.id.trim()
-            if (id.isEmpty()) null else id to m
-        }.toMap()
-    }
-    val existingIds = existingById.keys
-
-    val enrichableModels = remember(result, existingById) {
-        result.models.filter { probed ->
-            val current = existingById[probed.id.trim()] ?: return@filter false
-            ProviderForm.canEnrich(current, probedToModelForm(probed))
-        }
-    }
-    val enrichableIds = remember(enrichableModels) {
-        enrichableModels.map { it.id }.toSet()
-    }
 
     val availableCount = remember(result, existingIds) {
         result.models.count { it.id !in existingIds }
@@ -1693,13 +1552,12 @@ private fun ProbeModelsPickerSheet(
     }
     val hasExistingOverlap = availableCount < result.models.size
 
-    val filtered = remember(result, query, filter, existingIds, enrichableIds) {
+    val filtered = remember(result, query, filter, existingIds) {
         val q = query.trim().lowercase()
         result.models.filter { m ->
             val passFilter = when (filter) {
                 ProbeFilter.All -> true
                 ProbeFilter.OnlyNew -> m.id !in existingIds
-                ProbeFilter.Enrichable -> m.id in enrichableIds
                 ProbeFilter.Vision -> m.acceptsImages == true
                 ProbeFilter.Reasoning -> m.reasoning == true
             }
@@ -1783,20 +1641,6 @@ private fun ProbeModelsPickerSheet(
                 }
             }
 
-            if (enrichableModels.isNotEmpty()) {
-                FormBanner(
-                    title = tr("发现 ${enrichableModels.size} 个已有模型可补全能力", "${enrichableModels.size} existing model(s) can be enriched"),
-                    text = tr(
-                        "上游接口或内置目录返回了缺失的视觉、推理、上下文或价格信息，点击即可无损补全。",
-                        "Missing vision, reasoning, limits, or pricing found from upstream/built-in catalog. Tap to fill safely.",
-                    ),
-                    tone = palette.accent,
-                    icon = PiIcons.Magic,
-                    actionLabel = tr("一键补全", "Enrich All"),
-                    onAction = { onEnrichExisting(enrichableModels) },
-                )
-            }
-
             if (result.models.size >= 5) {
                 PiSearchField(
                     value = query,
@@ -1827,13 +1671,6 @@ private fun ProbeModelsPickerSheet(
                             text = tr("未添加 ($availableCount)", "New ($availableCount)"),
                             selected = filter == ProbeFilter.OnlyNew,
                             onClick = { filter = ProbeFilter.OnlyNew },
-                        )
-                    }
-                    if (enrichableModels.isNotEmpty()) {
-                        PiChip(
-                            text = tr("可补全 (${enrichableModels.size})", "Enrichable (${enrichableModels.size})"),
-                            selected = filter == ProbeFilter.Enrichable,
-                            onClick = { filter = ProbeFilter.Enrichable },
                         )
                     }
                     if (visionCount > 0) {
@@ -1895,19 +1732,14 @@ private fun ProbeModelsPickerSheet(
             ) {
                 itemsIndexed(filtered, key = { _, m -> m.id }, contentType = { _, _ -> "preset_model_row" }) { _, model ->
                     val alreadyAdded = model.id in existingIds
-                    val enrichable = model.id in enrichableIds
                     val checked = model.id in selectedIds
                     ProbeModelRow(
                         model = model,
                         checked = checked,
                         alreadyAdded = alreadyAdded,
-                        enrichable = enrichable,
                         onToggle = {
-                            when {
-                                enrichable -> onEnrichExisting(listOf(model))
-                                alreadyAdded -> Unit
-                                else -> selectedIds = if (checked) selectedIds - model.id else selectedIds + model.id
-                            }
+                            if (alreadyAdded) return@ProbeModelRow
+                            selectedIds = if (checked) selectedIds - model.id else selectedIds + model.id
                         },
                     )
                 }
@@ -1957,19 +1789,15 @@ private fun ProbeModelRow(
     model: HostAdvanced.ProbedModel,
     checked: Boolean,
     alreadyAdded: Boolean,
-    enrichable: Boolean,
     onToggle: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val clickable = !alreadyAdded || enrichable
     val borderColor = when {
         checked -> palette.accent.copy(alpha = 0.55f)
-        enrichable -> palette.accent.copy(alpha = 0.35f)
         else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
     }
     val containerColor = when {
         checked -> palette.accent.copy(alpha = 0.08f)
-        enrichable -> palette.accent.copy(alpha = 0.04f)
         alreadyAdded -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f)
         else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
@@ -1981,7 +1809,7 @@ private fun ProbeModelRow(
                 shape = RoundedCornerShape(12.dp),
                 containerColor = containerColor,
                 borderColor = borderColor,
-                enabled = clickable,
+                enabled = !alreadyAdded,
                 pressedScale = PiMotion.pressScaleSubtle,
                 haptic = PiHaptic.Click,
                 onClick = onToggle,
@@ -2001,7 +1829,6 @@ private fun ProbeModelRow(
                         depth = PiDepth.Flat,
                         shape = RoundedCornerShape(6.dp),
                         containerColor = when {
-                            enrichable -> palette.accent.copy(alpha = 0.14f)
                             alreadyAdded -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                             checked -> palette.accent
                             else -> MaterialTheme.colorScheme.surface
@@ -2010,20 +1837,15 @@ private fun ProbeModelRow(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                when {
-                    enrichable -> Icon(
-                        imageVector = PiIcons.Magic,
-                        contentDescription = null,
-                        modifier = Modifier.size(13.dp),
-                        tint = palette.accent,
-                    )
-                    checked || alreadyAdded -> Icon(
+                if (checked || alreadyAdded) {
+                    Icon(
                         imageVector = PiIcons.Check,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp),
                         tint = if (alreadyAdded) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimary,
                     )
-                    else -> Box(
+                } else {
+                    Box(
                         modifier = Modifier
                             .size(20.dp)
                             .piSurface(
@@ -2041,7 +1863,7 @@ private fun ProbeModelRow(
                 Text(
                     model.name?.takeIf { it.isNotBlank() } ?: model.id,
                     style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
-                    color = if (alreadyAdded && !enrichable) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    color = if (alreadyAdded) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -2063,10 +1885,6 @@ private fun ProbeModelRow(
                     model.contextWindow?.takeIf { it > 0 }?.let { add(formatCompactTokens(it) to false) }
                     model.maxTokens?.takeIf { it > 0 }?.let { add(tr("输出 ${formatCompactTokens(it)}", "Max ${formatCompactTokens(it)}") to false) }
                     price?.let { add("$it /M" to false) }
-                    when (model.metadataSource) {
-                        "builtin" -> add(tr("内置补全", "Catalog") to false)
-                        "merged" -> add(tr("上游+内置", "Merged") to false)
-                    }
                 }
                 if (tags.isNotEmpty()) {
                     FlowRow(
@@ -2097,9 +1915,8 @@ private fun ProbeModelRow(
                 }
             }
 
-            when {
-                enrichable -> TagPill(tr("点此补全", "Enrich"), tone = palette.accent)
-                alreadyAdded -> TagPill(tr("已添加", "Added"))
+            if (alreadyAdded) {
+                TagPill(tr("已添加", "Added"))
             }
         }
     }

@@ -824,7 +824,7 @@ try {
       JSON.stringify(catMatch.error ?? catMatch.data),
     );
 
-    const hotPrev = (await h.call("state.get")).data?.state?.model;
+    const hotPrev = (await h.call("session.snapshot")).data?.model;
     await h.call("models.config.setProvider", {
       id: "hot-sync-test",
       provider: {
@@ -835,7 +835,7 @@ try {
       },
     });
     await h.call("model.set", { provider: "hot-sync-test", modelId: "vision-upgrade" });
-    const beforeHot = (await h.call("state.get")).data?.state?.model;
+    const beforeHot = (await h.call("session.snapshot")).data?.model;
     await h.call("models.config.setProvider", {
       id: "hot-sync-test",
       provider: {
@@ -845,7 +845,7 @@ try {
         models: [{ id: "vision-upgrade", input: ["text", "image"], reasoning: true }],
       },
     });
-    const afterHot = (await h.call("state.get")).data?.state?.model;
+    const afterHot = (await h.call("session.snapshot")).data?.model;
     expect(
       "models.config.setProvider 保存后自动热同步当前激活会话的模型能力（视觉/推理立即生效）",
       beforeHot?.id === "vision-upgrade" &&
