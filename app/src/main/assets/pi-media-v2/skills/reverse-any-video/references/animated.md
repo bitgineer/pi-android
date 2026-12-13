@@ -1,33 +1,16 @@
-# Animated and painted films
+# Animated & Illustrated Films (On-Device)
 
-In a hand-painted or 3D-animated film the character, the world and the camera are one picture, so the layers do not come apart. Decide shot by shot: build what code can carry, and generate the rest.
+In a hand-painted or 3D-animated film, character acting and the painted world are baked into the footage. Decide shot by shot what belongs in editable HyperFrames code vs trimmed source clips.
 
-Say so before starting, in the person's language. For example:
+## What to Rebuild in Code vs Keep as Clips
 
-> This film is painted, so I'll rebuild what I can in code and regenerate the rest from its own frames, shot by shot. The code parts stay editable. The generated shots come back as clips you can replace, not layers you can change.
+- **Rebuild in editable HTML/CSS/SVG/GSAP/Canvas/WebGL:** typography, titles, handwriting reveals, logos, end cards, UI cards, charts, light overlays (flashes, glows, gradients), and parallax camera moves over still illustrations.
+- **Keep as trimmed `<video>` / `<img>` clips:** frame-by-frame character acting, organic fluid/smoke morphs, or dense hand-painted brushwork that code cannot faithfully draw.
+- **Hybrid shots:** keep the trimmed footage clip on the base layer (`data-in`, `data-out`, `data-playback-rate`) and layer editable HyperFrames titles, flashes, color looks (CSS `filter` / `mix-blend-mode`), and transitions on top.
 
-## What is code and what is generated
+## Shot Workflow on Pi Android
 
-- **Code:** text and handwriting, logos, the end card, light that sits on the picture (flashes, glows, a portal's ring), and a camera moving over a still world: measure the camera and rebuild the world as separate layers from clean plates, never the whole frame.
-- **Generated:** a character acting, a picture that morphs, and fine flowing detail such as streamlines, which code draws in the wrong shape.
-- **Both:** in a mixed shot, generate the acting and lay the code over it.
-
-## The recipe for a generated shot
-
-Work as `people.md` does, one generated shot per original shot, with these changes:
-
-1. **Read the cuts by eye.** Sudden light in a shot can list as a cut. Look at the frames either side of each one: the same picture under different light is one shot. Join its pieces into one guide and pass `--allow-cuts`.
-2. **The plate is the shot's first frame** with its text and logos removed by an image edit.
-3. **Generate from the plate, with the shot as the guide:**
-
-   ```bash
-   pimedia media-use generate --type video --reference <plate> --motion <the original shot> \
-     --aspect <the source's> --seconds <n> --prompt "<the painting style, what moves, the camera>" --out <shot>.mp4
-   ```
-
-   `--first-frame` does not combine with `--motion`, so the plate goes in `--reference`. Name the style in the prompt, and blank drawn text in the guide with `--mask`. Trim the guide to the shot's own frames: leave out the blended frames of a dissolve at either end, or it comes back as the neighbouring shot.
-
-4. **Frame it** by comparing a stable shape at the shot's start and end with `pimedia diff <video> . --at t,t,…`, then set scale and position by hand. `measure face` is for real faces.
-5. **Retime it.** HeyGen performs the camera's moves late, so a generated shot rarely lines up as it comes back. Match its moves to the original's frames and set the clip's `data-media-start` and `data-playback-rate` to fit, shot by shot.
-
-`REVERSE.md` lists which shots are generated and which layers are code.
+1. **Verify cuts visually.** Sudden flashes or lighting changes can trigger false shot cuts in `media_library` `scene_cuts`. Extract exact frames on either side with `media_library` `frames` (`exact: true`) and treat the same scene under changing light as one continuous shot.
+2. **Trim cleanly at dissolve boundaries.** Set `data-in` and `data-out` to exclude blended frames from neighboring shots, then recreate dissolves/wipes cleanly in CSS/GSAP.
+3. **Align framing and speed.** Compare key frames against `studio` `still` captures (`pimedia still --at t1,t2 -o verify/`) and tune `data-in` (`data-media-start`) and `data-playback-rate` per shot until motion hits land on the exact reference beat.
+4. **Document the split.** Note in your summary (or `REVERSE.md`) which layers are editable HTML/CSS/GSAP and which shots reference source video clips.

@@ -26,6 +26,7 @@ export const BOOLEAN_FLAGS = new Set([
 	"json",
 	"landscape",
 	"no-cache",
+	"no-end",
 	"help",
 	"h",
 ]);
@@ -377,18 +378,39 @@ export function parseHtmlTimeline(html) {
 		const m = tag.match(new RegExp(`${name}=["']([^"']+)["']`, "i"));
 		return m ? m[1] : null;
 	};
+	const parseSec = (raw, fallback = 0) => {
+		if (raw === null || raw === undefined || raw === "") return fallback;
+		const s = String(raw).trim().toLowerCase();
+		if (s.endsWith("ms")) {
+			const v = Number(s.slice(0, -2));
+			return Number.isFinite(v) ? v / 1000 : fallback;
+		}
+		if (s.endsWith("s")) {
+			const v = Number(s.slice(0, -1));
+			return Number.isFinite(v) ? v : fallback;
+		}
+		const v = Number(s);
+		return Number.isFinite(v) ? v : fallback;
+	};
 	const rootTag = rootMatch ? rootMatch[0] : "";
 	const clips = [];
-	const clipRe = /<([a-zA-Z0-9-]+)\b([^>]*\b(?:data-start|class=["'][^"']*\bclip\b)[^>]*)>/gi;
+	const clipRe = /<([a-zA-Z0-9-]+)\b([^>]*\b(?:data-start|data-scene-id|data-clip-id|class=["'][^"']*\bclip\b)[^>]*)>/gi;
 	let cm;
 	while ((cm = clipRe.exec(html)) !== null) {
 		const full = cm[0];
+		if (/data-composition-id=/i.test(full)) continue;
+		const startRaw = attr(full, "data-start") !== null ? attr(full, "data-start") : "0";
+		const durRaw = attr(full, "data-duration");
+		const absStart = parseSec(startRaw, 0);
+		const durSec = durRaw !== null ? parseSec(durRaw, null) : null;
 		clips.push({
 			tag: cm[1].toLowerCase(),
-			id: attr(full, "id"),
+			id: attr(full, "id") || attr(full, "data-scene-id") || attr(full, "data-clip-id"),
 			src: attr(full, "src"),
-			start: attr(full, "data-start") !== null ? attr(full, "data-start") : "0",
-			duration: attr(full, "data-duration"),
+			start: startRaw,
+			duration: durRaw,
+			absStart,
+			absEnd: durSec !== null ? Number((absStart + durSec).toFixed(3)) : null,
 		});
 	}
 	return {
@@ -399,6 +421,69 @@ export function parseHtmlTimeline(html) {
 		duration: attr(rootTag, "data-duration") || "3s",
 		clips,
 	};
+}
+
+export const DOC_TOPICS = {
+	format: "hyperframes/references/format.md",
+	compositions: "hyperframes/references/format.md",
+	"data-attributes": "hyperframes/references/format.md",
+	runtimes: "hyperframes/references/runtimes.md",
+	gsap: "hyperframes/references/runtimes.md",
+	motion: "hyperframes/references/motion.md",
+	look: "hyperframes/references/look.md",
+	film: "hyperframes/references/film.md",
+	captions: "hyperframes/references/captions.md",
+	overlays: "hyperframes/references/overlays.md",
+	sound: "hyperframes/references/sound.md",
+	story: "hyperframes/references/story.md",
+	spec: "hyperframes/references/spec.md",
+	storyboard: "hyperframes/references/storyboard.md",
+	"storyboard-format": "hyperframes/references/storyboard-format.md",
+	review: "hyperframes/references/review.md",
+	troubleshooting: "hyperframes/references/review.md",
+	"path-tracing": "hyperframes/references/path-tracing.md",
+	themes: "hyperframes/themes/CONTRACT.md",
+	sfx: "media-audio-sfx/audio/references/sfx.md",
+	bgm: "media-audio-sfx/audio/references/bgm.md",
+	audio: "media-audio-sfx/references/audio.md",
+	mixing: "media-audio-sfx/references/mixing.md",
+	grading: "media-audio-sfx/references/grading.md",
+	discovery: "hyperframes-registry/references/discovery.md",
+	search: "hyperframes-registry/references/search.md",
+	"wiring-blocks": "hyperframes-registry/references/wiring-blocks.md",
+	"wiring-components": "hyperframes-registry/references/wiring-components.md",
+	"reverse-start": "reverse-any-video/references/start.md",
+	"reverse-match": "reverse-any-video/references/match.md",
+};
+
+export function buildScaffoldHtml({ title = "Pi Studio Composition", width = 1080, height = 1920, fps = 30, duration = "5s", themeCss = null } = {}) {
+	const safeTitle = String(title).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+	const themeLink = themeCss ? `  <link rel="stylesheet" href="./${themeCss}" />\n` : "";
+	return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+${themeLink}  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: #0b0d12; color: #f5f7fb; font-family: system-ui, -apple-system, sans-serif; }
+    .stage { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 20px; padding: 64px; text-align: center; }
+    .badge { font-size: 24px; letter-spacing: 0.16em; text-transform: uppercase; color: #7dd3fc; opacity: 0; animation: fadeUp 0.6s ease-out 0.15s forwards; }
+    .headline { font-size: 84px; font-weight: 800; line-height: 1.08; opacity: 0; animation: fadeUp 0.7s ease-out 0.35s forwards; }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(28px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body>
+  <div data-composition-id="root" data-width="${width}" data-height="${height}" data-fps="${fps}" data-duration="${duration}" data-bg="#0b0d12" class="stage">
+    <div class="badge">HyperFrames · Pi Studio</div>
+    <h1 class="headline" data-var-text="title">${safeTitle}</h1>
+  </div>
+</body>
+</html>
+`;
 }
 
 function compactObject(obj) {
@@ -479,17 +564,40 @@ export async function buildStudioBody(target, flags, readFileFn = readFile) {
 									})()
 								: undefined;
 
+	let parsedVars;
+	if (flags.vars !== undefined) {
+		try {
+			const v = JSON.parse(String(flags.vars));
+			if (!v || typeof v !== "object" || Array.isArray(v)) {
+				throw new Error("expected JSON object");
+			}
+			parsedVars = v;
+		} catch (e) {
+			throw new Error(`Invalid --vars JSON: ${e.message}`);
+		}
+	}
+
+	const rawTargetSize = flags["target-size-mb"] ?? flags["target-size"] ?? flags.targetSizeMb;
+	const rawAt = flags.at;
+	const singleTimeMs =
+		rawAt !== undefined && !String(rawAt).includes(",")
+			? parseDurationMs(rawAt, "auto", "at")
+			: undefined;
+
 	const cliOverrides = compactObject({
 		width: parseNumberFlag(flags.width, "width"),
 		height: parseNumberFlag(flags.height, "height"),
 		fps: parseNumberFlag(flags.fps, "fps"),
 		durationMs: parseDurationMs(flags.duration, "ms", "duration"),
-		timeMs: flags.at !== undefined ? parseDurationMs(flags.at, "auto", "at") : undefined,
+		timeMs: singleTimeMs,
 		outputPath: flags.out ? resolve(String(flags.out)) : undefined,
 		videoMime,
+		container: flags.container !== undefined ? String(flags.container) : undefined,
 		bitrate: parseNumberFlag(flags.bitrate, "bitrate"),
+		targetSizeMb: parseNumberFlag(rawTargetSize, "target-size-mb"),
 		quality: flags.quality !== undefined ? String(flags.quality) : undefined,
 		format: flags.format !== undefined ? String(flags.format) : undefined,
+		variables: parsedVars,
 		verifyFrames: parseNumberFlag(flags.verify, "verify"),
 		saveToGallery: flags.save !== undefined ? Boolean(flags.save) : undefined,
 		album: flags.album !== undefined ? String(flags.album) : undefined,
@@ -519,8 +627,8 @@ const HELP_MAP = {
 	].join("\n"),
 	render: [
 		"pimedia render <project|html|spec.json> [flags]",
-		"  pimedia render <project|html|spec.json> --out out.mp4 [--width W] [--height H] [--fps 30] [--duration 5s|5000ms] [--codec h264|h265] [--verify 3] [--save] [--no-cache]",
-		"  pimedia render still <project|html|spec.json> --at 1.5s --out frame.png",
+		"  pimedia render <project|html|spec.json> --out out.mp4 [--width W] [--height H] [--fps 30] [--duration 5s|5000ms] [--codec h264|h265] [--target-size-mb 2] [--vars '{...}'] [--verify 3] [--save] [--no-cache]",
+		"  pimedia render still <project|html|spec.json> --at 1.5s[,3.0s] --out frame.png|outDir",
 		"  pimedia render pdf <project|html> --out doc.pdf [--landscape] [--paper A4]",
 		"  pimedia render check <project|html|spec.json>",
 		"  pimedia render preview <project|html|spec.json> [--out out.mp4]",
@@ -529,19 +637,22 @@ const HELP_MAP = {
 	studio: [
 		"pimedia studio <check|still|preview|render|pdf|cache-clear> <project|html|spec.json> [flags]",
 		"  check       Validate HTML or timeline spec and inspect selected tier (tier0_passthrough / tier1_media3_hardware / tier2_hyperframes_oes)",
-		"  still       Render a single frame (--at <1.5s|1500ms|01:02.5> --out frame.png)",
+		"  still       Render one or multiple frames (--at <1.5s|0.5s,1.5s,3.0s> --out frame.png|dir)",
 		"  preview     Fast 720p hardware MP4 preview",
-		"  render      Full hardware render (--out out.mp4 --codec h264|h265 --verify 3 --save --no-cache)",
+		"  render      Full hardware render (--out out.mp4 --codec h264|h265 --target-size-mb 2 --verify 3 --save --no-cache)",
 		"  pdf         Export HTML document to paginated PDF (--out doc.pdf --landscape --paper A4)",
 		"  cache-clear Clear Studio segment cache",
 	].join("\n"),
+	init: "pimedia init [dir] [--width 1080] [--height 1920] [--fps 30] [--duration 5s] [--theme bold|editorial|neutral] [--title '...']",
+	docs: "pimedia docs [list | format | runtimes | motion | look | film | captions | sound | storyboard | review | sfx | bgm | mixing | discovery | wiring-blocks | wiring-components]",
 	check: "pimedia check <project|html|spec.json> [--width W] [--height H] [--fps 30] [--duration 5s]",
-	still: "pimedia still <project|html|spec.json> [--at 1.5s|1500ms] [--out frame.png] [--format png|jpg|webp] [--quality 92]",
-	snapshot: "pimedia snapshot <project|html|spec.json> [--at 1.5s|1500ms] [--out frame.png]",
+	still: "pimedia still <project|html|spec.json> [--at 1.5s|0.5s,1.5s,3s] [--out frame.png|outDir] [--format png|jpg|webp] [--quality 92]",
+	snapshot: "pimedia snapshot <project|html|spec.json> [--at 1.5s|0.5s,1.5s,3s] [--out frame.png|outDir]",
 	preview: "pimedia preview <project|html|spec.json> [--out preview.mp4] [--duration 5s]",
 	pdf: "pimedia pdf <project|html> [--out doc.pdf] [--landscape] [--paper A4|Letter]",
 	"cache-clear": "pimedia cache-clear   Clear Studio segment cache",
 	timeline: "pimedia timeline <projectDir|index.html>   Inspect composition dimensions, fps, duration, and clips",
+	info: "pimedia info <projectDir|index.html>   Alias for 'pimedia timeline'",
 	registry: "pimedia catalog [--query q] [--tag t] [--type component|block|example] [--limit 30]\npimedia add <name> [destDir] [--vars '{...}'] [--remote]",
 	catalog: "pimedia catalog [--query q] [--tag t] [--type component|block|example] [--limit 30]",
 	add: "pimedia add <name> [destDir] [--vars '{...}'] [--remote]",
@@ -558,13 +669,15 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			[
 				"pimedia — Pi Android Native Media, 3-Tier Media3/HyperFrames Studio & Offline Registry CLI",
 				"  pimedia health",
+				"  pimedia init [dir] [--width 1080] [--height 1920] [--fps 30] [--duration 5s] [--theme bold|editorial|neutral]",
+				"  pimedia docs [list | <topic>]                                        (offline HyperFrames & Media craft docs)",
 				"  pimedia catalog [--query <q>] [--tag <tag>] [--type component|block|example] [--limit 30] [--json]",
 				"  pimedia add <name> [destDir] [--vars '{...}'] [--remote] [--json]   (456 items 100% offline!)",
 				"  pimedia themes | pimedia theme <bold|editorial|neutral> [destDir]",
 				"  pimedia sfx [list | path <name> | <query>]                           (19 bundled offline MP3s)",
 				"  pimedia check|still|preview|render|pdf|cache-clear <projectOrHtmlOrJson> [flags...]",
 				"  pimedia media <list|albums|probe|frames|strip|contact-sheet|scene-cuts|scan|analyze-audio|exif|import|save> [args...]",
-				"  pimedia timeline <projectOrHtml>",
+				"  pimedia timeline|info <projectOrHtml>",
 			].join("\n"),
 		);
 		return;
@@ -589,6 +702,8 @@ export async function main(rawArgs = process.argv.slice(2)) {
 		rest = rawArgs.slice(1);
 		group = "registry";
 		sub = "add";
+	} else if (group === "info") {
+		group = "timeline";
 	} else if (["check", "still", "preview", "pdf", "cache-clear", "cache_clear"].includes(group)) {
 		sub = group;
 		rest = rawArgs.slice(1);
@@ -601,9 +716,60 @@ export async function main(rawArgs = process.argv.slice(2)) {
 		rest = rawArgs.slice(1);
 		group = "studio";
 		sub = "still";
+	} else if (group === "init" || group === "docs") {
+		rest = rawArgs.slice(1);
+		sub = undefined;
 	}
 
 	const { pos, flags } = parseFlags(rest);
+
+	if (group === "init") {
+		const destDir = resolve(pos[0] || process.cwd());
+		const width = flags.width !== undefined ? parseNumberFlag(flags.width, "width") : 1080;
+		const height = flags.height !== undefined ? parseNumberFlag(flags.height, "height") : 1920;
+		const fps = flags.fps !== undefined ? parseNumberFlag(flags.fps, "fps") : 30;
+		const duration = flags.duration !== undefined ? String(flags.duration) : "5s";
+		const title = flags.title !== undefined ? String(flags.title) : "Pi Studio Composition";
+		await mkdir(destDir, { recursive: true });
+		let themeCss = null;
+		const filesWritten = [];
+		if (flags.theme) {
+			const cleanTheme = String(flags.theme).replace(/\.css$/, "");
+			const themesDir = await findSkillAsset(join("hyperframes", "themes"));
+			const srcTheme = themesDir ? join(themesDir, `${cleanTheme}.css`) : null;
+			if (!srcTheme || !existsSync(srcTheme)) {
+				throw new Error(`Theme not found: ${cleanTheme}. Available: bold, editorial, neutral`);
+			}
+			themeCss = `${cleanTheme}.css`;
+			const themeOut = join(destDir, themeCss);
+			await copyFile(srcTheme, themeOut);
+			filesWritten.push(themeOut);
+		}
+		const indexPath = join(destDir, "index.html");
+		const html = buildScaffoldHtml({ title, width, height, fps, duration, themeCss });
+		await writeFile(indexPath, html, "utf8");
+		filesWritten.unshift(indexPath);
+		console.log(JSON.stringify({ ok: true, projectDir: destDir, entryHtml: indexPath, width, height, fps, duration, files: filesWritten }, null, 2));
+		return;
+	}
+
+	if (group === "docs") {
+		const topic = String(pos[0] || "list").trim().toLowerCase();
+		if (topic === "list" || topic === "topics") {
+			console.log(JSON.stringify({ topics: Object.keys(DOC_TOPICS).sort() }, null, 2));
+			return;
+		}
+		const relPath = DOC_TOPICS[topic] || (topic.endsWith(".md") ? topic : null);
+		if (!relPath) {
+			throw new Error(`Unknown docs topic: "${topic}". Available: ${Object.keys(DOC_TOPICS).sort().join(", ")}`);
+		}
+		const found = await findSkillAsset(relPath);
+		if (!found) {
+			throw new Error(`Bundled doc not found for topic "${topic}" (${relPath}).`);
+		}
+		process.stdout.write(await readFile(found, "utf8"));
+		return;
+	}
 
 	if (group === "themes" || group === "theme") {
 		const themesDir = await findSkillAsset(join("hyperframes", "themes"));
@@ -897,6 +1063,28 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "still" || sub === "pdf") {
+			if (sub === "still" && flags.at !== undefined && String(flags.at).includes(",")) {
+				const rawList = String(flags.at)
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean);
+				const timesMs = rawList.map((t) => parseDurationMs(t, "auto", "at"));
+				const ext = flags.format ? String(flags.format).toLowerCase() : "png";
+				const outDir = flags.out ? resolve(String(flags.out)) : resolve(process.cwd(), "stills");
+				await mkdir(outDir, { recursive: true });
+				const frames = [];
+				for (let idx = 0; idx < timesMs.length; idx++) {
+					const tMs = timesMs[idx];
+					const secLabel = Number((tMs / 1000).toFixed(3));
+					const fileName = `frame-${String(idx).padStart(2, "0")}-at-${secLabel}s.${ext}`;
+					const outPath = join(outDir, fileName);
+					const stepBody = { ...body, timeMs: tMs, outputPath: outPath };
+					const res = await call("/app/studio/still", stepBody);
+					frames.push(res.jobId ? await waitJob(res.jobId) : res);
+				}
+				console.log(JSON.stringify({ ok: true, outputDir: outDir, count: frames.length, frames }, null, 2));
+				return;
+			}
 			const out = await call(`/app/studio/${sub}`, body);
 			console.log(JSON.stringify(out.jobId ? await waitJob(out.jobId) : out, null, 2));
 			return;

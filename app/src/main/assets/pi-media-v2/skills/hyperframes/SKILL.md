@@ -23,8 +23,11 @@ HyperFrames turns a single deterministic `index.html` composition into a frame-a
    - **Custom Canvas / Three.js / WebGL / Generative**: Listen to `window.addEventListener("hf-seek", (e) => renderAt(e.detail.time))` (`e.detail.time` in seconds, `e.detail.ms` in ms, plus `e.detail.waitUntil(promise)` for async frames). Also supports `window.__hf.seek(ms)` / `window.__piSeek(ms)`.
    - **Lottie / dotLottie**: Push paused instances to `window.__hfLottie = [...]`.
    - **anime.js v4**: Push paused instances to `window.__hfAnime = [...]`.
+   - **Runtime helpers**: `window.__hyperframes.getVariables()` reads injected `--vars` / `vars` values, and `window.__hyperframes.fitTextFontSize(text, { fontFamily, fontWeight, maxWidth, baseFontSize, minFontSize })` auto-fits headline/caption text to prevent clipping.
    - **Static HTML overlays**: Pages with NO scripts/animations (or `data-static="true"`) paint once into the OES surface and skip per-frame WebView redraws automatically.
 4. **Reuse before hand-building**:
+   - Scaffold a new project offline: `pimedia init ./my-video --width 1080 --height 1920 --duration 8s --theme bold`
+   - Read bundled craft docs anytime: `pimedia docs list` / `pimedia docs motion`
    - Search the **456 bundled offline** components, blocks, and examples first:
      `pimedia catalog --query "<effect in English>" --json`
    - Install offline in ~25 ms:
@@ -33,10 +36,10 @@ HyperFrames turns a single deterministic `index.html` composition into a frame-a
 
 ## Build, Verify & Render Workflow
 
-1. **Check**: `studio` with `action: "check"` (or `pimedia check <projectDir>`) — validates HTML, assets, duration, passthrough eligibility, and render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`).
-2. **Visual still verification**: `studio` with `action: "still"` at key `timeMs` timestamps (or `pimedia still <projectDir> --at 1.5s -o frame.png`) — inspect the rendered PNGs before encoding the full video.
+1. **Inspect & Check**: `pimedia info <projectDir>` summarizes clips/timings; `studio` with `action: "check"` (or `pimedia check <projectDir>`) validates HTML, assets, duration, passthrough eligibility, and render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`).
+2. **Visual still verification**: `studio` with `action: "still"` at key `timeMs` timestamps, or batch multiple timestamps via `pimedia still <projectDir> --at 0.5s,1.5s,3.0s -o stills/` — inspect the rendered PNGs before encoding the full video.
 3. **Fast preview**: `studio` with `action: "preview"` (or `pimedia preview <projectDir>`) for a fast 720p hardware MP4 preview.
-4. **Final hardware render**: `studio` with `action: "render"` (or `pimedia render <projectDir> -o out.mp4`) — supports `quality: "fast"|"balanced"|"high"`, `targetSizeMb`, `verifyFrames: [500, 3000, 7000]`, and `saveToGallery: true`.
+4. **Final hardware render**: `studio` with `action: "render"` (or `pimedia render <projectDir> -o out.mp4`) — supports `quality: "fast"|"balanced"|"high"`, `targetSizeMb` (`--target-size-mb`), `vars` (`--vars`), `verifyFrames: [500, 3000, 7000]`, and `saveToGallery: true`.
 5. **PDF decks / posters**: `studio` with `action: "pdf"` (or `pimedia pdf <htmlPath> -o deck.pdf`).
 
 ## Official Craft References (Bundled Locally)

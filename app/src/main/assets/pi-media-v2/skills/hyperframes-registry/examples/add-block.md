@@ -42,8 +42,9 @@ pimedia add data-chart
 ### 3. Lint and preview
 
 ```bash
-pimedia check
-pimedia preview --background
+pimedia check .
+pimedia still . --at 6s -o verify.png
+pimedia preview .
 ```
 
 ### 4. Customize (optional)

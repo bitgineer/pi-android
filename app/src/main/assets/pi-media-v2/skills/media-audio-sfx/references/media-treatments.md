@@ -102,77 +102,39 @@ Use `rg -n '^## <heading>$' <SKILL_DIR>/references/media-treatment-recipes.md`,
 then read only from that heading to the next `##`. Do not load the entire
 cookbook for one request.
 
-When source intent is unclear, inspect the concise capability overview:
+When source intent is unclear, check `grading.md` for standard CSS/SVG look
+primitives and search bundled offline overlay blocks first:
 
 ```bash
-hyperframes media-treatment --capabilities --json
+pimedia catalog --query "grain|vignette|light-leak|glitch|crt" --json
 ```
 
-It lists the complete surface by family with one-line descriptions. Then load
-only the family, effect, preset, or palette relevant to the inspected source:
-
-```bash
-hyperframes media-treatment --capability <id> --json
-```
-
-The focused result provides legal controls, recommended apply values, render
-cost, palette support, and the exact animation contract when supported. Use
-`--all` only for tooling/tests or a genuinely exhaustive audit. Compose one
-nested payload from these existing parts. Recipes and catalog-built payloads
-use the same renderer and persistence contract.
-
-Treat `renderLane: "multipass"` as a cost signal. Blur, Bloom, and Kuwahara are
-bounded but more expensive than single-pass effects; avoid stacking several of
-them across many simultaneous media elements unless the composition needs it,
-then verify playback and a draft render.
-Cost follows treated pixel area as well as element count. More than two
-simultaneously visible full-frame multipass media layers requires a continuous
-playback check on the target machine; simplify or pre-render the stack if it
-drops frames. Do not impose or claim a universal hard cap from one machine.
+Heavy blur, bloom, or multi-layer SVG/WebGL filters scale in cost with treated
+pixel area and layer count. Avoid stacking multiple full-frame filter passes
+across simultaneous media elements unless the composition truly needs it, and
+verify with `pimedia still` and `pimedia preview` on-device.
 
 ## Common workflow
 
 1. Confirm the target is a real `<img>` or `<video>` and inspect source color
-   metadata.
-2. For an image, read it once. For video, capture early/middle/late output as
-   one labeled sheet and read that one image:
+   metadata with `pimedia media probe <source>`.
+2. Capture early, middle, and late frames before making changes:
 
    ```bash
-   pimedia still <project> --frames 3 --no-end \
-     --output snapshots/treatment-before
+   pimedia still <project> --at 0.5s,2.5s,4.5s -o snapshots/treatment-before
    ```
 
-   Read `snapshots/treatment-before/contact-sheet.jpg`; do not spend separate
-   model turns reading each frame unless the sheet exposes a specific problem.
-   Do not infer semantics from signal statistics alone.
+   Inspect the rendered frames visually; do not infer creative intent from
+   signal statistics alone.
 
-3. Choose one primary lane. Use one matching recipe as a tested seed, or read
-   the overview and one focused capability detail when the request is bespoke.
-   A seed may be changed or combined with compatible catalog controls when the
-   contact sheet justifies it. Do not invent keys, exceed reported ranges, or
-   stack effects without a visual reason. Do not run the generic grade/LUT
-   resolver first; it adds irrelevant candidates and may download an unused
-   LUT. Use `media-treatment --selector "#hero" --analyze --json` only when
-   correction needs measured signal evidence.
-4. Persist pixel settings with `hyperframes media-treatment`; it validates and
-   merges a patch into the existing nested `data-color-grading` contract. Use registered
-   GSAP only for supported animated values and Registry overlay blocks only
-   for authored dressing.
-   ```bash
-   hyperframes media-treatment --selector "<selector>" \
-     --grading '<nested JSON patch>' --apply --json
-   ```
-   A selector that matches several images or videos patches every match, each
-   merged into its own current grading (the JSON reports `count` and each
-   target); run `--clear` first for an identical look, or add
-   `--selector-index` to patch only one.
-   For a temporal reveal, use the focused capability result's `animation`
-   contract. If it is `null`, the capability is static. Author the starting CSS
-   property inline on the real media element and return temporary treatment
-   values to neutral so the finished shot preserves its existing pixels.
-   Prefer that bounded media animation first; if an overlay is justified,
-   install the owned Registry block instead of recreating it with bespoke
-   overlay markup.
+3. Choose one restrained visual direction from `media-treatment-recipes.md` or
+   `grading.md`. Apply CSS `filter`, SVG `<feColorMatrix>`/`<feTurbulence>`,
+   subtle radial vignettes, or an offline registry overlay block
+   (`pimedia add <name>`) directly in your HyperFrames HTML.
+4. Keep typography, captions, logos, and UI layers outside the graded media
+   wrapper. For animated look transitions, drive CSS `filter` or custom
+   properties via a registered paused GSAP timeline (`fromTo`) and return
+   temporary effects to neutral cleanly.
    For correction and ordinary polish, keep those values as editable
    preset/adjustment JSON; do not generate a LUT for controls the realtime shader
    already owns.

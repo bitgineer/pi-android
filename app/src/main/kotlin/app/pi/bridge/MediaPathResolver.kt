@@ -186,6 +186,25 @@ object MediaPathResolver {
         return out.toList()
     }
 
+    /**
+     * Read-only bundled media asset roots (`.builtin-skills` under Ubuntu/Termux agent dirs)
+     * so `pimedia sfx path <name>`, bundled CSS themes, and frame presets can be read by
+     * `studio`, `media_library`, and WebView while credentials (`auth.json`, `device-bridge.json`)
+     * and ALL writes inside `agentDir` remain strictly blocked.
+     */
+    private fun readOnlyBuiltinSkillRoots(context: Context): List<String> {
+        val paths = piPaths(context)
+        val out = LinkedHashSet<String>()
+        for (dir in listOf(
+            File(paths.agentDir, ".builtin-skills"),
+            File(paths.ubuntuAgentDir, ".builtin-skills"),
+            File(paths.termux.agentDir, ".builtin-skills"),
+        )) {
+            addExpandedPath(out, dir)
+        }
+        return out.toList()
+    }
+
     internal fun isWithinAllowedRoots(canonicalPath: String, allowed: List<String>): Boolean {
         val aliases = expandAppDataAliases(canonicalPath)
         if (aliases.isEmpty()) return false
@@ -248,9 +267,29 @@ object MediaPathResolver {
         }
     }
 
-    /** True when [file] resolves inside any protected agent/bridge credential path. */
-    internal fun isSensitiveFile(context: Context, file: File): Boolean =
-        isPathBlocked(canonicalOf(file).path, blockedSensitivePaths(context))
+    /**
+     * Pure helper for read-only path policy: allows [canonicalPath] when it is within [allowed]
+     * and either not in [blocked] OR explicitly inside a read-only exception root such as
+     * `.builtin-skills` (never matching credential files).
+     */
+    internal fun isAllowedReadTarget(
+        canonicalPath: String,
+        allowed: List<String>,
+        blocked: List<String>,
+        readOnlyExceptions: List<String>,
+    ): Boolean {
+        if (readOnlyExceptions.isNotEmpty() && isWithinAllowedRoots(canonicalPath, readOnlyExceptions)) {
+            return true
+        }
+        return isWithinAllowedRoots(canonicalPath, allowed) && !isPathBlocked(canonicalPath, blocked)
+    }
+
+    /** True when [file] resolves inside any protected agent/bridge credential path (excluding read-only `.builtin-skills`). */
+    internal fun isSensitiveFile(context: Context, file: File): Boolean {
+        val canonical = canonicalOf(file).path
+        if (isWithinAllowedRoots(canonical, readOnlyBuiltinSkillRoots(context))) return false
+        return isPathBlocked(canonical, blockedSensitivePaths(context))
+    }
 
     private fun isAllowedTarget(
         canonicalPath: String,
@@ -316,13 +355,14 @@ object MediaPathResolver {
             throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "文件路径不能为空。"))
         }
         val readAllowed = allowedRoots(context) + readOnlyFontRoots()
+        val readExceptions = readOnlyBuiltinSkillRoots(context)
         val blocked = blockedSensitivePaths(context)
         var blockedMatch = false
 
         val direct = File(cleaned)
         if (direct.isAbsolute && direct.isFile) {
             val canonical = canonicalOf(direct)
-            if (isAllowedTarget(canonical.path, readAllowed, blocked)) return canonical
+            if (isAllowedReadTarget(canonical.path, readAllowed, blocked, readExceptions)) return canonical
             blockedMatch = true
         }
 
@@ -334,7 +374,7 @@ object MediaPathResolver {
             val f = File(candidate)
             if (!f.isFile) continue
             val canonical = canonicalOf(f)
-            if (isAllowedTarget(canonical.path, readAllowed, blocked)) return canonical
+            if (isAllowedReadTarget(canonical.path, readAllowed, blocked, readExceptions)) return canonical
             blockedMatch = true
         }
 

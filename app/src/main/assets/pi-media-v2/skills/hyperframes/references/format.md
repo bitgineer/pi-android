@@ -80,7 +80,7 @@ The detail behind the contract in `SKILL.md`. Full references: `pimedia docs com
 | `data-media-start`                             | Offset into the source media (a trim)                                                               |
 | `data-playback-rate`                           | Constant speed, 0.1–10                                                                              |
 | `data-has-audio="true"`                        | A `<video>` keeps its own sound; a timed `<video>` with neither this nor `muted` fails lint         |
-| `data-volume`, `data-fade-in`, `data-fade-out` | Gain (1 = 0 dB, up to 3.98 = +12 dB) and edge fades; envelopes use `data-automation` (`/media-use`) |
+| `data-volume`, `data-fade-in`, `data-fade-out` | Gain (1 = 0 dB, up to 3.98 = +12 dB), edge fades, and `data-auto-duck="true"` (see `media-audio-sfx`) |
 | `data-link`, `data-sync-origin`                | A video and audio edited as one (see Linked clips)                                                  |
 | `data-hidden`                                  | Hidden in preview and render; reversible                                                            |
 | `data-no-timeline`                             | On the root of a still composition: no timeline to wait for                                         |

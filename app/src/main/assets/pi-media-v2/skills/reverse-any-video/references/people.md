@@ -1,25 +1,13 @@
-# Re-shooting a person
+# Handling Live-Action & Talking-Head Shots (On-Device)
 
-Every person on screen, speaking or not, is re-shot with HeyGen so the original's face and the text burned over it never ship. What makes a re-shot person match is the original's own clip driving the motion, and one generated shot per original shot. The HyperFrames sign-in is enough; no API key is needed. Only when the person says not to use HeyGen, cut them on their own box instead and say the burned-in text came along.
+On Pi Android, live-action footage is edited and composited **locally** using Media3 hardware decode + HyperFrames overlays — there is no built-in cloud re-shoot or heavy ONNX video matting CLI.
 
-## The recipe
+## Recommended Local Workflow
 
-1. **One shot per original shot.** From `measure cuts`: a generated shot never spans a cut, jump cuts and punch-ins included. One take across a jump cut deletes the cut; a motion guide that crosses a cut makes HeyGen cut somewhere of its own. HeyGen makes 5–15 s: a shorter shot is asked for at 5 s and trimmed; a longer one is split where the original reframes, else chained: the next part's reference is the last frame of the one before.
-2. **A plate per shot:** a real frame of that shot at the source's aspect, with every drawn thing and every other face (a photo on the wall, a sticker) painted out, since HeyGen may animate the wrong face (`cv2.inpaint` for small marks, a temporal median where the person moves); it keeps the room sharp and true. Where drawn things are large or cross the person, an image edit cleans better (`pimedia media-use generate --type image --reference <frame>`, asked to remove the text and keep everything else); check it kept the room sharp.
-3. **Generate every shot at once,** in the background, and build the graphics while they render (each comes back in about a minute):
-
-   ```bash
-   pimedia media-use generate --type video --reference <plate> --motion <the original shot> \
-     --mask <x,y,w,h,a-b> --audio <the original voice over that shot> --aspect <the source's> --seconds <n> \
-     --prompt "<who, where, what they do, the camera>" --out <shot>.mp4
-   ```
-
-   `--motion` is the original shot itself, cut at its cut times: HeyGen follows its body and camera motion and takes the face from the plate. It also copies text burned into the guide, so give one `--mask` per drawn box in that shot (the clip's pixels and seconds). Mask the text's own box, never a full-width band: a gesture under a mask is lost. A person who does not speak gets no `--audio`.
-
-   A credit limit the person named: price every shot first with `--plan`, keep the people that fit, pass what is left as `--max-credits`, and ask before cutting a person to stay under it.
-
-4. **Check each shot as it arrives:** no cut inside it (generate prints `cuts_inside`, and refuses a guide with a cut; pass `--allow-cuts` only when you have read those frames and they are one shot, a whip or a flash), none of the original's text, the face box within 5% of the original's (`pimedia measure face`). Regenerate a failing shot once; then trim it to its good part. A shot HeyGen refuses or fails (`generation_failed`) gets one more try, test calls included, in this session or a resumed one; then stop and ask the person whether to keep the original's footage for now or drop the shot. A shot still waiting when generate stops after 30 minutes gets the same command once more (it picks up the same job and is not charged again); still waiting after that, treat it as failed, and build the rest meanwhile.
-5. **Frame it:** scale and move each shot so its face box sits on the original's at the shot's start and end (`pimedia measure face <shot> --against <video> --from a --to b` prints the `scale`, `x`, `y` to set), tweening between them only where the original's camera moves. The framing jumps at cuts and nowhere else.
-6. **Text behind the person:** where the original's text passes behind them, cut them out of the shot (`pimedia remove-background <shot> -o <cutout>.webm`) and stack shot, text, cutout.
-
-Keep the original's voice as the soundtrack and the shots muted. Do not clone voices or make avatars for a re-shoot: the original voice drives the lips. The people inside a photo, a collage or a screenshot are sub-assets, cut with it.
+1. **Split cleanly on cuts.** Run `media_library` `scene_cuts` on the reference video so each live-action shot has exact `data-in` / `data-out` boundaries. Never stretch a single continuous transform across a jump cut or punch-in.
+2. **Keep the original audio sample-accurate.** Reference the original clip once as an `<audio src="<video>" data-start="0s" data-volume="1.0">` track and mark individual trimmed `<video>` segments with `muted playsinline` so cuts never introduce audio pops or drift.
+3. **Match framing and camera moves.** Position and scale each `<video>` layer to match the reference framing at the shot's start and end (check with `studio` `still` against reference `frames`), tweening scale/translation with GSAP only where the original camera actually moves. Framing jumps strictly at cuts.
+4. **Replacing or cleaning footage.**
+   - If the user provides their own replacement clip or photo from Android Gallery (`media_library` `list`), drop it into the matching shot slot with `object-fit: cover` and matching `data-start` / `data-duration`.
+   - If the original clip has burned-in text you are replacing, either crop/reframe cleanly if the text sits in a margin, cover it with a matching opaque card/lower-third where appropriate, or let the user know the source clip retains its original burned-in text.
+5. **Text behind a subject (pre-cut alpha assets).** If the user supplies a transparent foreground cutout (`.png` for a freeze-frame or transparent `.webm` video), stack the base `<video>` (`z-index: 1`), the headline/caption (`z-index: 2`), and the foreground cutout wrapper (`z-index: 3`) inside one shared camera group so punch-ins move both layers in lockstep.

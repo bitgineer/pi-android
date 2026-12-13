@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -231,4 +231,86 @@ test("resolveMaybeLocal strips leading @, preserves file:// and content://, and 
 	assert.equal(resolveMaybeLocal("@content://media/external/video/media/42"), "content://media/external/video/media/42");
 	assert.equal(resolveMaybeLocal("~/videos/a.mp4"), resolve(join(homedir(), "videos/a.mp4")));
 	assert.equal(resolveMaybeLocal("@~/clip.mp4"), resolve(join(homedir(), "clip.mp4")));
+});
+
+test("CLI upstream parity: init, docs, info, multi-timestamp still, --target-size-mb, --vars, and executable /bin/sh wrapper", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pimedia-parity-"));
+	const requests = [];
+	const server = createServer((req, res) => {
+		let raw = "";
+		req.on("data", (c) => (raw += c));
+		req.on("end", () => {
+			const body = JSON.parse(raw || "{}");
+			requests.push({ url: req.url, body });
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ ok: true, outputPath: body.outputPath || join(dir, "mock.png"), timeMs: body.timeMs }));
+		});
+	});
+	await new Promise((r) => server.listen(0, "127.0.0.1", r));
+	const { port } = server.address();
+	const bridgeFile = join(dir, "device-bridge.json");
+	await writeFile(bridgeFile, JSON.stringify({ port, token: "test-tok", skillsDir: SKILLS_DIR }));
+
+	// Build an executable #!/bin/sh wrapper identical to DeviceBridgeController.buildPimediaWrapperScript
+	const wrapperPath = join(dir, "pimedia");
+	await writeFile(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${PIMEDIA_PATH}" "$@"\n`, "utf8");
+	await chmod(wrapperPath, 0o755);
+
+	const env = { ...process.env, PI_ANDROID_BRIDGE_FILE: bridgeFile, PIMEDIA_SKILLS_DIR: SKILLS_DIR };
+
+	try {
+		// 1. Direct execution via #!/bin/sh wrapper (no /usr/bin/env dependency)
+		const projDir = join(dir, "scaffolded");
+		const initOut = JSON.parse(
+			(await execFileAsync(wrapperPath, ["init", projDir, "--width", "1280", "--height", "720", "--fps", "24", "--duration", "6s", "--theme", "bold", "--title", "Hello Pi"], { env })).stdout,
+		);
+		assert.equal(initOut.ok, true);
+		assert.equal(initOut.width, 1280);
+		assert.equal(initOut.height, 720);
+		assert.equal(initOut.fps, 24);
+		const htmlContent = await readFile(join(projDir, "index.html"), "utf8");
+		assert.match(htmlContent, /Hello Pi/);
+		assert.match(htmlContent, /bold\.css/);
+
+		// 2. `pimedia info` parses composition metadata & clips
+		const infoOut = JSON.parse((await execFileAsync(wrapperPath, ["info", projDir], { env })).stdout);
+		assert.equal(infoOut.width, 1280);
+		assert.equal(infoOut.height, 720);
+		assert.equal(infoOut.fps, 24);
+
+		// 3. `pimedia docs list` & `pimedia docs format` & `pimedia docs troubleshooting`
+		const docsList = JSON.parse((await execFileAsync(wrapperPath, ["docs", "list"], { env })).stdout);
+		assert.ok(docsList.topics.includes("format"));
+		assert.ok(docsList.topics.includes("troubleshooting"));
+		const formatDoc = (await execFileAsync(wrapperPath, ["docs", "format"], { env })).stdout;
+		assert.match(formatDoc, /Composition format/);
+
+		// 4. Multi-timestamp `pimedia still --at 0.5s,1.5s,3.0s -o stillsDir`
+		const stillsDir = join(dir, "stills");
+		const multiStill = JSON.parse(
+			(await execFileAsync(wrapperPath, ["still", projDir, "--at", "0.5s,1.5s,3.0s", "--no-end", "-o", stillsDir], { env })).stdout,
+		);
+		assert.equal(multiStill.ok, true);
+		assert.equal(multiStill.count, 3);
+		assert.deepEqual(
+			requests.slice(-3).map((r) => r.body.timeMs),
+			[500, 1500, 3000],
+		);
+		assert.match(requests[requests.length - 3].body.outputPath, /frame-00-at-0\.5s\.png$/);
+		assert.match(requests[requests.length - 1].body.outputPath, /frame-02-at-3s\.png$/);
+
+		// 5. `--target-size-mb` & `--vars` forwarded cleanly to `/app/studio/render`
+		await execFileAsync(
+			wrapperPath,
+			["render", projDir, "--target-size-mb", "0.5", "--vars", '{"title":"Custom"}', "-o", join(dir, "out.mp4")],
+			{ env },
+		);
+		const renderReq = requests[requests.length - 1];
+		assert.equal(renderReq.url, "/app/studio/render");
+		assert.equal(renderReq.body.targetSizeMb, 0.5);
+		assert.deepEqual(renderReq.body.variables, { title: "Custom" });
+	} finally {
+		server.close();
+		await rm(dir, { recursive: true, force: true });
+	}
 });

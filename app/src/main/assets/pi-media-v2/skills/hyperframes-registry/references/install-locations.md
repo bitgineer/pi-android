@@ -16,7 +16,7 @@ The `target` field in each item's `registry-item.json` specifies a default insta
 
 ## hyperframes.json
 
-Created automatically by `hyperframes init`. If it doesn't exist when you run `add`, the CLI creates it with defaults:
+Created by `pimedia init` or manually when you want custom install paths. By default `pimedia add <name> [destDir]` writes straight into `destDir` (or `compositions/`):
 
 ```json
 {

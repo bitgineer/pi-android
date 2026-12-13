@@ -17,9 +17,9 @@ Sound is half of how a film feels, and the viewer notices a silent one before an
 
 ## 3. Music
 
-The person's own track first, as given. Else search the catalog (`/media-use`, `bgm`) with the film's feel and tempo, not its subject ("tense minimal pulse building to a bright drop, 120 bpm"), and read a few results before keeping one. Enter at the track's strongest bar, not a quiet intro; end on a bar line with a short fade under the end card.
+Use the user's own music file from the workspace or Android Gallery (`media_library` `list` with `kind: "audio"`). Enter at the track's strongest bar (`data-in` / `trimStartMs`), not a quiet intro; end on a bar line with a short `data-fade-out` under the end card.
 
-With no music source (no `heygen` sign-in and no local model), deliver silent and say so in one line with how to add one. Do not spend the run building an audio chain or writing music in code: nobody can hear whether it is good.
+With no music file provided, use the 19 bundled offline SFX (`pimedia sfx list`) for visual punctuation or deliver silent and tell the user in one line how to supply a track. Do not spend the run synthesising music in code: nobody can hear whether it is good.
 
 ## 4. Effects
 
@@ -41,4 +41,4 @@ Few and exact: every effect has a cause on screen, and too many read as a templa
 
 ## 5. Levels
 
-Music under a voice sits around 0.14 volume; nothing clips (AI audio often does). Keep each file's true peak at −1 dBTP or lower and the mix around −16 to −14 LUFS for social, `pimedia normalize-audio` to match levels (`/media-use`). Check the rendered file with `pimedia media analyze-audio <video> --json`: sound present, hits where the picture hits, loudness in range. Say in the delivery note that it was measured, not heard (`review.md` §4).
+Music under a voice sits around `0.15–0.30` volume (or use `data-auto-duck="true"` / `duckWindows` from `media_library` `analyze_audio` `speechRanges`); nothing clips. Keep each track's true peak at −1 dBTP or lower and the mix around −16 to −14 LUFS for social by measuring with `pimedia media analyze-audio <file>` and adjusting `data-volume` / `gain` accordingly. Check the rendered output with `pimedia media analyze-audio <video>`: sound present, hits where the picture hits, loudness in range. Say in the delivery note that it was measured, not heard (`review.md` §4).

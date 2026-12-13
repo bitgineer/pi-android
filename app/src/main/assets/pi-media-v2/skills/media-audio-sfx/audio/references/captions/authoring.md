@@ -4,7 +4,7 @@
 
 **The live search is the source of truth for what the registry has.** The table(s) below are a hand-maintained sample and under-cover by design: run `pimedia catalog --query "<what you want>" --json` — it needs nothing installed — before concluding the registry lacks something. Item names here are checked against `registry/registry.json` by `bun run lint:skills`.
 
-Before authoring: confirm the transcript came from the right Whisper model. CLI default `small.en` silently translates non-English audio — see [`../transcribe.md`](../transcribe.md) → "Language Rule" and [`transcript-handling.md`](transcript-handling.md) for the mandatory quality check.
+Before authoring: verify your word/phrase transcript timings and clean out any non-word tokens — see [`transcript-handling.md`](transcript-handling.md) for the quality checklist.
 
 Analyze spoken content to determine caption style. If user specifies a style, use that. Otherwise, detect tone from the transcript.
 
@@ -17,7 +17,7 @@ Analyze spoken content to determine caption style. If user specifies a style, us
 ]
 ```
 
-`id` (`w0`, `w1`, …) is the stable reference for per-word overrides and is added by `hyperframes transcribe`. It's optional for backwards compatibility with hand-authored transcripts. See [`../transcribe.md`](../transcribe.md) → "Output Shape" for how this is produced, and [`transcript-handling.md`](transcript-handling.md) for cleanup before consumption.
+`id` (`w0`, `w1`, …) is an optional stable reference for per-word overrides. See [`transcript-handling.md`](transcript-handling.md) for supported input shapes and cleanup before consumption.
 
 ## Style Detection (When No Style Specified)
 

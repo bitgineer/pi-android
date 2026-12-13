@@ -38,12 +38,15 @@ Unified engine for **both** HyperFrames HTML/CSS/SVG/WebGL projects **and** decl
 - `cache_clear` — Clear the 180 MB content-addressed segment cache.
 
 ## 3. `pimedia` CLI (Ubuntu & Termux)
-Run directly from bash for scripting, offline HyperFrames registry lookup, and asset installation:
+Run directly from bash for scripting, project scaffolding, offline HyperFrames registry lookup, and asset installation:
+- `pimedia init [dir] [--width 1080 --height 1920 --fps 30 --duration 5s --theme bold --title "..."]` — Scaffolds a ready-to-render HyperFrames composition offline.
+- `pimedia docs [list | <topic>]` — Prints bundled offline HyperFrames craft & audio reference guides (e.g. `format`, `runtimes`, `motion`, `captions`, `sound`, `review`, `sfx`).
+- `pimedia info|timeline <projectDir|index.html>` — Summarizes root dimensions, fps, duration, and every timed clip (`absStart`/`absEnd`).
 - `pimedia catalog --query "<intent>" [--tag <tag>] [--type component|block|example] --json`
 - `pimedia add <name> [destDir] --json` — Installs any of the **456 bundled offline** components/blocks/examples in ~25 ms (no internet required).
 - `pimedia themes` / `pimedia theme <bold|editorial|neutral> [destDir]`
 - `pimedia sfx list` / `pimedia sfx path <name>` — 19 bundled offline MP3 sound effects.
-- `pimedia check|still|preview|render|pdf <projectDir|index.html|timeline.json>`
+- `pimedia check|still|preview|render|pdf <projectDir|index.html|timeline.json>` (supports multi-timestamp `pimedia still --at 0.5s,1.5s,3.0s -o stillsDir`, `--target-size-mb <N>`, and `--vars '{...}'`; `render`/`preview`/`still` surface any deprecation `warnings` & `issues` directly in the response).
 - `pimedia media list|albums|probe|frames|strip|contact-sheet|scene-cuts|scan|analyze-audio|exif|import|save`
 
 ## Related Skills

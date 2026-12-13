@@ -1,46 +1,12 @@
-# Transcription
+# Transcription & Speech Timing (Pi Android)
 
-Create normalized word-level timestamps. **Always specify `--model` explicitly** — `pimedia transcribe` uses `small.en` as its default whisper model, which silently translates non-English audio into English.
+Pi Android does **not** bundle heavy desktop Whisper/Parakeet ASR models inside `pimedia`. To produce word- or phrase-level timings for captions on mobile:
 
-```bash
-pimedia transcribe audio.mp3  --model small.en             # known English
-pimedia transcribe video.mp4  --model small --language es  # known Spanish
-pimedia transcribe audio.mp3  --model small                # unknown language (auto-detect)
-pimedia transcribe subtitles.srt                           # import existing
-pimedia transcribe subtitles.vtt
-pimedia transcribe openai-response.json
-```
+## Local Timing Workflow
 
-## Language Rule (Non-Negotiable)
-
-`.en` models (`tiny.en` / `base.en` / `small.en` / `medium.en`) **translate** non-English audio into English. This silently destroys the original language.
-
-1. **Known English** → `--model small.en` (or `medium.en` for music / noisy audio)
-2. **Known non-English** → `--model small --language <iso-code>` (no `.en` suffix)
-3. **Unknown language** → `--model small` (whisper auto-detects)
-
-**The CLI's default whisper model is `small.en`** — do not rely on it; always pass `--model` to make the choice explicit. `--language` also filters out non-target-language segments from mixed-language audio.
-
-## Model Sizes
-
-| Model      | Size   | Speed    | When                                  |
-| ---------- | ------ | -------- | ------------------------------------- |
-| `tiny`     | 75 MB  | Fastest  | Quick previews, smoke tests           |
-| `base`     | 142 MB | Fast     | Short clips, clear audio              |
-| `small`    | 466 MB | Moderate | Default for most multilingual content |
-| `medium`   | 1.5 GB | Slow     | Music with vocals, noisy audio        |
-| `large-v3` | 3.1 GB | Slowest  | Production quality                    |
-
-### Picking a model by content type
-
-1. Speech over silence / light background → `small.en`
-2. Speech over music, or music with vocals → start with `medium.en`
-3. Produced music track (vocals + full instrumentation) → start with `medium.en`; expect to need manual lyrics or an external API ([`captions/transcript-handling.md`](captions/transcript-handling.md) → "Using External Transcription APIs")
-4. Multilingual → `medium` or `large-v3` (no `.en` suffix), pair with `--language`
-
-## Output Shape
-
-Compositions consume a flat array of word objects. The `id` (`w0`, `w1`, …) is added during normalization for stable references in caption overrides; optional for backwards compatibility.
+1. **Use existing `.srt` / `.vtt` / JSON transcripts** supplied by the user whenever available.
+2. **Measure speech segments on-device**: run `pimedia media analyze-audio <file>` (or `media_library` `analyze_audio`) to extract exact `speechRanges` (start/end ms of spoken phrases) and align a known script cleanly across spoken intervals.
+3. **External ASR API (optional)**: if the user has an OpenAI or Groq API key configured in their environment, call their transcription endpoint with `timestamp_granularities[]=word` and normalize into:
 
 ```json
 [
@@ -49,4 +15,7 @@ Compositions consume a flat array of word objects. The `id` (`w0`, `w1`, …) is
 ]
 ```
 
-For mandatory caption-quality checks, retry rules, and the OpenAI/Groq Whisper API import path, see `captions/transcript-handling.md`.
+## Non-English & CJK Notes
+
+- For Chinese, Japanese, and other unspaced scripts, split lines into readable 4–12 character phrases and distribute timing proportionally by character count within each spoken segment.
+- Always clean out hallucinated silence-tail lines and non-word tokens (see `captions/transcript-handling.md`) before wiring caption groups.

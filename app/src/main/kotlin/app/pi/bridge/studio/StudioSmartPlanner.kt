@@ -402,15 +402,24 @@ object StudioSmartPlanner {
         return md.digest().joinToString("") { "%02x".format(it) }.take(28)
     }
 
+    /** Conservative fixed MP4 container/moov/stbl overhead in bytes for tight targetSizeMb budgets. */
+    internal const val FIXED_MP4_CONTAINER_OVERHEAD_BYTES = 24_000.0
+
     fun resolveEffectiveAudioBitrate(
         explicitAudioBitrate: Int = 0,
         targetSizeMb: Double? = null,
         durationMs: Long = 0L,
+        hasAudio: Boolean = true,
     ): Int {
+        if (!hasAudio) return 0
         if (explicitAudioBitrate > 0) return explicitAudioBitrate.coerceIn(24_000, 512_000)
         if (targetSizeMb != null && targetSizeMb > 0.0 && durationMs > 0L) {
-            val totalBps = ((targetSizeMb * 8_000_000.0) / (durationMs / 1000.0)).roundToInt()
-            return minOf(128_000, (totalBps * 0.22).roundToInt()).coerceIn(24_000, 192_000)
+            val targetBytes = targetSizeMb * 1_000_000.0
+            val usableBytes = (targetBytes * 0.96 - FIXED_MP4_CONTAINER_OVERHEAD_BYTES)
+                .coerceAtLeast(targetBytes * 0.50)
+            val durationSec = (durationMs / 1000.0).coerceAtLeast(0.1)
+            val totalBps = ((usableBytes * 8.0) / durationSec).roundToInt()
+            return minOf(96_000, (totalBps * 0.16).roundToInt()).coerceIn(24_000, 128_000)
         }
         return 192_000
     }
@@ -424,12 +433,24 @@ object StudioSmartPlanner {
         targetSizeMb: Double? = null,
         durationMs: Long = 0L,
         audioBitrate: Int = 192_000,
+        hasAudio: Boolean = true,
     ): Int {
         if (explicitBitrate > 0) return explicitBitrate.coerceIn(48_000, 80_000_000)
         if (targetSizeMb != null && targetSizeMb > 0.0 && durationMs > 0L) {
-            val totalBps = ((targetSizeMb * 8_000_000.0 * 0.72) / (durationMs / 1000.0)).roundToInt()
-            val effAudio = resolveEffectiveAudioBitrate(audioBitrate, targetSizeMb, durationMs)
-            return (totalBps - effAudio).coerceIn(48_000, 80_000_000)
+            val targetBytes = targetSizeMb * 1_000_000.0
+            val usablePayloadBytes = (targetBytes * 0.96 - FIXED_MP4_CONTAINER_OVERHEAD_BYTES)
+                .coerceAtLeast(targetBytes * 0.50)
+            val durationSec = (durationMs / 1000.0).coerceAtLeast(0.1)
+            val effAudio = if (hasAudio) {
+                resolveEffectiveAudioBitrate(audioBitrate, targetSizeMb, durationMs, hasAudio = true)
+            } else {
+                0
+            }
+            val audioBytes = (effAudio / 8.0) * durationSec
+            val videoBytesBudget = (usablePayloadBytes - audioBytes).coerceAtLeast(16_000.0)
+            // Reserve 22% headroom for hardware VBR / initial keyframe burst so pass 1 lands inside budget.
+            val videoBps = ((videoBytesBudget * 8.0 / durationSec) * 0.78).roundToInt()
+            return videoBps.coerceIn(48_000, 80_000_000)
         }
         val pixelsPerSec = width.toDouble() * height.toDouble() * fps.coerceAtLeast(15).toDouble()
         val bpp = when (quality.lowercase()) {
@@ -438,6 +459,32 @@ object StudioSmartPlanner {
             else -> 0.115
         }
         return (pixelsPerSec * bpp).roundToInt().coerceIn(800_000, 50_000_000)
+    }
+
+    /**
+     * Closed-loop bitrate scaling for a `targetSizeMb` retry pass once the actual output byte size
+     * of the previous pass is known. Subtracts fixed MP4 container + audio byte costs before scaling
+     * so small files (e.g. 0.5 MB) converge tightly within budget.
+     */
+    fun computeRetryVideoBitrate(
+        currentVideoBps: Int,
+        targetBytes: Long,
+        actualBytes: Long,
+        durationMs: Long,
+        audioBitrateBps: Int,
+        hasAudio: Boolean,
+    ): Int {
+        if (currentVideoBps <= 48_000 || actualBytes <= 0L || targetBytes <= 0L) return 48_000
+        val durationSec = (durationMs / 1000.0).coerceAtLeast(0.1)
+        val audioBytes = if (hasAudio && audioBitrateBps > 0) (audioBitrateBps / 8.0) * durationSec else 0.0
+        val measuredVideoBytes = (actualBytes.toDouble() - FIXED_MP4_CONTAINER_OVERHEAD_BYTES - audioBytes)
+            .coerceAtLeast(actualBytes.toDouble() * 0.35)
+        val desiredVideoBytes = (targetBytes.toDouble() * 0.94 - FIXED_MP4_CONTAINER_OVERHEAD_BYTES - audioBytes)
+            .coerceAtLeast(12_000.0)
+        val scale = (desiredVideoBytes / measuredVideoBytes).coerceIn(0.18, 0.85)
+        val scaled = (currentVideoBps * scale * 0.90).roundToInt()
+        val guaranteedStepDown = (currentVideoBps * 0.82).roundToInt()
+        return minOf(scaled, guaranteedStepDown).coerceIn(48_000, currentVideoBps)
     }
 }
 

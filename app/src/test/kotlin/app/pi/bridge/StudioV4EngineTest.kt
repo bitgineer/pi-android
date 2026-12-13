@@ -375,7 +375,7 @@ class StudioV4EngineTest {
         val brHigh = StudioSmartPlanner.resolveTargetBitrate(1080, 1920, 30, "high")
         assertTrue("Expected fast < balanced < high ($brFast < $brBalanced < $brHigh)", brFast < brBalanced && brBalanced < brHigh)
 
-        // Explicit targetSizeMb calculation (with 28% hardware encoder/muxer overhead budget)
+        // Explicit targetSizeMb calculation (subtracts fixed MP4 container + 4% muxer slack + audio + 22% VBR headroom)
         val brTarget = StudioSmartPlanner.resolveTargetBitrate(
             width = 1080,
             height = 1920,
@@ -385,7 +385,7 @@ class StudioV4EngineTest {
             durationMs = 10_000L,
             audioBitrate = 192_000,
         )
-        assertEquals(5_568_000, brTarget)
+        assertEquals(5_825_664, brTarget)
 
         // Small targetSizeMb (0.05 MB over 5s = 80 kbps total) must scale both audio & video down cleanly
         val smallAudio = StudioSmartPlanner.resolveEffectiveAudioBitrate(
@@ -834,5 +834,109 @@ class StudioV4EngineTest {
         assertFalse(WebViewLocalMediaResponder.isCrossOriginSubresource(mapOf("Referer" to "https://$localDomain/index.html")))
         assertTrue(WebViewLocalMediaResponder.isCrossOriginSubresource(mapOf("Origin" to "https://evil.example")))
         assertTrue(WebViewLocalMediaResponder.isCrossOriginSubresource(mapOf("Referer" to "https://$localDomain.evil.example/")))
+    }
+
+    @Test
+    fun `MediaPathResolver allows read-only builtin-skills assets while blocking credentials in both Ubuntu and Termux`() {
+        val ubuntuRoot = "/data/user/0/app.pi/files/rootfs/root"
+        val termuxHome = "/data/user/0/app.pi/files/termux/home"
+        val ubuntuAgent = "$ubuntuRoot/.pi/agent"
+        val termuxAgent = "$termuxHome/.pi/agent"
+        val allowed = listOf(ubuntuRoot, termuxHome)
+        val blocked = listOf(ubuntuAgent, termuxAgent)
+        val readOnly = listOf("$ubuntuAgent/.builtin-skills", "$termuxAgent/.builtin-skills")
+
+        // Bundled SFX & themes under .builtin-skills must be readable in BOTH Ubuntu and Termux
+        assertTrue(
+            MediaPathResolver.isAllowedReadTarget(
+                "$ubuntuAgent/.builtin-skills/media-audio-sfx/assets/sfx/whoosh.mp3",
+                allowed,
+                blocked,
+                readOnly,
+            ),
+        )
+        assertTrue(
+            MediaPathResolver.isAllowedReadTarget(
+                "$termuxAgent/.builtin-skills/hyperframes/themes/bold.css",
+                allowed,
+                blocked,
+                readOnly,
+            ),
+        )
+
+        // Normal workspace file stays readable
+        assertTrue(MediaPathResolver.isAllowedReadTarget("$termuxHome/video/clip.mp4", allowed, blocked, readOnly))
+
+        // Credentials & bridge configs inside agentDir MUST stay strictly blocked
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$ubuntuAgent/auth.json", allowed, blocked, readOnly))
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$termuxAgent/device-bridge.json", allowed, blocked, readOnly))
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$ubuntuAgent/sessions/s1.jsonl", allowed, blocked, readOnly))
+        // Prefix confusion attack (.builtin-skills-evil) MUST stay blocked
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$termuxAgent/.builtin-skills-evil/secret.txt", allowed, blocked, readOnly))
+    }
+
+    @Test
+    fun `StudioSmartPlanner closed-loop retry bitrate, PiStudioEngine render warnings, and window __hyperframes helpers`() {
+        // 1. Closed-loop retry bitrate drops cleanly when 0.5 MB target overshoots to 0.622 MB
+        val pass1Bps = StudioSmartPlanner.resolveTargetBitrate(
+            width = 640,
+            height = 360,
+            fps = 24,
+            quality = "balanced",
+            targetSizeMb = 0.5,
+            durationMs = 5_000L,
+            audioBitrate = 0,
+            hasAudio = true,
+        )
+        val pass2Bps = StudioSmartPlanner.computeRetryVideoBitrate(
+            currentVideoBps = pass1Bps,
+            targetBytes = 500_000L,
+            actualBytes = 622_000L,
+            durationMs = 5_000L,
+            audioBitrateBps = 96_000,
+            hasAudio = true,
+        )
+        assertTrue("Retry bitrate must drop meaningfully ($pass2Bps < $pass1Bps)", pass2Bps in 48_000 until (pass1Bps * 85 / 100))
+
+        // Silent targetSizeMb must allocate 0 audio bitrate
+        assertEquals(
+            0,
+            StudioSmartPlanner.resolveEffectiveAudioBitrate(
+                explicitAudioBitrate = 192_000,
+                targetSizeMb = 0.5,
+                durationMs = 5_000L,
+                hasAudio = false,
+            ),
+        )
+
+        // 2. Deprecated CapCut fields surface as warnings & structured issues on render/preview/still responses
+        val legacyIr = StudioTimelineIr.parseTimelineJson(
+            JSONObject()
+                .put("colorGrade", "cinema")
+                .put("clips", JSONArray().put(JSONObject().put("source", "/w/a.mp4").put("durationMs", 2000).put("transition", "fade"))),
+        )
+        val (warningStrings, warningIssues) = PiStudioEngine.collectResultWarnings(
+            ir = legacyIr,
+            planWarnings = listOf("planner note"),
+            runtimeWarnings = listOf("runtime note"),
+        )
+        assertTrue("Must surface deprecated visual effects warning", warningStrings.any { it.contains("use-hyperframes-for-visual-effects") })
+        assertTrue("Must include planner warning", warningStrings.contains("planner note"))
+        assertTrue("Must include runtime warning", warningStrings.contains("runtime note"))
+        assertTrue("Must preserve structured warning issues", warningIssues.length() >= 1)
+
+        // 3. Official upstream window.__hyperframes helpers injected into deterministic clock shim
+        val shimmed = StudioGpuEffects.injectDeterministicClockShim(
+            html = "<html><body><div data-composition-id=\"r\" data-width=\"1080\" data-height=\"1920\" data-duration=\"3s\">Hi</div></body></html>",
+            authoredW = 1080,
+            authoredH = 1920,
+            renderW = 1080,
+            renderH = 1920,
+            transparentBg = false,
+        )
+        assertTrue(shimmed.contains("window.__hyperframes"))
+        assertTrue(shimmed.contains("getVariables"))
+        assertTrue(shimmed.contains("fitTextFontSize"))
+        assertTrue(shimmed.contains("pretext"))
     }
 }

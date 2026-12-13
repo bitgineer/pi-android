@@ -1,35 +1,16 @@
-# TTS → Captions
+# Narration → Captions (Pi Android)
 
-When no recorded voiceover exists, generate one and obtain word-level caption timing. Two paths depending on which TTS provider is in use:
+When building a narrated video with synchronized captions on Pi Android:
 
-## Path A — HeyGen (single call, no Whisper)
-
-HeyGen returns word timestamps in the same response as the audio. Use the
-bundled REST helper (the `hyperframes tts` command is Kokoro-only):
-
-```bash
-node <SKILL_DIR>/audio/scripts/heygen-tts.mjs \
-  script.txt --output narration.wav --words narration.words.json
-```
-
-`narration.words.json` is already in the `[{ id, text, start, end }]` shape the captions pipeline consumes — no separate transcribe pass.
-
-## Path B — Gemini / ElevenLabs / Kokoro (TTS → transcription)
-
-These adapters supply audio without word data. The shared audio engine runs
-transcription automatically when timings are absent. For Gemini, use the
-request in [Text to speech](tts.md#gemini-narration), then consume
-`audio_meta.json` → `voices[].words`.
-
-For a standalone local Kokoro generation, generate the audio, then transcribe:
-
-```bash
-pimedia tts script.txt --voice af_heart --output narration.wav
-pimedia transcribe narration.wav --model small.en   # voice af_heart is American English
-```
-
-Whisper extracts precise word boundaries from the generated audio, so caption timing matches delivery without hand-tuning. Match `--model` to the voice's language (use `small.en` for `a`/`b` prefixes, `small --language <code>` otherwise). Then consume `transcript.json` via the caption references in `captions/`.
-
-For Gemini, verify that transcription preserved the script, especially names,
-numbers, and delivery pauses. If `words` is empty, resolve the transcription
-failure before captioning. Generate and align again after changing the read.
+1. **Prepare the narration file** (user recording from Gallery/workspace or an `.mp3`/`.wav` generated via an external TTS API in `assets/voice/`).
+2. **Analyze speech boundaries on-device**:
+   ```bash
+   pimedia media analyze-audio assets/voice/narration.mp3
+   ```
+   Use the returned `durationMs` to set your scene lengths and `speechRanges` to align caption groups (or align word timestamps returned by your external TTS/ASR API).
+3. **Wire caption components offline**:
+   ```bash
+   pimedia catalog --tag caption-style --json
+   pimedia add caption-highlight ./compositions --json
+   ```
+4. **Fit & verify**: size caption groups with `window.__hyperframes.fitTextFontSize(...)`, add a hard `tl.set(el, { opacity: 0, visibility: "hidden" }, end)` exit on every group, and inspect key timestamps with `pimedia still <projectDir> --at 0.5s,2.5s,5.0s -o verify-captions/`.

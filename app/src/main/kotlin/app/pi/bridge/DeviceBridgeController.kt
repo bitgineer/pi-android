@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 
@@ -31,7 +32,7 @@ object DeviceBridgeController {
 
     private const val MEDIA_ASSETS_ROOT = "pi-media-v2"
     private const val MEDIA_V4_STAMP_NAME = ".pi-media-v4.stamp"
-    private const val MEDIA_V4_STAMP_VALUE = "v4.3.1"
+    private const val MEDIA_V4_STAMP_VALUE = "v4.4.0"
 
     private val CORE_MEDIA_SKILLS: List<String> = listOf(
         "android-media",
@@ -197,6 +198,14 @@ object DeviceBridgeController {
             if (!isRunning()) {
                 start(appContext)
             } else {
+                // Re-stage CLI & skills for newly provisioned or switched guest systems
+                // (e.g., booting Ubuntu first and later installing/switching to Termux).
+                // Fast-paths in <2ms when stamp and wrapper already match.
+                val paths = PiPaths(
+                    filesDir = appContext.filesDir,
+                    nativeLibDir = File(appContext.applicationInfo.nativeLibraryDir),
+                )
+                runCatching { stageMediaCliAndSkills(appContext, paths) }
                 refreshTokenSnapshot(appContext)
             }
         } else {
@@ -352,20 +361,26 @@ object DeviceBridgeController {
             if (!stampMatches || !scriptHostFile.isFile) {
                 copyAssetFile(assets, "$MEDIA_ASSETS_ROOT/pimedia.mjs", scriptHostFile)
             }
+            if (scriptHostFile.isFile) {
+                runCatching { scriptHostFile.setReadable(true, false) }
+            }
             val binDir = layout.hostFdFile.parentFile
             if (binDir != null && (binDir.isDirectory || binDir.mkdirs())) {
                 val wrapperFile = File(binDir, "pimedia")
                 val wrapperBody = buildPimediaWrapperScript(layout)
                 val isSymlink = runCatching {
-                    wrapperFile.canonicalFile != File(binDir.canonicalFile, wrapperFile.name)
+                    Files.isSymbolicLink(wrapperFile.toPath()) ||
+                        wrapperFile.canonicalFile != File(binDir.canonicalFile, wrapperFile.name)
                 }.getOrDefault(false)
                 val needsWrite = isSymlink ||
                     !wrapperFile.isFile ||
+                    !wrapperFile.canExecute() ||
                     runCatching { wrapperFile.readText() != wrapperBody }.getOrDefault(true)
                 if (needsWrite) {
-                    // Unlink first so stale symlinks from older releases are replaced instead of followed.
+                    // Unlink first so stale/dangling symlinks from older releases are replaced instead of followed.
                     runCatching { wrapperFile.delete() }
                     wrapperFile.writeText(wrapperBody, Charsets.UTF_8)
+                    wrapperFile.setReadable(true, false)
                     wrapperFile.setExecutable(true, false)
                 }
             }
@@ -439,8 +454,10 @@ object DeviceBridgeController {
             GuestSystem.Ubuntu -> "/bin/sh"
             GuestSystem.Termux -> {
                 val prefix = layout.guestNode.substringBeforeLast("/bin/", missingDelimiterValue = "")
+                val hostBinDir = layout.hostFdFile.parentFile
+                val hasHostSh = hostBinDir != null && File(hostBinDir, "sh").exists()
                 val termuxSh = if (prefix.isNotEmpty()) "$prefix/bin/sh" else ""
-                if (termuxSh.isNotEmpty() && File(termuxSh).isFile) termuxSh else "/system/bin/sh"
+                if (termuxSh.isNotEmpty() && (hasHostSh || File(termuxSh).exists())) termuxSh else "/system/bin/sh"
             }
         }
         return buildPimediaWrapperScript(

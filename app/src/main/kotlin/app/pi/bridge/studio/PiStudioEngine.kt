@@ -450,7 +450,7 @@ object PiStudioEngine {
 
         val guestOut = MediaPathResolver.toGuestPath(context, outFile)
         val fileLen = outFile.length()
-        return JSONObject()
+        val result = JSONObject()
             .put("path", guestOut)
             .put("outputPath", guestOut)
             .put("hostPath", outFile.absolutePath)
@@ -460,6 +460,8 @@ object PiStudioEngine {
             .put("height", ir.height)
             .put("timeMs", timeMs)
             .put("format", ext)
+        attachWarnings(result, ir, compiled.plan, emptyList())
+        return result
     }
 
     /**
@@ -1200,6 +1202,7 @@ object PiStudioEngine {
 
                     var capturedVerify: List<StudioGpuEffects.InPipelineFrameTapEffect.CapturedFrame> = emptyList()
                     var workersUsed = 1
+                    val runtimeWarnings = ArrayList<String>()
 
                     if (canParallelSplit) {
                         workersUsed = plan.parallelWorkers
@@ -1227,6 +1230,7 @@ object PiStudioEngine {
                             verifyTimesMs = verifyTimesMs,
                             job = job,
                             tempFiles = tempFiles,
+                            runtimeWarnings = runtimeWarnings,
                         )
                     }
 
@@ -1244,6 +1248,7 @@ object PiStudioEngine {
                         cacheHit = false,
                         verifyFrames = capturedVerify,
                         parallelUsed = workersUsed,
+                        runtimeWarnings = runtimeWarnings,
                     )
                     maybeSaveToGallery(resultJson)
                     job.complete(resultJson)
@@ -1282,6 +1287,7 @@ object PiStudioEngine {
         tempFiles: MutableList<File>,
         segmentOffsetMs: Long = 0L,
         segmentDurationMs: Long = ir.durationMs,
+        runtimeWarnings: MutableList<String> = ArrayList(),
     ): List<StudioGpuEffects.InPipelineFrameTapEffect.CapturedFrame> {
         if (container == PiMuxerFactory.OutputContainer.WAV) {
             val audioSeqs = ArrayList<EditedMediaItemSequence>()
@@ -1384,29 +1390,45 @@ object PiStudioEngine {
             progressMax = if (ir.targetSizeMb != null) 78 else 96,
         )
 
-        // If targetSizeMb was specified and hardware encoder overshot >10%, perform ONE tight-bitrate retry pass.
+        // Closed-loop size-budget convergence: when targetSizeMb is specified and hardware encoder
+        // overshoots >2%, perform up to 2 tight-bitrate retry passes using measured output bytes.
         if (ir.targetSizeMb != null && !container.isAudioOnly && outFile.isFile) {
             val targetBytes = (ir.targetSizeMb * 1_000_000.0).toLong().coerceAtLeast(32_000L)
-            val actualBytes = outFile.length()
-            if (actualBytes > (targetBytes * 1.10).toLong()) {
-                val aBps = StudioSmartPlanner.resolveEffectiveAudioBitrate(
-                    explicitAudioBitrate = ir.audioBitrate,
-                    targetSizeMb = ir.targetSizeMb,
+            val hasAudio = hasOutputAudio(ir, plan)
+            val aBps = StudioSmartPlanner.resolveEffectiveAudioBitrate(
+                explicitAudioBitrate = ir.audioBitrate,
+                targetSizeMb = ir.targetSizeMb,
+                durationMs = ir.durationMs,
+                hasAudio = hasAudio,
+            )
+            var currentVideoBps = StudioSmartPlanner.resolveTargetBitrate(
+                width = ir.width,
+                height = ir.height,
+                fps = ir.fps,
+                quality = ir.quality,
+                explicitBitrate = ir.bitrate,
+                targetSizeMb = ir.targetSizeMb,
+                durationMs = ir.durationMs,
+                audioBitrate = aBps,
+                hasAudio = hasAudio,
+            )
+            val maxRetries = 2
+            for (attempt in 1..maxRetries) {
+                val actualBytes = outFile.length()
+                if (actualBytes <= (targetBytes * 1.02).toLong()) break
+                val nextVideoBps = StudioSmartPlanner.computeRetryVideoBitrate(
+                    currentVideoBps = currentVideoBps,
+                    targetBytes = targetBytes,
+                    actualBytes = actualBytes,
                     durationMs = ir.durationMs,
+                    audioBitrateBps = aBps,
+                    hasAudio = hasAudio,
                 )
-                val firstVideoBps = StudioSmartPlanner.resolveTargetBitrate(
-                    width = ir.width,
-                    height = ir.height,
-                    fps = ir.fps,
-                    quality = ir.quality,
-                    explicitBitrate = ir.bitrate,
-                    targetSizeMb = ir.targetSizeMb,
-                    durationMs = ir.durationMs,
-                    audioBitrate = aBps,
-                )
-                val ratio = (targetBytes.toDouble() / actualBytes.toDouble()).coerceIn(0.15, 0.85)
-                val retryVideoBps = (firstVideoBps * ratio * 0.82).roundToInt().coerceIn(48_000, firstVideoBps)
-                job.updateProgress(80, "size_budget_retry")
+                if (nextVideoBps >= currentVideoBps) break
+                currentVideoBps = nextVideoBps
+                val pMin = if (attempt == 1) 79 else 88
+                val pMax = if (attempt == 1) 87 else 96
+                job.updateProgress(pMin, "size_budget_retry_$attempt")
                 val retryComp = buildMedia3Composition(
                     context = context,
                     ir = ir,
@@ -1426,9 +1448,17 @@ object PiStudioEngine {
                     container = container,
                     outFile = outFile,
                     job = job,
-                    progressMin = 80,
-                    progressMax = 96,
-                    bitrateOverrideBps = retryVideoBps,
+                    progressMin = pMin,
+                    progressMax = pMax,
+                    bitrateOverrideBps = currentVideoBps,
+                )
+            }
+            val finalBytes = outFile.length()
+            if (finalBytes > (targetBytes * 1.05).toLong()) {
+                val actualMb = String.format(Locale.US, "%.3f", finalBytes / 1_000_000.0)
+                val targetMbStr = String.format(Locale.US, "%.3f", ir.targetSizeMb)
+                runtimeWarnings.add(
+                    "[target-size-floor] 受硬件编码器码率下限限制，输出体积 ${actualMb}MB 仍高于目标 ${targetMbStr}MB（可尝试降低分辨率或帧率）。",
                 )
             }
         }
@@ -1979,14 +2009,16 @@ object PiStudioEngine {
                         },
                     )
 
+                val forceAudioReencode = ir.targetSizeMb != null
                 if (!container.isAudioOnly && resolvedVideoMime != null && !isPassthrough) {
                     builder.setVideoMimeType(resolvedVideoMime)
                 }
-                if (resolvedAudioMime != null && !plan.passthrough.canTransmuxAudio) {
+                if (resolvedAudioMime != null && (!plan.passthrough.canTransmuxAudio || forceAudioReencode)) {
                     builder.setAudioMimeType(resolvedAudioMime)
                 }
 
-                val needAudioEncoderSettings = !plan.passthrough.canTransmuxAudio
+                val hasAudio = hasOutputAudio(ir, plan)
+                val needAudioEncoderSettings = !plan.passthrough.canTransmuxAudio || forceAudioReencode
                 if (!isPassthrough || needAudioEncoderSettings) {
                     val encBuilder = DefaultEncoderFactory.Builder(context)
                         .setEnableFallback(true)
@@ -1995,6 +2027,7 @@ object PiStudioEngine {
                         explicitAudioBitrate = ir.audioBitrate,
                         targetSizeMb = ir.targetSizeMb,
                         durationMs = ir.durationMs,
+                        hasAudio = hasAudio,
                     )
                     if (!isPassthrough && !container.isAudioOnly) {
                         val targetBps = bitrateOverrideBps ?: StudioSmartPlanner.resolveTargetBitrate(
@@ -2006,6 +2039,7 @@ object PiStudioEngine {
                             targetSizeMb = ir.targetSizeMb,
                             durationMs = ir.durationMs,
                             audioBitrate = aBps,
+                            hasAudio = hasAudio,
                         )
                         val vSettingsBuilder = VideoEncoderSettings.Builder()
                             .setBitrate(targetBps)
@@ -2015,9 +2049,11 @@ object PiStudioEngine {
                         }
                         encBuilder.setRequestedVideoEncoderSettings(vSettingsBuilder.build())
                     }
-                    encBuilder.setRequestedAudioEncoderSettings(
-                        AudioEncoderSettings.Builder().setBitrate(aBps).build(),
-                    )
+                    if (aBps > 0) {
+                        encBuilder.setRequestedAudioEncoderSettings(
+                            AudioEncoderSettings.Builder().setBitrate(aBps).build(),
+                        )
+                    }
                     builder.setEncoderFactory(encBuilder.build())
                     if (!isPassthrough && !container.isAudioOnly) {
                         builder.setEnsureFileStartsOnVideoFrameEnabled(true)
@@ -2141,6 +2177,60 @@ object PiStudioEngine {
         }
     }
 
+    private fun hasOutputAudio(
+        ir: StudioTimelineIr.TimelineIr,
+        plan: StudioSmartPlanner.ExecutionPlan,
+    ): Boolean {
+        if (ir.audioTracks.isNotEmpty()) return true
+        return ir.videoClips.withIndex().any { (idx, clip) ->
+            if (!clip.hasAudio || clip.isImage) return@any false
+            val probe = plan.clipProbes.getOrNull(idx)
+            probe == null || !probe.valid || probe.hasAudio
+        }
+    }
+
+    /**
+     * Collects deduplicated human-readable warnings and structured lint warning issues from IR,
+     * planner notes, and runtime warnings so `render`, `preview`, and `still` never silently drop
+     * deprecated fields.
+     */
+    internal fun collectResultWarnings(
+        ir: StudioTimelineIr.TimelineIr,
+        planWarnings: List<String> = emptyList(),
+        runtimeWarnings: List<String> = emptyList(),
+    ): Pair<List<String>, JSONArray> {
+        val out = LinkedHashSet<String>()
+        val issuesArr = JSONArray()
+        for (iss in ir.issues) {
+            if (iss.severity != "warning") continue
+            val suffix = if (iss.fix.isNotBlank()) "（${iss.fix}）" else ""
+            out.add("[${iss.rule}] ${iss.message}$suffix")
+            issuesArr.put(iss.toJson())
+        }
+        for (w in planWarnings) {
+            if (w.isNotBlank()) out.add(w)
+        }
+        for (w in runtimeWarnings) {
+            if (w.isNotBlank()) out.add(w)
+        }
+        return out.toList() to issuesArr
+    }
+
+    private fun attachWarnings(
+        target: JSONObject,
+        ir: StudioTimelineIr.TimelineIr,
+        plan: StudioSmartPlanner.ExecutionPlan,
+        runtimeWarnings: List<String>,
+    ) {
+        val (warnings, issuesArr) = collectResultWarnings(ir, plan.warnings, runtimeWarnings)
+        if (warnings.isNotEmpty()) {
+            target.put("warnings", JSONArray(warnings))
+        }
+        if (issuesArr.length() > 0) {
+            target.put("issues", issuesArr)
+        }
+    }
+
     private fun buildResultJson(
         context: Context,
         outFile: File,
@@ -2150,6 +2240,7 @@ object PiStudioEngine {
         cacheHit: Boolean,
         verifyFrames: List<StudioGpuEffects.InPipelineFrameTapEffect.CapturedFrame>,
         parallelUsed: Int,
+        runtimeWarnings: List<String> = emptyList(),
     ): JSONObject {
         val verifyArr = JSONArray()
         for (vf in verifyFrames) {
@@ -2164,7 +2255,7 @@ object PiStudioEngine {
         }
         val guestOut = MediaPathResolver.toGuestPath(context, outFile)
         val fileLen = outFile.length()
-        return JSONObject()
+        val result = JSONObject()
             .put("path", guestOut)
             .put("outputPath", guestOut)
             .put("hostPath", outFile.absolutePath)
@@ -2181,6 +2272,8 @@ object PiStudioEngine {
             .put("cacheHit", cacheHit)
             .put("elapsedMs", elapsedMs)
             .put("verifyFrames", verifyArr)
+        attachWarnings(result, ir, plan, runtimeWarnings)
+        return result
     }
 
     fun trimMemory(context: Context, aggressive: Boolean) {

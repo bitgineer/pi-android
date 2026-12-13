@@ -5,13 +5,13 @@ Where earlier rebuilds lost points on drawn layers, and what fixed it.
 ## Timing
 
 - Graphics change on exact frames. An element that is fully there on frame 241 is set there, not faded in; tween only what you saw move over several frames. A camera that lands in one frame is a `set`, not a tween.
-- Captions: take each group's first and last frame from the caption band's pixels, every frame (`pimedia measure events <video> --roi <band>`, or a frame difference over the band). The words come from `pimedia transcribe`, which can mishear names; the switch times come from the pixels, since captions often lead or trail the voice. Switch hard unless the original fades.
+- Captions: take each group's first and last frame from the caption band's pixels using `media_library` `scan` with `region: { x, y, w, h }` over the caption band, plus `frames` (`exact: true`) around each transition. Switch times come from the pixels, since captions often lead or trail the voice; switch hard unless the original fades.
 - A blur flash, a dissolve or a wipe at a cut is part of the cut: rebuild it over its measured frames.
 
 ## Size, type and position
 
-- Size text from its ink, not by eye: crop the line in a source frame and the same line in a snapshot of yours, compare the ink boxes' height and width, and scale size, then `letter-spacing`, until both agree within a few pixels. A substitute font usually sets wider; compare numerals too. Then compare the ink's darkness for weight, and look for an outline or shadow.
-- Match the family by its traits (geometry, contrast, x-height, terminals) and try two or three candidates at the measured size before choosing. Prefer a bundled font, then a Google Fonts family in `assets/fonts/`. Say in the report which fonts are substitutes.
+- Size text from its ink, not by eye: crop the line in a source frame and the same line in a `studio` `still` of yours, compare the ink boxes' height and width, and scale size, then `letter-spacing`, until both agree within a few pixels. A substitute font usually sets wider; compare numerals too. Then compare the ink's darkness for weight, and look for an outline or shadow.
+- Match the family by its traits (geometry, contrast, x-height, terminals) and try two or three candidates at the measured size before choosing. Prefer a bundled font, then a local `.woff2` in `assets/fonts/` with `@font-face`. Say in the report which fonts are substitutes.
 - Positions come from measured boxes in source pixels; the canvas is the source's size, so they go in as measured.
 
 ## Look
@@ -23,7 +23,7 @@ Where earlier rebuilds lost points on drawn layers, and what fixed it.
 
 ## Every large word, through its life
 
-Look at a strip of consecutive frames over its box from the frame it appears to the frame it leaves (`measure frames --range a,b --roi <its box> --max 16`). Read how it arrives (pop, scale, fade, type-on, word by word, wipe), how it changes while on screen (a fill sweeping across, a sheen, a counter, a colour change: direction and duration) and how it leaves. Then zoom in at full size and name what the letters are made of: solid, gradient, glass, outline, glow, knockout.
+Pull consecutive exact frames across the word's entrance, hold, and exit with `media_library` `frames` (`timestampsMs: [...]`, `exact: true`). Read how it arrives (pop, scale, fade, type-on, word by word, wipe), how it changes while on screen (a fill sweeping across, a sheen, a counter, a colour change: direction and duration) and how it leaves. Then zoom in at full size and name what the letters are made of: solid, gradient, glass, outline, glow, knockout.
 
 ## Recipes a seeked timeline reproduces
 

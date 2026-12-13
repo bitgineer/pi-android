@@ -76,7 +76,7 @@ const MEDIA_NAMESPACE = {
 	description: "On-device Android MediaStore gallery, 3-tier Media3/HyperFrames hardware Studio engine, headless browser, and Shizuku tools.",
 	instructions: [
 		"Paths: workspace-relative (resolved against current cwd), ~/..., absolute guest/phone (/sdcard/..., /system/fonts/...) paths, and MediaStore content:// URIs all work (leading @ stripped).",
-		"For HyperFrames projects, offline registry search/install (456 bundled components/blocks/examples via `pimedia catalog` & `pimedia add`), bundled themes (`pimedia themes`), and 19 bundled offline SFX MP3s (`pimedia sfx`), `pimedia` is available directly on PATH in both Ubuntu and Termux.",
+		"For HyperFrames projects, offline scaffolding (`pimedia init`), offline craft docs (`pimedia docs`), offline registry search/install (456 bundled components/blocks/examples via `pimedia catalog` & `pimedia add`), bundled themes (`pimedia themes`), and 19 bundled offline SFX MP3s (`pimedia sfx`), `pimedia` is available directly on PATH in both Ubuntu and Termux.",
 		"Call tool_search first before invoking deferred tool: web_browser.",
 	].join("\n"),
 };
@@ -112,6 +112,7 @@ const StudioOutputSchema = Type.Object(
 		valid: Type.Optional(Type.Boolean()),
 		verifyFrames: Type.Optional(Type.Array(Type.Any())),
 		warnings: Type.Optional(Type.Array(Type.String())),
+		issues: Type.Optional(Type.Array(Type.Any())),
 	},
 	{ additionalProperties: true },
 );

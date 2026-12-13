@@ -65,8 +65,11 @@ A crossfade is two clips on different tracks that overlap, each with a fade.
 
 ## Music under a voice
 
-Duck the bed with a `volume` lane on the music: full level before the voice, down to about 0.3–0.4 while anyone speaks (word timings from `pimedia transcribe` or the voiceover give the times), back up after. Then carve the bed, which dips only the bands the voice uses: `node <SKILL_DIR>/audio/scripts/carve.mjs --comp index.html` (needs `ffmpeg`; `--dry-run` to see the plan). It is the same analysis as Studio's carve panel. It decodes only media files inside the composition's folder, so copy an outside track into the project first. It reads only double-quoted attributes (JSON quotes as `&quot;`), so write the bed's chain and lanes that way or it overwrites them. Never put a carve on a voice track.
+On Pi Android, Media3's native PCM audio processor handles smooth ducking automatically without external `ffmpeg` scripts:
+- **Automatic ducking**: add `data-auto-duck="true"` on the `<audio>` BGM track (or `"autoDuck": true` in Timeline JSON `audioTracks`) alongside a voice track.
+- **Explicit speech windows**: run `media_library` `analyze_audio` on the narration clip to get exact `speechRanges`, then pass them as `duckWindows: [[startMs, endMs], ...]` (or set a `volume` automation lane dropping BGM to ~0.25–0.35 during speech and rising back cleanly afterward).
+- **Verify the mix**: run `pimedia media analyze-audio <rendered.mp4>` after rendering to confirm True-Peak stays below −1 dBTP and loudness sits around −16 to −14 LUFS.
 
-## Group buses
+## Group roles
 
-Give clips the same `data-audio-group="<id>"` to treat them as one group. An `<hf-audio-group id="<id>"></hf-audio-group>` element with that id (closed like that: `/>` does not close it) makes the group a submix bus with one `data-fx-chain`, one volume and one automation clock for every member. Keep one role per group: `voiceover`, `music`, `sfx`.
+Organize audio tracks cleanly by role (`voiceover`, `music`, `sfx`) on separate `data-track-index` lanes so levels and fades stay easy to audit and balance.

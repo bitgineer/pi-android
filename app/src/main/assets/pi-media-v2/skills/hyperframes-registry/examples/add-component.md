@@ -61,8 +61,9 @@ tl.fromTo(
 ### 4. Lint and preview
 
 ```bash
-pimedia check
-pimedia preview --background
+pimedia check .
+pimedia still . --at 2s -o verify.png
+pimedia preview .
 ```
 
 ### 5. Customize
