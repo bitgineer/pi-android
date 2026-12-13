@@ -6,13 +6,15 @@
  *   写临时文件 → 原子替换 → `refresh()` → 若 `getError()` 有值就恢复旧文件再 `refresh()`，把原话抛给 App。
  *
  * 命令：
- *   models.config.get            读文件 + SDK 当前的加载错误（文件损坏时 config=null）
+ *   models.config.get            读文件（支持官方 JSONC 注释）+ SDK 当前的加载错误（文件损坏时 config=null）
  *   models.config.set            整份替换
  *   models.config.setProvider    增 / 改一个供应商
  *   models.config.removeProvider 删一个供应商
- *   models.config.probe          从上游端点拉取可用模型列表（仅填表辅助，不写盘、不改 SDK schema）
+ *   models.config.probe          从上游端点拉取可用模型列表，并按 Pi 内置模型目录自动补全缺失能力（不写盘）
+ *   models.config.matchCatalog   按模型 ID 批量查询 Pi 内置模型目录能力，用于手动添加与 JSON 导入一键补全
  *
  * 只动 `providers` 下的条目，文件里其他顶层字段原样保留（SDK 以后加字段不会被我们抹掉）。
+ * 写入成功后若当前会话正在使用被更新的模型，会自动热同步内存里的 `session.model`，无需重启或重切模型。
  */
 
 import { execSync } from "node:child_process";
@@ -26,6 +28,59 @@ const PROBE_TOTAL_TIMEOUT_MS = 18_000;
 const PROBE_MAX_BODY_BYTES = 8 * 1024 * 1024;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DOLLAR_ENV_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+
+/**
+ * 剥离 JSONC 注释（`//` 行注释与块注释，严格跳过字符串字面量内部），
+ * 对齐 Pi SDK `core/model-config.ts` 的 `stripJsonComments` 读盘语义。
+ */
+export function stripJsonComments(text) {
+  if (typeof text !== "string" || (!text.includes("//") && !text.includes("/*"))) {
+    return typeof text === "string" ? text : "";
+  }
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && text[i + 1] === "/") {
+      i += 2;
+      while (i < len && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && text[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") out += "\n";
+        i++;
+      }
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
 
 /**
  * 对齐 Pi 的 `resolve-config-value` 语义解析表单里的 `apiKey` / header 值：
@@ -132,7 +187,10 @@ export function buildProbePlan({ baseUrl, api = "", apiKey = "", authHeader = fa
 
   const isAnthropic = proto === "anthropic-messages";
   const isGemini =
-    proto === "google-generative-ai" || proto === "google-gemini-cli" || proto === "google-vertex";
+    proto === "google-generative-ai" ||
+    proto === "google-interactions" ||
+    proto === "google-gemini-cli" ||
+    proto === "google-vertex";
 
   if (isAnthropic) {
     if (endsWithModels) {
@@ -196,6 +254,20 @@ function positiveInt(...candidates) {
   return null;
 }
 
+function nonNegativeNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v.trim());
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function roundPrice(v) {
+  if (!Number.isFinite(v) || v < 0) return 0;
+  return Math.round(v * 1_000_000) / 1_000_000;
+}
+
 const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const PI_THINKING_LEVEL_SET = new Set(PI_THINKING_LEVELS);
 const OFF_THINKING_ALIASES = new Set(["none", "disabled", "false", "0"]);
@@ -224,7 +296,7 @@ function extractLevelToken(entry) {
  * 解析上游 `/models` 返回的推理档位元数据，生成符合 Pi SDK 1.7.0 `ThinkingLevelMapSchema` 的映射。
  * 兼容：
  * - 直接下发的 `thinkingLevelMap` / `thinking_level_map`（保留合法字符串值与 null 隐藏项）
- * - `reasoning_levels` / `reasoningLevels` / `supported_reasoning_levels` / `thinking_levels`（字符串或 `{ effort }` 对象数组）
+ * - `reasoning_levels` / `reasoningLevels` / `supported_reasoning_levels` / `thinking_levels` / `reasoning_effort_levels`
  * - 别名与降级：`none` → `off: "none"`，`disabled` → 识别为 `off`，`ultra` → 降级至 `high` 并记入 `thinkingDegraded`，
  *   其他私有档位名（如 `light` / `balanced` / `deep`）记入 `thinkingUnmapped` 并保留 Pi 默认 5 档。
  */
@@ -275,10 +347,15 @@ export function parseThinkingMetadata(item) {
     item.reasoningLevels,
     item.supported_reasoning_levels,
     item.supportedReasoningLevels,
+    item.reasoning_effort_levels,
+    item.reasoningEffortLevels,
+    item.supported_reasoning_efforts,
     item.thinking_levels,
     item.thinkingLevels,
+    item.thinking_efforts,
     item.capabilities?.reasoning_levels,
     item.capabilities?.supported_reasoning_levels,
+    item.capabilities?.reasoning_effort_levels,
     item.capabilities?.thinking_levels,
   ];
   const rawList = rawLists.find((x) => Array.isArray(x) && x.length > 0);
@@ -334,35 +411,232 @@ export function parseThinkingMetadata(item) {
   };
 }
 
-function detectReasoning(item, hasThinkingMeta = false) {
-  if (!item || typeof item !== "object") return null;
-  if (item.reasoning === true || item.thinking === true) return true;
-  if (item.capabilities?.reasoning === true || item.capabilities?.thinking === true) return true;
-  if (Array.isArray(item.supported_parameters)) {
-    if (item.supported_parameters.includes("reasoning") || item.supported_parameters.includes("include_reasoning")) {
-      return true;
-    }
-  }
-  if (hasThinkingMeta && item.reasoning !== false && item.thinking !== false) return true;
-  return null;
+function normalizedStringArray(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((x) => (typeof x === "string" ? x.trim().toLowerCase() : ""))
+    .filter(Boolean);
 }
 
-function detectImages(item) {
+const IMAGE_MODALITY_TOKENS = new Set(["image", "images", "vision", "image_url", "multimodal"]);
+
+function detectReasoning(item, hasThinkingMeta = false) {
   if (!item || typeof item !== "object") return null;
-  if (item.capabilities?.vision === true || item.capabilities?.image === true || item.vision === true) return true;
-  if (Array.isArray(item.input) && item.input.includes("image")) return true;
-  if (Array.isArray(item.input_modalities) && item.input_modalities.includes("image")) return true;
-  if (Array.isArray(item.architecture?.input_modalities) && item.architecture.input_modalities.includes("image")) {
+  const trueFlags = [
+    item.reasoning,
+    item.thinking,
+    item.supports_reasoning,
+    item.supportsReasoning,
+    item.supports_thinking,
+    item.supportsThinking,
+    item.reasoning_model,
+    item.is_reasoning,
+    item.capabilities?.reasoning,
+    item.capabilities?.thinking,
+    item.capabilities?.supports_reasoning,
+    item.capabilities?.supports_thinking,
+    item.capabilities?.reasoning_effort === true,
+  ];
+  if (trueFlags.some((v) => v === true)) return true;
+
+  const params = normalizedStringArray(item.supported_parameters);
+  if (
+    params.includes("reasoning") ||
+    params.includes("include_reasoning") ||
+    params.includes("reasoning_effort") ||
+    params.includes("thinking")
+  ) {
     return true;
   }
-  if (typeof item.architecture?.modality === "string" && item.architecture.modality.toLowerCase().includes("image")) {
+
+  if (typeof item.reasoning_effort === "string") {
+    const eff = item.reasoning_effort.trim().toLowerCase();
+    if (eff && !OFF_THINKING_ALIASES.has(eff) && eff !== "off") return true;
+  } else if (Array.isArray(item.reasoning_effort) && item.reasoning_effort.length > 0) {
     return true;
   }
+
+  const tags = [...normalizedStringArray(item.tags), ...normalizedStringArray(item.features)];
+  if (tags.includes("reasoning") || tags.includes("thinking")) return true;
+
+  const explicitFalse = [
+    item.reasoning,
+    item.thinking,
+    item.supports_reasoning,
+    item.supportsReasoning,
+    item.supports_thinking,
+    item.supportsThinking,
+    item.capabilities?.reasoning,
+    item.capabilities?.thinking,
+    item.capabilities?.supports_reasoning,
+    item.capabilities?.supports_thinking,
+  ].some((v) => v === false);
+
+  if (hasThinkingMeta && !explicitFalse) return true;
+  if (explicitFalse) return false;
   return null;
 }
 
 /**
- * 解析上游 `/models` 响应（兼容 OpenAI / OpenRouter / One-API / New-API / Anthropic / Gemini / Ollama）。
+ * 全面识别上游 `/models` 返回的图片/多模态能力声明。
+ * 兼容：
+ * - `supports_images` / `supportsImages` / `supports_vision` / `supportsVision` / `vision` / `multimodal`
+ * - `capabilities.{vision, image, images, supports_images, supports_vision, multimodal, input_modalities, modalities}`
+ * - `modalities.input`（models.dev / OpenCode / LiteLLM / 聚合反代）与 `modalities[]`
+ * - `input` / `input_modalities` / `inputModalities` / `supported_input_modalities`
+ * - `architecture.input_modalities` / `architecture.modalities` / `architecture.modality`
+ * - `tags` / `features` / `supported_parameters`
+ */
+function detectImages(item) {
+  if (!item || typeof item !== "object") return null;
+
+  const boolFields = [
+    item.supports_images,
+    item.supportsImages,
+    item.supports_image,
+    item.supportsImage,
+    item.supports_vision,
+    item.supportsVision,
+    item.vision,
+    item.image,
+    item.multimodal,
+    item.supports_multimodal,
+    item.supportsMultimodal,
+    item.capabilities?.vision,
+    item.capabilities?.image,
+    item.capabilities?.images,
+    item.capabilities?.supports_images,
+    item.capabilities?.supports_vision,
+    item.capabilities?.multimodal,
+  ];
+  if (boolFields.some((v) => v === true)) return true;
+
+  const modalityArrays = [
+    item.input,
+    item.input_modalities,
+    item.inputModalities,
+    item.supported_input_modalities,
+    item.modalities && !Array.isArray(item.modalities) ? item.modalities.input : null,
+    Array.isArray(item.modalities) ? item.modalities : null,
+    item.capabilities?.input_modalities,
+    item.capabilities?.modalities && !Array.isArray(item.capabilities.modalities)
+      ? item.capabilities.modalities.input
+      : null,
+    Array.isArray(item.capabilities?.modalities) ? item.capabilities.modalities : null,
+    item.architecture?.input_modalities,
+    item.architecture?.modalities && !Array.isArray(item.architecture.modalities)
+      ? item.architecture.modalities.input
+      : null,
+    Array.isArray(item.architecture?.modalities) ? item.architecture.modalities : null,
+  ];
+
+  let sawNonEmptyModalities = false;
+  for (const rawArr of modalityArrays) {
+    const tokens = normalizedStringArray(rawArr);
+    if (tokens.length === 0) continue;
+    sawNonEmptyModalities = true;
+    if (tokens.some((t) => IMAGE_MODALITY_TOKENS.has(t))) return true;
+  }
+
+  if (typeof item.architecture?.modality === "string" && item.architecture.modality.trim()) {
+    const mod = item.architecture.modality.toLowerCase();
+    const inputSide = mod.includes("->") ? mod.split("->")[0] : mod;
+    if (inputSide.includes("image") || inputSide.includes("vision") || inputSide.includes("multimodal")) {
+      return true;
+    }
+    if (inputSide.includes("text")) sawNonEmptyModalities = true;
+  }
+
+  const extraTags = [
+    ...normalizedStringArray(item.tags),
+    ...normalizedStringArray(item.features),
+    ...normalizedStringArray(item.supported_parameters),
+  ];
+  if (extraTags.some((t) => t === "vision" || t === "image" || t === "images" || t === "multimodal")) {
+    return true;
+  }
+
+  const explicitFalse = [
+    item.supports_images,
+    item.supportsImages,
+    item.supports_image,
+    item.supportsImage,
+    item.supports_vision,
+    item.supportsVision,
+    item.vision,
+    item.capabilities?.vision,
+    item.capabilities?.image,
+    item.capabilities?.supports_images,
+    item.capabilities?.supports_vision,
+  ].some((v) => v === false);
+
+  if (explicitFalse || sawNonEmptyModalities) return false;
+  return null;
+}
+
+/**
+ * 解析上游价格字段：
+ * - `cost: { input, output, cacheRead, cacheWrite, imageOutput }`（美元 / 百万 token，Pi / models.dev 格式）
+ * - `pricing: { prompt, completion, input_cache_read, input_cache_write, image }`（美元 / token，OpenRouter / LiteLLM 格式）
+ */
+export function parseCostMetadata(item) {
+  if (!item || typeof item !== "object") return null;
+
+  const costObj = item.cost && typeof item.cost === "object" && !Array.isArray(item.cost) ? item.cost : null;
+  if (costObj) {
+    const input = nonNegativeNum(costObj.input ?? costObj.prompt);
+    const output = nonNegativeNum(costObj.output ?? costObj.completion);
+    if (input !== null && output !== null) {
+      const cacheRead = nonNegativeNum(costObj.cacheRead ?? costObj.cache_read ?? costObj.input_cache_read) ?? 0;
+      const cacheWrite = nonNegativeNum(costObj.cacheWrite ?? costObj.cache_write ?? costObj.input_cache_write) ?? 0;
+      const imageOutput = nonNegativeNum(costObj.imageOutput ?? costObj.image_output);
+      return {
+        input: roundPrice(input),
+        output: roundPrice(output),
+        cacheRead: roundPrice(cacheRead),
+        cacheWrite: roundPrice(cacheWrite),
+        ...(imageOutput !== null ? { imageOutput: roundPrice(imageOutput) } : {}),
+      };
+    }
+  }
+
+  const pricing = item.pricing && typeof item.pricing === "object" && !Array.isArray(item.pricing) ? item.pricing : null;
+  if (pricing) {
+    const usesPerTokenKeys = pricing.prompt !== undefined || pricing.completion !== undefined;
+    const rawIn = nonNegativeNum(pricing.prompt ?? pricing.input);
+    const rawOut = nonNegativeNum(pricing.completion ?? pricing.output);
+    if (rawIn !== null && rawOut !== null) {
+      const scale =
+        usesPerTokenKeys || ((rawIn > 0 && rawIn < 0.001) || (rawOut > 0 && rawOut < 0.001)) ? 1_000_000 : 1;
+      const rawCacheRead = nonNegativeNum(pricing.input_cache_read ?? pricing.cache_read ?? pricing.cacheRead);
+      const rawCacheWrite = nonNegativeNum(pricing.input_cache_write ?? pricing.cache_write ?? pricing.cacheWrite);
+      const rawImgOut = nonNegativeNum(pricing.image_output ?? pricing.imageOutput);
+      return {
+        input: roundPrice(rawIn * scale),
+        output: roundPrice(rawOut * scale),
+        cacheRead: roundPrice((rawCacheRead ?? 0) * scale),
+        cacheWrite: roundPrice((rawCacheWrite ?? 0) * scale),
+        ...(rawImgOut !== null ? { imageOutput: roundPrice(rawImgOut * scale) } : {}),
+      };
+    }
+  }
+
+  return null;
+}
+
+function parseInputLimits(item) {
+  if (!item || typeof item !== "object") return null;
+  const raw = item.inputLimits ?? item.input_limits;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length === 0) return null;
+  try {
+    return JSON.parse(JSON.stringify(raw));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析上游 `/models` 响应（兼容 OpenAI / OpenRouter / One-API / New-API / LiteLLM / models.dev / Anthropic / Gemini / Ollama）。
  * 返回按上游顺序去重后的模型数组；仅在接口明确提供元数据时填充能力字段，不臆测覆盖。
  */
 export function parseProbedModels(payload) {
@@ -394,6 +668,10 @@ export function parseProbedModels(payload) {
         thinkingLevels: null,
         thinkingDegraded: null,
         thinkingUnmapped: null,
+        cost: null,
+        inputLimits: null,
+        metadataSource: null,
+        matchedCatalogId: null,
       });
       continue;
     }
@@ -425,25 +703,54 @@ export function parseProbedModels(payload) {
 
     const contextWindow = positiveInt(
       item.context_window,
+      item.contextWindow,
       item.context_length,
+      item.contextLength,
       item.max_context_length,
+      item.max_context_tokens,
+      item.context_size,
+      item.n_ctx,
+      item.max_input_tokens,
+      item.maxInputTokens,
       item.inputTokenLimit,
       item.input_token_limit,
+      item.limit?.context,
       item.limits?.context,
+      item.limits?.max_context_window_tokens,
+      item.limits?.max_prompt_tokens,
+      item.capabilities?.limits?.max_context_window_tokens,
+      item.capabilities?.limits?.max_prompt_tokens,
       item.top_provider?.context_length,
     );
     const maxTokens = positiveInt(
       item.max_completion_tokens,
+      item.maxCompletionTokens,
       item.max_output_tokens,
+      item.maxOutputTokens,
       item.max_tokens,
+      item.maxTokens,
       item.outputTokenLimit,
       item.output_token_limit,
+      item.limit?.output,
       item.limits?.output,
+      item.limits?.max_output_tokens,
+      item.capabilities?.limits?.max_output_tokens,
       item.top_provider?.max_completion_tokens,
     );
     const thinking = parseThinkingMetadata(item);
     const reasoning = detectReasoning(item, thinking.hasThinkingMeta);
     const acceptsImages = detectImages(item);
+    const cost = parseCostMetadata(item);
+    const inputLimits = parseInputLimits(item);
+
+    const hasUpstreamMeta =
+      contextWindow !== null ||
+      maxTokens !== null ||
+      reasoning !== null ||
+      acceptsImages !== null ||
+      thinking.thinkingLevelMap !== null ||
+      cost !== null ||
+      inputLimits !== null;
 
     out.push({
       id,
@@ -456,9 +763,254 @@ export function parseProbedModels(payload) {
       thinkingLevels: reasoning === true ? thinking.thinkingLevels : null,
       thinkingDegraded: thinking.thinkingDegraded,
       thinkingUnmapped: thinking.thinkingUnmapped,
+      cost,
+      inputLimits,
+      metadataSource: hasUpstreamMeta ? "upstream" : null,
+      matchedCatalogId: null,
     });
   }
   return out;
+}
+
+// ------------------------------------------------------------------ Pi 内置模型目录匹配与能力补全
+
+const ROUTING_COLON_PREFIX_RE = /^(?:global|us|eu|ap|cn|jp|sg|uk|au|in|vertex|bedrock|azure|gcp|aws|proxy|custom|local):/i;
+const ROUTING_TAG_SUFFIX_RE = /:(?:free|beta|exacto|nitro|floor|thinking|extended|online)$/i;
+const REGION_SUFFIX_RE = /-(?:sg|us|eu|cn|jp|uk|global|east|west)$/i;
+const DATE_SUFFIX_RE = /(?:-20\d{2}-?\d{2}-?\d{2}|@20\d{6}|@latest|@default)$/i;
+
+/** 剥离聚合反代常见的命名空间前缀（`global:`、`openai/`、`anthropic/`、`models/` 等）。 */
+export function stripModelNamespaces(rawId) {
+  let s = String(rawId ?? "").trim();
+  if (!s) return "";
+  for (let guard = 0; guard < 5; guard++) {
+    const prev = s;
+    s = s.replace(/^models\//i, "");
+    s = s.replace(ROUTING_COLON_PREFIX_RE, "");
+    const slashIdx = s.indexOf("/");
+    if (slashIdx > 0 && slashIdx < s.length - 1) {
+      s = s.slice(slashIdx + 1);
+    }
+    s = s.trim();
+    if (s === prev) break;
+  }
+  return s;
+}
+
+/** 构造规范化比对键：剥离区域/日期/路由后缀，并把版本号分隔符 `.` 统一为 `-`（绝不做跨型号子串模糊匹配）。 */
+export function canonicalModelKey(rawId, { stripDate = false, stripRegion = false } = {}) {
+  let s = stripModelNamespaces(rawId).toLowerCase();
+  if (!s) return "";
+  s = s.replace(ROUTING_TAG_SUFFIX_RE, "");
+  if (stripRegion) s = s.replace(REGION_SUFFIX_RE, "");
+  if (stripDate) s = s.replace(DATE_SUFFIX_RE, "");
+  // 仅统一数字之间的 `.` 与 `-`（如 claude-sonnet-4.5 <-> claude-sonnet-4-5、deepseek-v3.2 <-> deepseek-v3-2）
+  s = s.replace(/(\d)\.(\d)/g, "$1-$2");
+  return s.trim();
+}
+
+function scoreCatalogCandidate(candidate, { providerId, api, builtinIds }) {
+  let score = 0;
+  if (providerId && candidate.provider === providerId) score += 200;
+  if (builtinIds && builtinIds.has(candidate.provider)) score += 100;
+  if (api && candidate.api === api) score += 40;
+  if (Array.isArray(candidate.input) && candidate.input.includes("image")) score += 8;
+  if (candidate.reasoning === true) score += 4;
+  if (candidate.thinkingLevelMap) score += 4;
+  if (candidate.cost && typeof candidate.cost === "object") score += 4;
+  if (candidate.inputLimits && typeof candidate.inputLimits === "object") score += 2;
+  if (typeof candidate.contextWindow === "number" && candidate.contextWindow > 0) score += 2;
+  return score;
+}
+
+/**
+ * 预构建 Pi 内置目录索引，支持 O(1) 精确/去前缀/规范化反查。
+ * 排除正在编辑的同 ID 自定义供应商条目，避免自己循环引用自己。
+ */
+export function buildCatalogIndex(catalogModels, { excludeProviderId = "", builtinIds = null } = {}) {
+  const exact = new Map();
+  const stripped = new Map();
+  const canonical = new Map();
+  const canonicalLoose = new Map();
+
+  const push = (map, key, model) => {
+    if (!key) return;
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = [];
+      map.set(key, bucket);
+    }
+    bucket.push(model);
+  };
+
+  for (const m of catalogModels ?? []) {
+    if (!m || typeof m !== "object" || typeof m.id !== "string" || !m.id.trim()) continue;
+    if (excludeProviderId && m.provider === excludeProviderId && !(builtinIds && builtinIds.has(m.provider))) {
+      continue;
+    }
+    const lowerId = m.id.trim().toLowerCase();
+    push(exact, lowerId, m);
+
+    const strippedId = stripModelNamespaces(m.id).toLowerCase();
+    if (strippedId) push(stripped, strippedId, m);
+
+    const cStrict = canonicalModelKey(m.id, { stripDate: false, stripRegion: false });
+    if (cStrict) push(canonical, cStrict, m);
+
+    const cLoose = canonicalModelKey(m.id, { stripDate: true, stripRegion: true });
+    if (cLoose) push(canonicalLoose, cLoose, m);
+  }
+
+  return { exact, stripped, canonical, canonicalLoose, builtinIds };
+}
+
+function pickBestCandidate(candidates, opts) {
+  if (!candidates || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  let best = candidates[0];
+  let bestScore = scoreCatalogCandidate(best, opts);
+  for (let i = 1; i < candidates.length; i++) {
+    const sc = scoreCatalogCandidate(candidates[i], opts);
+    if (sc > bestScore) {
+      best = candidates[i];
+      bestScore = sc;
+    }
+  }
+  return best;
+}
+
+/**
+ * 按「精确 ID → 去前缀 → 规范化（版本分隔符/路由标签）→ 去地区与日期后缀」四级查找 Pi 内置模型参考。
+ * 不会把 `gpt-4o-mini` 错配到 `gpt-4o`。
+ */
+export function findCatalogReference(rawId, index, { providerId = "", api = "" } = {}) {
+  if (!rawId || !index) return null;
+  const opts = { providerId, api, builtinIds: index.builtinIds };
+  const lower = String(rawId).trim().toLowerCase();
+  if (!lower) return null;
+
+  const hitExact = pickBestCandidate(index.exact.get(lower), opts);
+  if (hitExact) return hitExact;
+
+  const strippedId = stripModelNamespaces(lower).toLowerCase();
+  if (strippedId) {
+    const hitStripped =
+      pickBestCandidate(index.exact.get(strippedId), opts) ??
+      pickBestCandidate(index.stripped.get(strippedId), opts);
+    if (hitStripped) return hitStripped;
+  }
+
+  const cStrict = canonicalModelKey(lower, { stripDate: false, stripRegion: false });
+  if (cStrict) {
+    const hitCanon = pickBestCandidate(index.canonical.get(cStrict), opts);
+    if (hitCanon) return hitCanon;
+  }
+
+  const cLoose = canonicalModelKey(lower, { stripDate: true, stripRegion: true });
+  if (cLoose) {
+    const hitLoose =
+      pickBestCandidate(index.canonical.get(cLoose), opts) ??
+      pickBestCandidate(index.canonicalLoose.get(cLoose), opts);
+    if (hitLoose) return hitLoose;
+  }
+
+  return null;
+}
+
+/**
+ * 用 Pi 内置模型目录为探测结果补全上游省略的能力字段（上游明确声明的字段永远优先，绝不覆盖）。
+ */
+export function enrichProbedModels(probedModels, catalogModels, { providerId = "", api = "", builtinIds = null } = {}) {
+  if (!Array.isArray(probedModels) || probedModels.length === 0) return [];
+  if (!Array.isArray(catalogModels) || catalogModels.length === 0) return probedModels;
+
+  const index = buildCatalogIndex(catalogModels, { excludeProviderId: providerId, builtinIds });
+  return probedModels.map((item) => {
+    const ref = findCatalogReference(item.id, index, { providerId, api });
+    if (!ref) return item;
+
+    const hadUpstream = item.metadataSource === "upstream";
+    let filledAny = false;
+
+    const refAcceptsImages = Array.isArray(ref.input) ? ref.input.includes("image") : null;
+    const refReasoning = typeof ref.reasoning === "boolean" ? ref.reasoning : null;
+    const refContext = positiveInt(ref.contextWindow);
+    const refMaxTokens = positiveInt(ref.maxTokens);
+    const refCost = parseCostMetadata(ref);
+    const refInputLimits = parseInputLimits(ref);
+    const refThinking = parseThinkingMetadata(ref);
+    const refDisplay =
+      typeof ref.name === "string" && ref.name.trim() && ref.name.trim() !== ref.id && ref.name.trim() !== item.id
+        ? ref.name.trim()
+        : null;
+
+    let name = item.name;
+    if (!name && refDisplay) {
+      name = refDisplay;
+    }
+
+    let contextWindow = item.contextWindow;
+    if (contextWindow === null && refContext !== null) {
+      contextWindow = refContext;
+      filledAny = true;
+    }
+
+    let maxTokens = item.maxTokens;
+    if (maxTokens === null && refMaxTokens !== null) {
+      maxTokens = refMaxTokens;
+      filledAny = true;
+    }
+
+    let reasoning = item.reasoning;
+    if (reasoning === null && refReasoning !== null) {
+      reasoning = refReasoning;
+      filledAny = true;
+    }
+
+    let acceptsImages = item.acceptsImages;
+    if (acceptsImages === null && refAcceptsImages !== null) {
+      acceptsImages = refAcceptsImages;
+      filledAny = true;
+    }
+
+    let thinkingLevelMap = item.thinkingLevelMap;
+    let thinkingLevels = item.thinkingLevels;
+    if (reasoning === true && thinkingLevelMap === null && refThinking.thinkingLevelMap !== null) {
+      thinkingLevelMap = refThinking.thinkingLevelMap;
+      thinkingLevels = refThinking.thinkingLevels;
+      filledAny = true;
+    }
+
+    let cost = item.cost ?? null;
+    if (cost === null && refCost !== null) {
+      cost = refCost;
+      filledAny = true;
+    }
+
+    let inputLimits = item.inputLimits ?? null;
+    if (inputLimits === null && acceptsImages === true && refInputLimits !== null) {
+      inputLimits = refInputLimits;
+      filledAny = true;
+    }
+
+    const metadataSource = filledAny ? (hadUpstream ? "merged" : "builtin") : item.metadataSource;
+    const matchedCatalogId = ref.provider ? `${ref.provider}/${ref.id}` : ref.id;
+
+    return {
+      ...item,
+      name,
+      contextWindow,
+      maxTokens,
+      reasoning,
+      acceptsImages,
+      thinkingLevelMap: reasoning === true ? thinkingLevelMap : null,
+      thinkingLevels: reasoning === true ? thinkingLevels : null,
+      cost,
+      inputLimits,
+      metadataSource,
+      matchedCatalogId,
+    };
+  });
 }
 
 function extractUpstreamErrorMessage(bodyText) {
@@ -487,7 +1039,7 @@ function formatHttpProbeError(status, detail) {
     return `该地址不支持模型列表接口（HTTP ${status}）：请检查 Base URL 是否缺少 /v1，或改用「添加模型」手动填写${suffix}`;
   }
   if (status === 429) {
-    return `上游限流（HTTP 429）：请稍后重试${suffix}`;
+    return `上游限流（HTTP ${status}）：请稍后重试${suffix}`;
   }
   return `拉取失败（HTTP ${status}）${suffix}`;
 }
@@ -497,12 +1049,24 @@ export function register(reg, { controller, hub }) {
   const authPath = () => join(controller.cfg.agentDir, "auth.json");
   const runtime = () => controller.requireSession().modelRuntime;
 
+  function catalogSnapshot() {
+    try {
+      const rt = runtime();
+      const models = typeof rt?.getModels === "function" ? rt.getModels() : [];
+      const builtinIds = rt?.builtins instanceof Set ? rt.builtins : null;
+      return { models: Array.isArray(models) ? models : [], builtinIds };
+    } catch {
+      return { models: [], builtinIds: null };
+    }
+  }
+
   async function readFileConfig() {
     if (!existsSync(path())) return { text: null, config: { providers: {} } };
     const text = await readFile(path(), "utf8");
     try {
-      const config = JSON.parse(text);
-      return { text, config: config && typeof config === "object" ? config : { providers: {} } };
+      // 对齐 Pi SDK core/model-config.ts：先剥 JSONC 注释再严格 JSON.parse
+      const config = JSON.parse(stripJsonComments(text));
+      return { text, config: config && typeof config === "object" && !Array.isArray(config) ? config : { providers: {} } };
     } catch {
       // 文件已经坏了：不替用户「修」它，也不在上面叠加 —— 让调用方看到错误，再决定整份替换。
       return { text, config: null };
@@ -542,6 +1106,25 @@ export function register(reg, { controller, hub }) {
     return "";
   }
 
+  /**
+   * 写入 `models.json` 并刷新目录后，若当前会话正在使用某模型，自动把它热同步为刷新后的最新定义，
+   * 这样改完视觉/思考/上下文/地址后在当前会话立即生效，无需重启或重切模型。
+   */
+  async function hotSyncActiveSessionModel(rt) {
+    try {
+      const s = controller.session;
+      const cur = s?.model;
+      if (!cur || !cur.provider || !cur.id || typeof s.setModel !== "function") return;
+      const snapshot = typeof rt?.getAvailableSnapshot === "function" ? rt.getAvailableSnapshot() : [];
+      const updated = snapshot.find((m) => m.provider === cur.provider && m.id === cur.id);
+      if (!updated || updated === cur) return;
+      await s.setModel(updated, { persist: false });
+      controller.pushState?.("models.config");
+    } catch {
+      // Never fail a valid models.json save if session model hot-sync cannot run.
+    }
+  }
+
   /** 事务式写入：成功返回，失败回滚并抛 SDK 的原话。 */
   async function commit(next) {
     const before = await readFileConfig();
@@ -557,6 +1140,7 @@ export function register(reg, { controller, hub }) {
       await rt.refresh();
       throw new HostError(ERR.REJECTED, error);
     }
+    await hotSyncActiveSessionModel(rt);
     hub.emit("models.changed", { providers: Object.keys(next.providers ?? {}) });
     return { providers: Object.keys(next.providers ?? {}) };
   }
@@ -592,8 +1176,50 @@ export function register(reg, { controller, hub }) {
   });
 
   /**
+   * 按模型 ID 批量查询 Pi 内置目录中的已知能力（视觉、推理、思考档位、上下文、最大输出、价格、inputLimits）。
+   * 供手动添加模型、自定义表单一键补全、以及批量导入 models.json 自动补全使用（不改写任何文件）。
+   */
+  reg.add("models.config.matchCatalog", (args) => {
+    const rawIds = Array.isArray(args?.ids) ? args.ids : typeof args?.id === "string" ? [args.id] : null;
+    if (!rawIds) throw bad("ids 必须是字符串数组");
+    const providerId = (optStr(args, "providerId") ?? "").trim();
+    const api = (optStr(args, "api") ?? "").trim();
+
+    const seeds = [];
+    const seen = new Set();
+    for (const raw of rawIds) {
+      if (typeof raw !== "string") continue;
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      seeds.push({
+        id,
+        name: null,
+        contextWindow: null,
+        maxTokens: null,
+        reasoning: null,
+        acceptsImages: null,
+        thinkingLevelMap: null,
+        thinkingLevels: null,
+        thinkingDegraded: null,
+        thinkingUnmapped: null,
+        cost: null,
+        inputLimits: null,
+        metadataSource: null,
+        matchedCatalogId: null,
+      });
+    }
+    const { models: catalog, builtinIds } = catalogSnapshot();
+    const matched = enrichProbedModels(seeds, catalog, { providerId, api, builtinIds }).filter(
+      (m) => m.matchedCatalogId !== null,
+    );
+    return { matches: matched };
+  });
+
+  /**
    * 从上游供应商 `/models` 接口拉取模型列表（仅用于表单辅助填表，不修改任何配置文件）。
-   * 尊重 HTTP 代理设置、Pi 的 `apiKey`/`headers` 环境变量与 `!cmd` 解析、以及已保存的外层凭据。
+   * 尊重 HTTP 代理设置、Pi 的 `apiKey`/`headers` 环境变量与 `!cmd` 解析、以及已保存的外层凭据；
+   * 上游未声明的能力字段自动按 Pi 内置模型目录补全（上游明确声明的始终优先）。
    */
   reg.add("models.config.probe", async (args) => {
     const baseUrl = str(args, "baseUrl");
@@ -681,14 +1307,16 @@ export function register(reg, { controller, hub }) {
             `接口 ${url} 返回的不是 JSON，请检查 Base URL 是否正确（或改用「添加模型」手动填写）。`,
           );
         }
-        const models = parseProbedModels(json);
-        if (models === null) {
+        const parsedModels = parseProbedModels(json);
+        if (parsedModels === null) {
           throw new HostError(
             ERR.REJECTED,
             `接口 ${url} 返回的 JSON 中未找到模型列表字段（data / models），请手动添加模型。`,
           );
         }
-        return { endpoint: url, models };
+        const { models: catalog, builtinIds } = catalogSnapshot();
+        const enriched = enrichProbedModels(parsedModels, catalog, { providerId, api, builtinIds });
+        return { endpoint: url, models: enriched };
       }
 
       lastStatus = res.status;

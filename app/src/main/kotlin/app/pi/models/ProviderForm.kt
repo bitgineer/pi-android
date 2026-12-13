@@ -110,6 +110,8 @@ data class ProviderForm(
          */
         val thinkingLevelMap: Map<String, String?> = emptyMap(),
         val acceptsImages: Boolean = false,
+        /** `input` 数组中除 `text`/`image` 之外的其他模态（如 `audio`），切换视觉开关时原样保留。 */
+        val extraInputModalities: List<String> = emptyList(),
         val contextWindow: String = "",
         val maxTokens: String = "",
         /**
@@ -144,6 +146,7 @@ data class ProviderForm(
                 !reasoning &&
                 thinkingLevelMap.isEmpty() &&
                 !acceptsImages &&
+                extraInputModalities.isEmpty() &&
                 contextWindow.isBlank() &&
                 maxTokens.isBlank() &&
                 !hasCost &&
@@ -198,9 +201,21 @@ data class ProviderForm(
                     o.remove("thinkingLevelMap")
                 }
             }
-            // extra 里有 input = 它有表单表达不了的取值：整个原样留着，开关不再碰它。
+            // 若原始 input 非数组则保留在 extra；否则按开关 + 额外模态干净重组，避免多模态模型开关静默失效。
             if (!m.extra.containsKey("input")) {
-                if (m.acceptsImages) o["input"] = JsonArray(listOf(JsonPrimitive("text"), JsonPrimitive("image"))) else o.remove("input")
+                val extraMods = m.extraInputModalities.map { it.trim() }.filter { it.isNotEmpty() && it != "text" && it != "image" }.distinct()
+                if (extraMods.isNotEmpty()) {
+                    val assembled = buildList {
+                        add(JsonPrimitive("text"))
+                        if (m.acceptsImages) add(JsonPrimitive("image"))
+                        extraMods.forEach { add(JsonPrimitive(it)) }
+                    }
+                    o["input"] = JsonArray(assembled)
+                } else if (m.acceptsImages) {
+                    o["input"] = JsonArray(listOf(JsonPrimitive("text"), JsonPrimitive("image")))
+                } else {
+                    o.remove("input")
+                }
             }
             for ((key, label, text) in listOf(
                 Triple("contextWindow", tr("上下文窗口", "Context Window"), m.contextWindow),
@@ -354,9 +369,10 @@ data class ProviderForm(
                     emptyMap()
                 }
                 val costKeys = setOf("input", "output", "cacheRead", "cacheWrite", "imageOutput")
-                val input = (m["input"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
-                // input 里除了 text/image 还有别的值时，原样留在 extra，不被「只认图片」吞掉。
-                val inputIsPlain = input.all { it == "text" || it == "image" }
+                val inputArr = m["input"] as? JsonArray
+                val input = inputArr.orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.takeIf(String::isNotEmpty) }
+                val inputIsValidArray = m["input"] == null || (inputArr != null && input.size == inputArr.size)
+                val extraModalities = if (inputIsValidArray) input.filter { it != "text" && it != "image" }.distinct() else emptyList()
                 ModelForm(
                     id = str(m["id"]),
                     name = str(m["name"]),
@@ -365,6 +381,7 @@ data class ProviderForm(
                     reasoning = (m["reasoning"] as? JsonPrimitive)?.content == "true",
                     thinkingLevelMap = parsedThinkingMap,
                     acceptsImages = "image" in input,
+                    extraInputModalities = extraModalities,
                     contextWindow = str(m["contextWindow"]),
                     maxTokens = str(m["maxTokens"]),
                     costInput = str(costObj?.get("input")),
@@ -377,7 +394,7 @@ data class ProviderForm(
                     extra = JsonObject(
                         m.filterKeys {
                             it !in knownModel ||
-                                (it == "input" && !inputIsPlain) ||
+                                (it == "input" && !inputIsValidArray) ||
                                 (it == "cost" && costObj == null) ||
                                 (it == "compat" && mCompatObj == null) ||
                                 (it == "thinkingLevelMap" && !tMapIsPlain)
@@ -486,7 +503,14 @@ data class ProviderForm(
             }
         }
 
-        /** 将上游接口探测到的模型映射为表单条目；仅填充上游明确返回的元数据，不覆盖未声明字段。 */
+        private fun formatPrice(d: Double?): String {
+            if (d == null || !d.isFinite() || d < 0.0) return ""
+            return java.math.BigDecimal.valueOf(d).stripTrailingZeros().let {
+                if (it.scale() < 0) it.setScale(0) else it
+            }.toPlainString()
+        }
+
+        /** 将上游接口探测（含内置目录补全）到的模型映射为表单条目；无损保留价格与 `inputLimits`。 */
         fun fromProbedModel(
             id: String,
             name: String? = null,
@@ -495,11 +519,24 @@ data class ProviderForm(
             reasoning: Boolean? = null,
             acceptsImages: Boolean? = null,
             thinkingLevelMap: Map<String, String?>? = null,
+            costInput: Double? = null,
+            costOutput: Double? = null,
+            costCacheRead: Double? = null,
+            costCacheWrite: Double? = null,
+            costImageOutput: Double? = null,
+            inputLimits: JsonObject? = null,
         ): ModelForm {
             val cleanId = id.trim()
             val cleanName = name?.trim()?.takeIf { it.isNotEmpty() && it != cleanId }.orEmpty()
             val cleanedMap = orderedThinkingLevelMap(thinkingLevelMap.orEmpty())
             val effectiveReasoning = reasoning ?: cleanedMap.values.any { it != null }
+            val hasValidCost = costInput != null && costOutput != null &&
+                costInput.isFinite() && costOutput.isFinite() && costInput >= 0.0 && costOutput >= 0.0
+            val extraMap = buildMap<String, JsonElement> {
+                if (inputLimits != null && inputLimits.isNotEmpty()) {
+                    put("inputLimits", inputLimits)
+                }
+            }
             return ModelForm(
                 id = cleanId,
                 name = cleanName,
@@ -508,7 +545,138 @@ data class ProviderForm(
                 reasoning = effectiveReasoning,
                 thinkingLevelMap = if (effectiveReasoning) cleanedMap else emptyMap(),
                 acceptsImages = acceptsImages == true,
+                costInput = if (hasValidCost) formatPrice(costInput) else "",
+                costOutput = if (hasValidCost) formatPrice(costOutput) else "",
+                costCacheRead = if (hasValidCost && costCacheRead != null && costCacheRead > 0.0) formatPrice(costCacheRead) else "",
+                costCacheWrite = if (hasValidCost && costCacheWrite != null && costCacheWrite > 0.0) formatPrice(costCacheWrite) else "",
+                costImageOutput = if (hasValidCost && costImageOutput != null && costImageOutput >= 0.0) formatPrice(costImageOutput) else "",
+                extra = JsonObject(extraMap),
             )
+        }
+
+        /** 非破坏性地用探测/内置目录模型补全已有条目的缺失字段；返回「更新后条目 + 补全字段数」。绝不覆盖用户已手填的值。 */
+        fun enrichModel(current: ModelForm, reference: ModelForm): Pair<ModelForm, Int> {
+            var changed = 0
+            var next = current
+            if (next.name.isBlank() && reference.name.isNotBlank() && reference.name != next.id.trim()) {
+                next = next.copy(name = reference.name)
+                changed++
+            }
+            if (next.contextWindow.isBlank() && reference.contextWindow.isNotBlank()) {
+                next = next.copy(contextWindow = reference.contextWindow)
+                changed++
+            }
+            if (next.maxTokens.isBlank() && reference.maxTokens.isNotBlank()) {
+                next = next.copy(maxTokens = reference.maxTokens)
+                changed++
+            }
+            if (!next.acceptsImages && reference.acceptsImages && !next.extra.containsKey("input")) {
+                next = next.copy(acceptsImages = true)
+                changed++
+            }
+            if (!next.reasoning && reference.reasoning) {
+                next = next.copy(reasoning = true)
+                changed++
+            }
+            if (next.reasoning && next.thinkingLevelMap.isEmpty() && reference.thinkingLevelMap.isNotEmpty() && !next.extra.containsKey("thinkingLevelMap")) {
+                next = next.copy(thinkingLevelMap = reference.thinkingLevelMap)
+                changed++
+            }
+            if (!next.hasCost && !next.extra.containsKey("cost") && reference.hasCost) {
+                next = next.copy(
+                    costInput = reference.costInput,
+                    costOutput = reference.costOutput,
+                    costCacheRead = reference.costCacheRead,
+                    costCacheWrite = reference.costCacheWrite,
+                    costImageOutput = reference.costImageOutput,
+                )
+                changed++
+            }
+            val refLimits = reference.extra["inputLimits"] as? JsonObject
+            if (next.acceptsImages && !next.extra.containsKey("inputLimits") && refLimits != null && refLimits.isNotEmpty()) {
+                val mergedExtra = LinkedHashMap<String, JsonElement>(next.extra).apply {
+                    put("inputLimits", refLimits)
+                }
+                next = next.copy(extra = JsonObject(mergedExtra))
+                changed++
+            }
+            return next to changed
+        }
+
+        fun canEnrich(current: ModelForm, reference: ModelForm): Boolean =
+            enrichModel(current, reference).second > 0
+
+        data class EnrichModelsResult(
+            val models: List<ModelForm>,
+            val enrichedModelCount: Int,
+            val enrichedFieldCount: Int,
+        )
+
+        /** 批量为表单中已有模型补全缺失能力（按 trim 后 ID 匹配），保留原有顺序与全部用户手调项。 */
+        fun enrichExistingModels(
+            existing: List<ModelForm>,
+            references: List<ModelForm>,
+        ): EnrichModelsResult {
+            if (existing.isEmpty() || references.isEmpty()) {
+                return EnrichModelsResult(existing, 0, 0)
+            }
+            val byId = LinkedHashMap<String, ModelForm>()
+            for (r in references) {
+                val id = r.id.trim()
+                if (id.isNotEmpty() && id !in byId) byId[id] = r
+            }
+            var modelCount = 0
+            var fieldCount = 0
+            val out = existing.map { m ->
+                val ref = byId[m.id.trim()] ?: return@map m
+                val (updated, delta) = enrichModel(m, ref)
+                if (delta > 0) {
+                    modelCount++
+                    fieldCount += delta
+                }
+                updated
+            }
+            return EnrichModelsResult(out, modelCount, fieldCount)
+        }
+
+        /**
+         * 批量为整份 `models.json` 对象中所有供应商的 `models[]` 非破坏性补全缺失能力，
+         * 用于「导入 / 编辑 models.json」弹窗的一键智能补全。
+         */
+        fun enrichModelsConfigJson(
+            root: JsonObject,
+            referencesById: Map<String, ModelForm>,
+        ): Pair<JsonObject, Int> {
+            val providers = root["providers"] as? JsonObject ?: return root to 0
+            if (referencesById.isEmpty()) return root to 0
+            var totalEnrichedModels = 0
+            val nextProviders = LinkedHashMap<String, JsonElement>(providers.size)
+            for ((pid, pEl) in providers) {
+                val pObj = pEl as? JsonObject
+                if (pObj == null || pObj["models"] !is JsonArray) {
+                    nextProviders[pid] = pEl
+                    continue
+                }
+                val parsed = from(pid, pObj)
+                val res = enrichExistingModels(parsed.models, referencesById.values.toList())
+                if (res.enrichedModelCount == 0) {
+                    nextProviders[pid] = pEl
+                    continue
+                }
+                val updatedForm = parsed.copy(models = res.models)
+                val serialized = updatedForm.toJson()
+                if (serialized is Result.Ok) {
+                    nextProviders[pid] = serialized.json
+                    totalEnrichedModels += res.enrichedModelCount
+                } else {
+                    nextProviders[pid] = pEl
+                }
+            }
+            if (totalEnrichedModels == 0) return root to 0
+            val nextRoot = LinkedHashMap<String, JsonElement>(root).apply {
+                put("providers", JsonObject(nextProviders))
+            }
+            return JsonObject(nextRoot) to totalEnrichedModels
         }
 
         /**

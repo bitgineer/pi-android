@@ -689,6 +689,178 @@ try {
     await h.call("models.config.removeProvider", { id: "thinking-e2e" });
   }
 
+  // ---- 6d-enrich. JSONC 注释、反代多格式视觉/额度/价格探测、内置目录补全、matchCatalog 与热同步 ----
+  {
+    const {
+      stripJsonComments,
+      parseProbedModels,
+      parseCostMetadata,
+      enrichProbedModels,
+    } = await import(
+      new URL("../../app/src/main/assets/guest/sdk-host/commands/modelconfig.mjs", import.meta.url).href
+    );
+
+    const jsonc = `{
+      // line comment with url
+      "baseUrl": "https://example.com//v1/*not-comment*/",
+      /* block
+         comment */
+      "ok": true
+    }`;
+    const parsedJsonc = JSON.parse(stripJsonComments(jsonc));
+    expect(
+      "stripJsonComments：正确剥离行/块注释且不破坏字符串里的 // 与 /*",
+      parsedJsonc.baseUrl === "https://example.com//v1/*not-comment*/" && parsedJsonc.ok === true,
+      JSON.stringify(parsedJsonc),
+    );
+
+    const probed = parseProbedModels({
+      data: [
+        {
+          id: "global:deepseek-v4.1-flash-sg",
+          name: "DeepSeek V4.1 Flash",
+          supports_images: true,
+          modalities: { input: ["text", "image"], output: ["text"] },
+          limit: { context: 131072, output: 16384 },
+          supports_reasoning: true,
+          pricing: { prompt: "0.00000028", completion: "0.00000042", input_cache_read: "0.00000007" },
+          inputLimits: { images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } } },
+        },
+        {
+          id: "text-only-explicit",
+          supports_images: false,
+          supports_reasoning: false,
+          cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2, imageOutput: 10 },
+        },
+      ],
+    });
+    const pById = Object.fromEntries(probed.map((m) => [m.id, m]));
+    expect(
+      "parseProbedModels：识别 supports_images / modalities.input / limit / pricing(USD/token→1M) / inputLimits",
+      pById["global:deepseek-v4.1-flash-sg"]?.acceptsImages === true &&
+        pById["global:deepseek-v4.1-flash-sg"]?.reasoning === true &&
+        pById["global:deepseek-v4.1-flash-sg"]?.contextWindow === 131072 &&
+        pById["global:deepseek-v4.1-flash-sg"]?.maxTokens === 16384 &&
+        pById["global:deepseek-v4.1-flash-sg"]?.cost?.input === 0.28 &&
+        pById["global:deepseek-v4.1-flash-sg"]?.cost?.output === 0.42 &&
+        pById["global:deepseek-v4.1-flash-sg"]?.cost?.cacheRead === 0.07 &&
+        pById["global:deepseek-v4.1-flash-sg"]?.inputLimits?.images?.resize?.maxWidth === 2000,
+      JSON.stringify(pById["global:deepseek-v4.1-flash-sg"]),
+    );
+    expect(
+      "parseProbedModels：保留显式 false 与每百万 token cost（含 imageOutput）",
+      pById["text-only-explicit"]?.acceptsImages === false &&
+        pById["text-only-explicit"]?.reasoning === false &&
+        pById["text-only-explicit"]?.cost?.imageOutput === 10 &&
+        parseCostMetadata({ cost: { input: 3, output: 15 } })?.output === 15,
+      JSON.stringify(pById["text-only-explicit"]),
+    );
+
+    const fakeCatalog = [
+      {
+        id: "claude-sonnet-4-5",
+        name: "Claude Sonnet 4.5",
+        provider: "anthropic",
+        api: "anthropic-messages",
+        input: ["text", "image"],
+        reasoning: true,
+        contextWindow: 200000,
+        maxTokens: 64000,
+        cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+        inputLimits: { images: { resize: { maxWidth: 2000, maxHeight: 2000 } } },
+      },
+      {
+        id: "gpt-4o",
+        name: "GPT-4o",
+        provider: "openai",
+        api: "openai-completions",
+        input: ["text", "image"],
+        reasoning: false,
+        contextWindow: 128000,
+        maxTokens: 16384,
+      },
+    ];
+    const bareProbed = parseProbedModels({
+      data: [
+        { id: "global:claude-sonnet-4.5-sg" },
+        { id: "openai/gpt-4o", supports_images: false, context_length: 64000 },
+        { id: "gpt-4o-mini" },
+      ],
+    });
+    const enriched = enrichProbedModels(bareProbed, fakeCatalog, { api: "anthropic-messages" });
+    const eById = Object.fromEntries(enriched.map((m) => [m.id, m]));
+    expect(
+      "enrichProbedModels：剥离 global:/-sg 与点号版本差异命中内置目录并补全视觉/推理/上下文/价格/inputLimits",
+      eById["global:claude-sonnet-4.5-sg"]?.acceptsImages === true &&
+        eById["global:claude-sonnet-4.5-sg"]?.reasoning === true &&
+        eById["global:claude-sonnet-4.5-sg"]?.contextWindow === 200000 &&
+        eById["global:claude-sonnet-4.5-sg"]?.cost?.output === 15 &&
+        eById["global:claude-sonnet-4.5-sg"]?.inputLimits?.images?.resize?.maxWidth === 2000 &&
+        eById["global:claude-sonnet-4.5-sg"]?.metadataSource === "builtin" &&
+        eById["global:claude-sonnet-4.5-sg"]?.matchedCatalogId === "anthropic/claude-sonnet-4-5",
+      JSON.stringify(eById["global:claude-sonnet-4.5-sg"]),
+    );
+    expect(
+      "enrichProbedModels：上游显式声明优先于内置目录（supports_images=false 与 64000 不被覆盖，缺失字段照常补全）",
+      eById["openai/gpt-4o"]?.acceptsImages === false &&
+        eById["openai/gpt-4o"]?.contextWindow === 64000 &&
+        eById["openai/gpt-4o"]?.maxTokens === 16384 &&
+        eById["openai/gpt-4o"]?.metadataSource === "merged",
+      JSON.stringify(eById["openai/gpt-4o"]),
+    );
+    expect(
+      "enrichProbedModels：严格防止跨型号误匹配（gpt-4o-mini 绝不误匹配 gpt-4o）",
+      eById["gpt-4o-mini"]?.matchedCatalogId === null && eById["gpt-4o-mini"]?.acceptsImages === null,
+      JSON.stringify(eById["gpt-4o-mini"]),
+    );
+
+    // 真实 RPC：models.config.matchCatalog + 保存后自动热同步当前会话模型能力（无需重启或重选 /model）
+    const catMatch = await h.call("models.config.matchCatalog", { ids: ["openai/gpt-4o", "nonexistent-xyz-model"] });
+    expect(
+      "models.config.matchCatalog RPC 命中内置目录模型并带出视觉与上下文",
+      catMatch.ok &&
+        catMatch.data.matches.some((m) => m.id === "openai/gpt-4o" && m.acceptsImages === true && m.contextWindow > 0) &&
+        !catMatch.data.matches.some((m) => m.id === "nonexistent-xyz-model"),
+      JSON.stringify(catMatch.error ?? catMatch.data),
+    );
+
+    const hotPrev = (await h.call("state.get")).data?.state?.model;
+    await h.call("models.config.setProvider", {
+      id: "hot-sync-test",
+      provider: {
+        baseUrl: "http://127.0.0.1:1/v1",
+        api: "openai-completions",
+        apiKey: "dummy-k",
+        models: [{ id: "vision-upgrade" }],
+      },
+    });
+    await h.call("model.set", { provider: "hot-sync-test", modelId: "vision-upgrade" });
+    const beforeHot = (await h.call("state.get")).data?.state?.model;
+    await h.call("models.config.setProvider", {
+      id: "hot-sync-test",
+      provider: {
+        baseUrl: "http://127.0.0.1:1/v1",
+        api: "openai-completions",
+        apiKey: "dummy-k",
+        models: [{ id: "vision-upgrade", input: ["text", "image"], reasoning: true }],
+      },
+    });
+    const afterHot = (await h.call("state.get")).data?.state?.model;
+    expect(
+      "models.config.setProvider 保存后自动热同步当前激活会话的模型能力（视觉/推理立即生效）",
+      beforeHot?.id === "vision-upgrade" &&
+        !beforeHot?.input?.includes("image") &&
+        afterHot?.id === "vision-upgrade" &&
+        afterHot?.input?.includes("image") &&
+        afterHot?.reasoning === true,
+      JSON.stringify({ before: beforeHot, after: afterHot }),
+    );
+    if (hotPrev?.provider && hotPrev?.id) {
+      await h.call("model.set", { provider: hotPrev.provider, modelId: hotPrev.id });
+    }
+    await h.call("models.config.removeProvider", { id: "hot-sync-test" });
+  }
+
   // ---- 6d. 已加载资源与项目信任（对照 SDK：resource-loader / trust-manager / project-trust） ----
   mkdirSync(join(h.agentDir, "skills", "user-skill"), { recursive: true });
   writeFileSync(join(h.agentDir, "skills", "user-skill", "SKILL.md"), "---\nname: user-skill\ndescription: 用户级技能\n---\n正文\n");

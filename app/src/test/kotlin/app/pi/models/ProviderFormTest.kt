@@ -307,4 +307,121 @@ class ProviderFormTest {
         assertTrue(inferred.reasoning)
         assertEquals(mapOf<String, String?>("max" to "max"), inferred.thinkingLevelMap)
     }
+
+    @Test
+    fun multimodalInputTogglePreservesExtraModalities() {
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "baseUrl": "https://gw.example.com/v1",
+              "api": "openai-completions",
+              "models": [
+                {
+                  "id": "omni-1",
+                  "input": ["text", "image", "audio"]
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val parsed = ProviderForm.from("omni", raw)
+        val m = parsed.models.first()
+        assertTrue(m.acceptsImages)
+        assertEquals(listOf("audio"), m.extraInputModalities)
+        assertTrue(!m.extra.containsKey("input"))
+
+        // Toggling acceptsImages OFF must actually remove "image" while preserving "audio"
+        val offJson = (parsed.copy(models = listOf(m.copy(acceptsImages = false))).toJson() as ProviderForm.Result.Ok).json
+        val offInput = offJson["models"]!!.jsonArray.first().jsonObject["input"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(listOf("text", "audio"), offInput)
+
+        // Toggling acceptsImages back ON restores ["text", "image", "audio"]
+        val reparsed = ProviderForm.from("omni", offJson)
+        assertTrue(!reparsed.models.first().acceptsImages)
+        val onJson = (reparsed.copy(models = listOf(reparsed.models.first().copy(acceptsImages = true))).toJson() as ProviderForm.Result.Ok).json
+        val onInput = onJson["models"]!!.jsonArray.first().jsonObject["input"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(listOf("text", "image", "audio"), onInput)
+    }
+
+    @Test
+    fun probedCostInputLimitsAndNonDestructiveEnrichment() {
+        val limits = Json.parseToJsonElement(
+            """{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}}""",
+        ).jsonObject
+        val ref = ProviderForm.fromProbedModel(
+            id = "global:deepseek-v4.1-flash-sg",
+            name = "DeepSeek V4.1 Flash",
+            contextWindow = 131072,
+            maxTokens = 16384,
+            reasoning = true,
+            acceptsImages = true,
+            thinkingLevelMap = mapOf("max" to "max"),
+            costInput = 0.28,
+            costOutput = 0.42,
+            costCacheRead = 0.07,
+            costCacheWrite = 0.0,
+            costImageOutput = 1.5,
+            inputLimits = limits,
+        )
+        assertEquals("0.28", ref.costInput)
+        assertEquals("0.42", ref.costOutput)
+        assertEquals("0.07", ref.costCacheRead)
+        assertEquals("", ref.costCacheWrite)
+        assertEquals("1.5", ref.costImageOutput)
+        assertTrue(ref.extra.containsKey("inputLimits"))
+
+        // Existing bare entry (missing input/reasoning/maxTokens/cost/inputLimits) with hand-tuned name & contextWindow
+        val existing = ProviderForm.ModelForm(
+            id = "global:deepseek-v4.1-flash-sg",
+            name = "My Custom Label",
+            contextWindow = "65536",
+            acceptsImages = false,
+            reasoning = false,
+        )
+        assertTrue(ProviderForm.canEnrich(existing, ref))
+        val res = ProviderForm.enrichExistingModels(listOf(existing), listOf(ref))
+        assertEquals(1, res.enrichedModelCount)
+        assertTrue(res.enrichedFieldCount >= 5)
+        val enriched = res.models.first()
+        // User's hand-tuned fields MUST NOT be overwritten
+        assertEquals("My Custom Label", enriched.name)
+        assertEquals("65536", enriched.contextWindow)
+        // Missing capabilities filled in cleanly
+        assertTrue(enriched.acceptsImages)
+        assertTrue(enriched.reasoning)
+        assertEquals(mapOf<String, String?>("max" to "max"), enriched.thinkingLevelMap)
+        assertEquals("16384", enriched.maxTokens)
+        assertEquals("0.28", enriched.costInput)
+        assertEquals("0.42", enriched.costOutput)
+        assertEquals(limits, enriched.extra["inputLimits"])
+
+        // Running enrich again is a clean no-op
+        assertTrue(!ProviderForm.canEnrich(enriched, ref))
+
+        // Bulk models.json enrichment preserves top-level fields and enriches models losslessly
+        val root = Json.parseToJsonElement(
+            """
+            {
+              "futureKey": 123,
+              "providers": {
+                "local-proxy": {
+                  "baseUrl": "http://127.0.0.1:7863/v1",
+                  "api": "openai-completions",
+                  "models": [
+                    { "id": "global:deepseek-v4.1-flash-sg" }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val (enrichedRoot, count) = ProviderForm.enrichModelsConfigJson(root, mapOf(ref.id to ref))
+        assertEquals(1, count)
+        assertEquals("123", enrichedRoot["futureKey"]!!.jsonPrimitive.content)
+        val outModel = enrichedRoot["providers"]!!.jsonObject["local-proxy"]!!.jsonObject["models"]!!.jsonArray.first().jsonObject
+        assertEquals(listOf("text", "image"), outModel["input"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(limits, outModel["inputLimits"]!!.jsonObject)
+        assertEquals("131072", outModel["contextWindow"]!!.jsonPrimitive.content)
+    }
 }

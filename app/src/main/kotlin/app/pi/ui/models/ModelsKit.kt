@@ -24,12 +24,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +42,7 @@ import app.pi.i18n.tr
 import app.pi.ui.components.PiDepth
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiSpinner
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
@@ -411,7 +415,7 @@ internal fun ModelsDivider(startIndent: Dp = 0.dp) {
 
 // ------------------------------------------------------------------ 输入
 
-/** 带清晰标题、可选提示语与密钥明文切换的表单输入框。 */
+/** 带清晰标题、智能键盘类型、可选一键清空、错误态与密钥明文切换的表单输入框。 */
 @Composable
 internal fun LabeledField(
     label: String,
@@ -420,12 +424,23 @@ internal fun LabeledField(
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
     secret: Boolean = false,
+    monospace: Boolean = true,
+    keyboardType: KeyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
+    clearable: Boolean = false,
     supporting: String? = null,
+    error: String? = null,
     labelTrailing: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     onChange: (String) -> Unit,
 ) {
     var revealed by remember(secret) { mutableStateOf(false) }
+    val showClear = clearable && singleLine && !secret && value.isNotEmpty()
+    val hasTrailing = secret || showClear || trailing != null
+    val borderColor = if (!error.isNullOrBlank()) {
+        PiTheme.palette.error.copy(alpha = 0.75f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)
+    }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -436,6 +451,9 @@ internal fun LabeledField(
                 label,
                 style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             labelTrailing?.invoke()
         }
@@ -447,14 +465,39 @@ internal fun LabeledField(
             height = if (singleLine) PiNumberFieldHeight else null,
             minHeight = if (singleLine) null else 80.dp,
             container = MaterialTheme.colorScheme.surfaceContainerLowest,
-            idleBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f),
+            idleBorder = borderColor,
+            textStyle = if (monospace) PiTheme.text.mono else PiTheme.text.prose,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = keyboardType,
+                autoCorrectEnabled = !monospace && !secret && keyboardType == KeyboardType.Text,
+            ),
             visualTransformation = if (secret && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
-            trailing = if (secret || trailing != null) {
+            trailing = if (hasTrailing) {
                 {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        if (showClear) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .piClickable(
+                                        pressedScale = PiMotion.pressScaleStrong,
+                                        haptic = PiHaptic.Tick,
+                                        onClick = { onChange("") },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = PiIcons.Close,
+                                    contentDescription = tr("清空", "Clear"),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
                         if (secret) {
                             Box(
                                 modifier = Modifier
@@ -482,12 +525,156 @@ internal fun LabeledField(
                 null
             },
         )
-        if (!supporting.isNullOrBlank()) {
+        if (!error.isNullOrBlank()) {
+            Text(
+                error,
+                style = PiTheme.text.meta,
+                color = PiTheme.palette.error,
+            )
+        } else if (!supporting.isNullOrBlank()) {
             Text(
                 supporting,
                 style = PiTheme.text.meta,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/** 紧凑工具栏动作胶囊（用于表单段头「拉取模型」「智能补全」「添加模型」「粘贴」等统一交互）。 */
+@Composable
+internal fun FormActionChip(
+    label: String,
+    icon: ImageVector? = null,
+    accent: Boolean = false,
+    loading: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val palette = PiTheme.palette
+    val container = if (accent) palette.accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val border = if (accent) palette.accent.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant
+    val fg = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+        accent -> palette.accent
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(
+        modifier = Modifier
+            .piInteractiveSurface(
+                depth = PiDepth.Flat,
+                shape = RoundedCornerShape(8.dp),
+                containerColor = container,
+                borderColor = border,
+                enabled = enabled && !loading,
+                pressedScale = PiMotion.pressScale,
+                haptic = PiHaptic.Tick,
+                onClick = onClick,
+            )
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        when {
+            loading -> PiSpinner(size = 12.dp, color = fg)
+            icon != null -> Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            label,
+            style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 统一的表单提示横幅（支持语义色、图标、标题/正文与可选右侧一键动作按钮）。 */
+@Composable
+internal fun FormBanner(
+    text: String,
+    tone: Color,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    monoDetail: String? = null,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    val bg = tone.copy(alpha = 0.08f)
+    val border = tone.copy(alpha = 0.38f)
+    val boxMod = modifier.fillMaxWidth().let { m ->
+        if (onDismiss != null) {
+            m.piInteractiveSurface(
+                depth = PiDepth.Flat,
+                shape = shape,
+                containerColor = bg,
+                borderColor = border,
+                pressedScale = PiMotion.pressScaleSubtle,
+                haptic = PiHaptic.Click,
+                onClick = onDismiss,
+            )
+        } else {
+            m.piSurface(
+                depth = PiDepth.Flat,
+                shape = shape,
+                containerColor = bg,
+                borderColor = border,
+            )
+        }
+    }
+    Box(modifier = boxMod) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tone,
+                modifier = Modifier.padding(top = 1.dp).size(16.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        title,
+                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                        color = tone,
+                    )
+                }
+                Text(
+                    text,
+                    style = PiTheme.text.meta,
+                    color = if (title.isNullOrBlank()) tone else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!monoDetail.isNullOrBlank()) {
+                    Text(
+                        monoDetail,
+                        style = PiTheme.text.monoSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!actionLabel.isNullOrBlank() && onAction != null) {
+                FormActionChip(
+                    label = actionLabel,
+                    accent = true,
+                    onClick = onAction,
+                )
+            }
         }
     }
 }

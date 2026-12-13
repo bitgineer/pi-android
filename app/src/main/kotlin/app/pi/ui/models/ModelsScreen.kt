@@ -129,6 +129,7 @@ fun ModelsScreen(
         val next = coroutineScope {
             val providersDef = async { runCatching { h.auth.providers() } }
             val modelsDef = async { runCatching { h.models() }.getOrDefault(emptyList()) }
+            val catalogAllDef = async { runCatching { h.catalogAll() }.getOrDefault(emptyList()) }
             val customDef = async { runCatching { h.advanced.modelsConfig() }.getOrNull() }
             val levelsDef = async { runCatching { h.thinkingLevels() }.getOrDefault(emptyList()) }
             val scopedDef = async { runCatching { h.advanced.scopedModels() }.getOrDefault(emptyList()) }
@@ -138,6 +139,7 @@ fun ModelsScreen(
             Data(
                 providers = providers.getOrDefault(emptyList()),
                 models = modelsDef.await(),
+                allCatalog = catalogAllDef.await(),
                 custom = customDef.await(),
                 current = h.currentModel(),
                 thinkingLevel = h.currentThinking(),
@@ -953,9 +955,10 @@ fun ModelsScreen(
         }
 
         form?.let { req ->
-            val providerHints = remember(d.providers, d.models) {
+            val providerHints = remember(d.providers, d.models, d.allCatalog) {
                 d.providers.associate { p ->
                     val sampleModel = d.models.firstOrNull { it.provider == p.id }
+                        ?: d.allCatalog.firstOrNull { it.provider == p.id }
                     p.id to BuiltinProviderHint(
                         defaultBaseUrl = sampleModel?.baseUrl?.takeIf { it.isNotBlank() },
                         defaultApi = sampleModel?.api?.takeIf { it.isNotBlank() },
@@ -1057,6 +1060,7 @@ private class FormRequest(val form: ProviderForm, val isNew: Boolean)
 private data class Data(
     val providers: List<HostAuth.Provider>,
     val models: List<PiResponses.ModelInfo>,
+    val allCatalog: List<PiResponses.ModelInfo>,
     val custom: HostAdvanced.ModelsConfig?,
     val current: Pair<String, String>?,
     val thinkingLevel: String,

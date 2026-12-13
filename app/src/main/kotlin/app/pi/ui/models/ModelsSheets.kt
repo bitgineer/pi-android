@@ -59,9 +59,15 @@ import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.models.ProviderForm
+import app.pi.packages.PiJsonComments
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.graphics.graphicsLayer
 import app.pi.ui.components.PiSearchField
 import app.pi.ui.components.PiChip
@@ -1055,6 +1061,15 @@ internal fun ModelThinkingLevelsSheet(
 
 private val prettyModelsJson = Json { prettyPrint = true; prettyPrintIndent = "  " }
 
+private data class ParsedModelsJson(
+    val root: JsonObject?,
+    val providers: JsonObject?,
+    val hasComments: Boolean,
+    val modelIds: List<String>,
+    val missingMetaCount: Int,
+    val error: String?,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ModelsJsonImportSheet(
@@ -1082,6 +1097,8 @@ internal fun ModelsJsonImportSheet(
         mutableStateOf(existingProviders.isNotEmpty() && corruptError == null && initialText.isEmpty())
     }
     var saving by remember { mutableStateOf(false) }
+    var enriching by remember { mutableStateOf(false) }
+    var infoNotice by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1092,6 +1109,7 @@ internal fun ModelsJsonImportSheet(
                 error = tr("所选文件为空", "Selected file is empty")
             } else {
                 error = null
+                infoNotice = null
                 text = content
                 if (existingProviders.isNotEmpty() && corruptError == null) mergeExisting = true
             }
@@ -1102,17 +1120,54 @@ internal fun ModelsJsonImportSheet(
 
     val parsed = remember(text) {
         val raw = text.trim()
-        if (raw.isEmpty()) null to null
-        else runCatching {
-            val el = Json.parseToJsonElement(raw) as? JsonObject
-                ?: return@runCatching null to tr("根元素必须是 JSON 对象", "Root must be a JSON object")
-            val providers = el["providers"] as? JsonObject
-                ?: return@runCatching null to tr("缺少 providers 对象（官方 models.json 格式：{ \"providers\": { … } }）", "Missing \"providers\" object (official models.json format: { \"providers\": { … } })")
-            providers to null
-        }.getOrElse { null to tr("JSON 语法有误", "Invalid JSON syntax") }
+        if (raw.isEmpty()) {
+            ParsedModelsJson(null, null, false, emptyList(), 0, null)
+        } else {
+            val stripped = PiJsonComments.strip(raw)
+            val hasComments = stripped != raw
+            runCatching {
+                val el = Json.parseToJsonElement(stripped) as? JsonObject
+                    ?: return@runCatching ParsedModelsJson(
+                        null,
+                        null,
+                        hasComments,
+                        emptyList(),
+                        0,
+                        tr("根元素必须是 JSON 对象", "Root must be a JSON object"),
+                    )
+                val providers = el["providers"] as? JsonObject
+                    ?: return@runCatching ParsedModelsJson(
+                        null,
+                        null,
+                        hasComments,
+                        emptyList(),
+                        0,
+                        tr("缺少 providers 对象（官方 models.json 格式：{ \"providers\": { … } }）", "Missing \"providers\" object (official models.json format: { \"providers\": { … } })"),
+                    )
+                val ids = ArrayList<String>()
+                var missingMeta = 0
+                for ((_, pVal) in providers) {
+                    val pObj = pVal as? JsonObject ?: continue
+                    val arr = pObj["models"] as? JsonArray ?: continue
+                    for (item in arr) {
+                        val mObj = item as? JsonObject ?: continue
+                        val id = (mObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+                        if (id.isNotEmpty()) {
+                            ids += id
+                            val hasInput = mObj["input"] is JsonArray
+                            val hasCtx = mObj["contextWindow"] != null
+                            if (!hasInput || !hasCtx) missingMeta++
+                        }
+                    }
+                }
+                ParsedModelsJson(el, providers, hasComments, ids.distinct(), missingMeta, null)
+            }.getOrElse {
+                ParsedModelsJson(null, null, hasComments, emptyList(), 0, tr("JSON 语法有误", "Invalid JSON syntax"))
+            }
+        }
     }
-    val detectedProviders = parsed.first
-    val parseError = parsed.second
+    val detectedProviders = parsed.providers
+    val parseError = parsed.error
 
     PiSheet(onDismiss = onDismiss, fullHeight = true) {
         Column(
@@ -1132,51 +1187,36 @@ internal fun ModelsJsonImportSheet(
                 )
                 Text(
                     tr(
-                        "完全遵循官方 ~/.pi/agent/models.json 结构，保存时经官方 Pi SDK 校验生效；支持批量导入自定义端点（Ollama / vLLM / DeepSeek / 中转等）或修复损坏配置。",
-                        "Follows official ~/.pi/agent/models.json schema and validates via Pi SDK on save. Bulk-import custom endpoints or repair invalid JSON.",
+                        "遵循官方 ~/.pi/agent/models.json（支持 JSONC 注释），保存时由 Pi SDK 实时校验并热同步当前会话。",
+                        "Follows official ~/.pi/agent/models.json (JSONC comments supported), validated by Pi SDK with live session sync.",
                     ),
                     style = PiTheme.text.meta,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             corruptError?.let { cErr ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .piSurface(
-                            depth = PiDepth.Flat,
-                            shape = RoundedCornerShape(10.dp),
-                            containerColor = palette.error.copy(alpha = 0.08f),
-                            borderColor = palette.error.copy(alpha = 0.38f),
-                        ),
-                ) {
-                    Text(
-                        tr("当前文件错误：$cErr", "Current file error: $cErr"),
-                        style = PiTheme.text.meta,
-                        color = palette.error,
-                        modifier = Modifier.padding(11.dp),
-                    )
-                }
+                FormBanner(
+                    title = tr("当前文件存在解析错误", "Current file error"),
+                    text = cErr,
+                    tone = palette.error,
+                    icon = PiIcons.Error,
+                )
             }
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PiSecondaryButton(
-                    label = tr("选文件", "Pick File"),
-                    leadingIcon = PiIcons.FolderOpen,
-                    compact = true,
-                    modifier = Modifier.weight(1f),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                FormActionChip(
+                    label = tr("选文件", "File"),
+                    icon = PiIcons.FolderOpen,
                     onClick = { filePicker.launch(arrayOf("application/json", "text/plain", "*/*")) },
                 )
-                PiSecondaryButton(
+                FormActionChip(
                     label = tr("粘贴", "Paste"),
-                    leadingIcon = PiIcons.Paste,
-                    compact = true,
-                    modifier = Modifier.weight(1f),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    icon = PiIcons.Paste,
                     onClick = {
                         val cm = context.getSystemService(ClipboardManager::class.java)
                         val pasted = cm?.primaryClip?.takeIf { it.itemCount > 0 }
@@ -1184,26 +1224,83 @@ internal fun ModelsJsonImportSheet(
                         if (pasted.isNotBlank()) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             error = null
+                            infoNotice = null
                             text = pasted
                         }
                     },
                 )
-                PiSecondaryButton(
+                FormActionChip(
                     label = tr("格式化", "Format"),
-                    leadingIcon = PiIcons.Magic,
-                    compact = true,
+                    icon = PiIcons.Code,
                     enabled = text.isNotBlank(),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     onClick = {
                         runCatching {
-                            val el = Json.parseToJsonElement(text.trim())
-                            prettyModelsJson.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), el)
+                            val el = Json.parseToJsonElement(PiJsonComments.strip(text.trim()))
+                            prettyModelsJson.encodeToString(JsonElement.serializer(), el)
                         }.onSuccess { formatted ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             error = null
                             text = formatted
                         }.onFailure {
                             error = tr("JSON 语法有误，无法格式化", "Invalid JSON syntax; cannot format")
+                        }
+                    },
+                )
+                FormActionChip(
+                    label = if (enriching) tr("补全中…", "Enriching…") else tr("补全能力", "Auto-Fill"),
+                    icon = PiIcons.Magic,
+                    accent = parsed.missingMetaCount > 0,
+                    loading = enriching,
+                    enabled = !enriching && !saving && parsed.root != null && parsed.modelIds.isNotEmpty(),
+                    onClick = {
+                        val h = host() ?: run {
+                            error = tr("引擎没在运行。", "Engine is not running.")
+                            return@FormActionChip
+                        }
+                        val rootObj = parsed.root ?: return@FormActionChip
+                        scope.launch {
+                            enriching = true
+                            error = null
+                            infoNotice = null
+                            runCatching {
+                                val matches = h.advanced.matchCatalogModels(parsed.modelIds)
+                                val refs = matches.associate { m ->
+                                    m.id to ProviderForm.fromProbedModel(
+                                        id = m.id,
+                                        name = m.name,
+                                        contextWindow = m.contextWindow,
+                                        maxTokens = m.maxTokens,
+                                        reasoning = m.reasoning,
+                                        acceptsImages = m.acceptsImages,
+                                        thinkingLevelMap = m.thinkingLevelMap,
+                                        costInput = m.cost?.input,
+                                        costOutput = m.cost?.output,
+                                        costCacheRead = m.cost?.cacheRead,
+                                        costCacheWrite = m.cost?.cacheWrite,
+                                        costImageOutput = m.cost?.imageOutput,
+                                        inputLimits = m.inputLimits,
+                                    )
+                                }
+                                ProviderForm.enrichModelsConfigJson(rootObj, refs)
+                            }.onSuccess { (enrichedRoot, enrichedCount) ->
+                                enriching = false
+                                if (enrichedCount > 0) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    text = prettyModelsJson.encodeToString(JsonObject.serializer(), enrichedRoot)
+                                    infoNotice = tr(
+                                        "已按 Pi 内置目录为 $enrichedCount 个模型补全缺失能力（视觉 / 推理 / 上下文 / 价格），保留了你已填写的全部字段。",
+                                        "Enriched $enrichedCount model(s) from Pi's built-in catalog without overwriting your existing fields.",
+                                    )
+                                } else {
+                                    infoNotice = tr(
+                                        "未发现可从内置目录补充的新字段（已有配置完整，或模型不在内置目录中）。",
+                                        "No additional built-in metadata to fill (models are already complete or not in the built-in catalog).",
+                                    )
+                                }
+                            }.onFailure { err ->
+                                enriching = false
+                                error = err.message ?: tr("补全失败", "Auto-fill failed")
+                            }
                         }
                     },
                 )
@@ -1215,6 +1312,14 @@ internal fun ModelsJsonImportSheet(
                     onSelect = { idx -> mergeExisting = idx == 0 },
                 )
             }
+            infoNotice?.let { msg ->
+                FormBanner(
+                    text = msg,
+                    tone = palette.success,
+                    icon = PiIcons.CheckCircle,
+                    onDismiss = { infoNotice = null },
+                )
+            }
             PiEditorField(
                 value = text,
                 onValueChange = {
@@ -1222,7 +1327,7 @@ internal fun ModelsJsonImportSheet(
                     text = it
                 },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = "{\n  \"providers\": {\n    \"my-openai\": {\n      \"baseUrl\": \"https://…/v1\",\n      \"api\": \"openai-completions\",\n      \"apiKey\": \"\${MY_API_KEY}\",\n      \"models\": [{ \"id\": \"…\" }]\n    }\n  }\n}",
+                placeholder = "{\n  \"providers\": {\n    \"my-proxy\": {\n      \"baseUrl\": \"https://…/v1\",\n      \"api\": \"openai-completions\",\n      \"apiKey\": \"\${MY_API_KEY}\",\n      \"models\": [{ \"id\": \"…\" }]\n    }\n  }\n}",
                 singleLine = false,
                 maxLines = 16,
                 minHeight = PiTextFieldMinHeight * 2,
@@ -1231,7 +1336,7 @@ internal fun ModelsJsonImportSheet(
                 idleBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f),
             )
             if (parseError != null) {
-                Text(parseError, style = PiTheme.text.meta, color = palette.error)
+                FormBanner(text = parseError, tone = palette.error, icon = PiIcons.Error)
             } else if (detectedProviders != null && detectedProviders.isNotEmpty()) {
                 Box(
                     modifier = Modifier
@@ -1240,18 +1345,32 @@ internal fun ModelsJsonImportSheet(
                             depth = PiDepth.Card,
                             shape = RoundedCornerShape(12.dp),
                             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            borderColor = palette.accent,
+                            borderColor = palette.accent.copy(alpha = 0.45f),
                         ),
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            tr("检测到 ${detectedProviders.size} 个供应商", "Detected ${detectedProviders.size} provider(s)"),
-                            style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
-                            color = palette.accent,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                buildString {
+                                    append(tr("检测到 ${detectedProviders.size} 个供应商", "Detected ${detectedProviders.size} provider(s)"))
+                                    if (parsed.modelIds.isNotEmpty()) {
+                                        append(tr(" · ${parsed.modelIds.size} 个模型", " · ${parsed.modelIds.size} model(s)"))
+                                    }
+                                },
+                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.accent,
+                            )
+                            if (parsed.hasComments) {
+                                TagPill("JSONC")
+                            }
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1260,10 +1379,20 @@ internal fun ModelsJsonImportSheet(
                                 TagPill(key)
                             }
                         }
+                        if (parsed.missingMetaCount > 0) {
+                            Text(
+                                tr(
+                                    "有 ${parsed.missingMetaCount} 个模型未声明视觉/上下文等字段，可点上方「补全能力」一键从 Pi 内置目录补齐。",
+                                    "${parsed.missingMetaCount} model(s) omit vision/context fields — tap \"Auto-Fill\" above to fill from Pi's catalog.",
+                                ),
+                                style = PiTheme.text.meta,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
-            error?.let { Text(it, style = PiTheme.text.meta, color = palette.error) }
+            error?.let { FormBanner(text = it, tone = palette.error, icon = PiIcons.Error) }
         }
         Box(
             modifier = Modifier
@@ -1288,7 +1417,7 @@ internal fun ModelsJsonImportSheet(
                 )
                 PiPrimaryButton(
                     label = if (saving) tr("保存中…", "Saving…") else tr("校验并保存", "Validate & Save"),
-                    enabled = !saving && detectedProviders != null && parseError == null,
+                    enabled = !saving && !enriching && detectedProviders != null && parseError == null,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val h = host() ?: run {
@@ -1297,13 +1426,18 @@ internal fun ModelsJsonImportSheet(
                         }
                         val incoming = detectedProviders ?: return@PiPrimaryButton
                         val finalProviders = if (mergeExisting && existingProviders.isNotEmpty()) {
-                            LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(existingProviders).apply {
+                            LinkedHashMap<String, JsonElement>(existingProviders).apply {
                                 incoming.forEach { (k, v) -> put(k, v) }
                             }
                         } else {
                             incoming
                         }
-                        val payload = JsonObject(mapOf("providers" to JsonObject(finalProviders)))
+                        val baseRoot = parsed.root ?: JsonObject(emptyMap())
+                        val payload = JsonObject(
+                            LinkedHashMap<String, JsonElement>(baseRoot).apply {
+                                put("providers", JsonObject(finalProviders))
+                            },
+                        )
                         scope.launch {
                             saving = true
                             error = null

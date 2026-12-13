@@ -120,6 +120,14 @@ class HostAdvanced(private val commands: HostCommands) {
 
     suspend fun removeProvider(id: String) { commands.call("models.config.removeProvider", JsonObject(mapOf("id" to JsonPrimitive(id)))) }
 
+    data class ProbedModelCost(
+        val input: Double,
+        val output: Double,
+        val cacheRead: Double = 0.0,
+        val cacheWrite: Double = 0.0,
+        val imageOutput: Double? = null,
+    )
+
     data class ProbedModel(
         val id: String,
         val name: String? = null,
@@ -131,12 +139,85 @@ class HostAdvanced(private val commands: HostCommands) {
         val thinkingLevels: List<String>? = null,
         val thinkingDegraded: List<String>? = null,
         val thinkingUnmapped: List<String>? = null,
+        val cost: ProbedModelCost? = null,
+        val inputLimits: JsonObject? = null,
+        val metadataSource: String? = null,
+        val matchedCatalogId: String? = null,
     )
 
     data class ProbeModelsResult(
         val endpoint: String,
         val models: List<ProbedModel>,
     )
+
+    private fun parseProbedModel(row: JsonObject): ProbedModel? {
+        val id = str(row["id"])?.trim().orEmpty()
+        if (id.isEmpty()) return null
+        val rawThinkingMap = row["thinkingLevelMap"] as? JsonObject
+        val thinkingLevelMap = rawThinkingMap?.let { obj ->
+            LinkedHashMap<String, String?>().apply {
+                for ((k, v) in obj) {
+                    when (v) {
+                        is JsonNull -> put(k, null)
+                        is JsonPrimitive -> if (v.isString && v.content.isNotBlank()) put(k, v.content.trim())
+                        else -> Unit
+                    }
+                }
+            }.takeIf { it.isNotEmpty() }
+        }
+        val costObj = row["cost"] as? JsonObject
+        val cost = costObj?.let { c ->
+            val input = dbl(c["input"])
+            val output = dbl(c["output"])
+            if (input != null && output != null) {
+                ProbedModelCost(
+                    input = input,
+                    output = output,
+                    cacheRead = dbl(c["cacheRead"]) ?: 0.0,
+                    cacheWrite = dbl(c["cacheWrite"]) ?: 0.0,
+                    imageOutput = dbl(c["imageOutput"]),
+                )
+            } else {
+                null
+            }
+        }
+        val inputLimits = (row["inputLimits"] as? JsonObject)?.takeIf { it.isNotEmpty() }
+        return ProbedModel(
+            id = id,
+            name = str(row["name"])?.trim()?.takeIf { it.isNotEmpty() },
+            contextWindow = int(row["contextWindow"]),
+            maxTokens = int(row["maxTokens"]),
+            reasoning = (row["reasoning"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
+            acceptsImages = (row["acceptsImages"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
+            thinkingLevelMap = thinkingLevelMap,
+            thinkingLevels = strings(row["thinkingLevels"]).takeIf { it.isNotEmpty() },
+            thinkingDegraded = strings(row["thinkingDegraded"]).takeIf { it.isNotEmpty() },
+            thinkingUnmapped = strings(row["thinkingUnmapped"]).takeIf { it.isNotEmpty() },
+            cost = cost,
+            inputLimits = inputLimits,
+            metadataSource = str(row["metadataSource"])?.trim()?.takeIf { it.isNotEmpty() },
+            matchedCatalogId = str(row["matchedCatalogId"])?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /** 按模型 ID 批量反查 Pi 内置目录中的已知能力（视觉、推理、上下文、价格、inputLimits），不写盘。 */
+    suspend fun matchCatalogModels(
+        ids: List<String>,
+        providerId: String? = null,
+        api: String? = null,
+    ): List<ProbedModel> {
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return emptyList()
+        val args = JsonObject(
+            buildMap {
+                put("ids", JsonArray(cleanIds.map(::JsonPrimitive)))
+                providerId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("providerId", JsonPrimitive(it)) }
+                api?.trim()?.takeIf { it.isNotEmpty() }?.let { put("api", JsonPrimitive(it)) }
+            },
+        )
+        val d = commands.call("models.config.matchCatalog", args).data
+        return rows(d["matches"]).mapNotNull(::parseProbedModel)
+    }
 
     /** 从上游供应商端点拉取可用模型列表（仅用于表单填表辅助，不写盘）。 */
     suspend fun probeProviderModels(
@@ -160,34 +241,7 @@ class HostAdvanced(private val commands: HostCommands) {
             },
         )
         val d = commands.call("models.config.probe", args, PROBE_MS).data
-        val models = rows(d["models"]).mapNotNull { row ->
-            val id = str(row["id"])?.trim().orEmpty()
-            if (id.isEmpty()) return@mapNotNull null
-            val rawThinkingMap = row["thinkingLevelMap"] as? JsonObject
-            val thinkingLevelMap = rawThinkingMap?.let { obj ->
-                LinkedHashMap<String, String?>().apply {
-                    for ((k, v) in obj) {
-                        when (v) {
-                            is JsonNull -> put(k, null)
-                            is JsonPrimitive -> if (v.isString && v.content.isNotBlank()) put(k, v.content.trim())
-                            else -> Unit
-                        }
-                    }
-                }.takeIf { it.isNotEmpty() }
-            }
-            ProbedModel(
-                id = id,
-                name = str(row["name"])?.trim()?.takeIf { it.isNotEmpty() },
-                contextWindow = int(row["contextWindow"]),
-                maxTokens = int(row["maxTokens"]),
-                reasoning = (row["reasoning"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
-                acceptsImages = (row["acceptsImages"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
-                thinkingLevelMap = thinkingLevelMap,
-                thinkingLevels = strings(row["thinkingLevels"]).takeIf { it.isNotEmpty() },
-                thinkingDegraded = strings(row["thinkingDegraded"]).takeIf { it.isNotEmpty() },
-                thinkingUnmapped = strings(row["thinkingUnmapped"]).takeIf { it.isNotEmpty() },
-            )
-        }
+        val models = rows(d["models"]).mapNotNull(::parseProbedModel)
         return ProbeModelsResult(endpoint = str(d["endpoint"]).orEmpty(), models = models)
     }
 
@@ -221,6 +275,7 @@ class HostAdvanced(private val commands: HostCommands) {
     private fun str(e: JsonElement?): String? = (e as? JsonPrimitive)?.takeIf { it.isString }?.content
     private fun bool(e: JsonElement?): Boolean = (e as? JsonPrimitive)?.content == "true"
     private fun int(e: JsonElement?): Int? = (e as? JsonPrimitive)?.content?.toIntOrNull()
+    private fun dbl(e: JsonElement?): Double? = (e as? JsonPrimitive)?.content?.toDoubleOrNull()?.takeIf { it.isFinite() }
     private fun JsonElement?.orEmptyElement(): JsonElement = this ?: JsonNull
 
     private companion object {
