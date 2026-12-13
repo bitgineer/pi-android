@@ -66,9 +66,134 @@ function serializeModel(m) {
   };
 }
 
+function finiteNum(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function safeAddUsage(totals, usage) {
+  if (!usage || typeof usage !== "object") return;
+  totals.input += finiteNum(usage.input);
+  totals.output += finiteNum(usage.output);
+  totals.cacheRead += finiteNum(usage.cacheRead);
+  totals.cacheWrite += finiteNum(usage.cacheWrite);
+  const cost = usage.cost;
+  if (typeof cost === "number") {
+    totals.cost += finiteNum(cost);
+  } else if (cost && typeof cost === "object") {
+    totals.cost += finiteNum(cost.total);
+  }
+}
+
+export function safeContextUsage(s) {
+  try {
+    return typeof s.getContextUsage === "function" ? (s.getContextUsage() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute SessionStats aligned with Pi SDK (`AgentSession.getSessionStats()`), falling back to a
+ * defensive scan if an extension or legacy JSONL entry carries a malformed `usage` / `usage.cost`
+ * record (SDK's `addUsageToTotals` accesses `usage.cost.total` without null checks).
+ */
+export function safeSessionStats(s) {
+  try {
+    const stats = s.getSessionStats();
+    if (stats && typeof stats === "object" && stats.tokens && typeof stats.tokens === "object") {
+      return stats;
+    }
+  } catch {
+    // Fall through to defensive entry scan below.
+  }
+
+  let userMessages = 0;
+  let assistantMessages = 0;
+  let toolResults = 0;
+  let totalMessages = 0;
+  let toolCalls = 0;
+  const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+
+  let entries = [];
+  try {
+    const raw = s.sessionManager?.getEntries?.();
+    if (Array.isArray(raw)) entries = raw;
+  } catch {
+    entries = [];
+  }
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "usage") {
+      safeAddUsage(usageTotals, entry.usage);
+    } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+      safeAddUsage(usageTotals, entry.usage);
+    }
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (!message || typeof message !== "object") continue;
+    totalMessages++;
+    if (message.role === "user") {
+      userMessages++;
+    } else if (message.role === "toolResult") {
+      toolResults++;
+      if (message.usage) safeAddUsage(usageTotals, message.usage);
+    } else if (message.role === "assistant") {
+      assistantMessages++;
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (block && typeof block === "object" && block.type === "toolCall") toolCalls++;
+        }
+      }
+      safeAddUsage(usageTotals, message.usage);
+    }
+  }
+
+  return {
+    sessionFile: s.sessionFile,
+    sessionId: s.sessionId,
+    userMessages,
+    assistantMessages,
+    toolCalls,
+    toolResults,
+    totalMessages,
+    tokens: {
+      input: usageTotals.input,
+      output: usageTotals.output,
+      cacheRead: usageTotals.cacheRead,
+      cacheWrite: usageTotals.cacheWrite,
+      total: usageTotals.input + usageTotals.output + usageTotals.cacheRead + usageTotals.cacheWrite,
+    },
+    cost: usageTotals.cost,
+    contextUsage: safeContextUsage(s),
+  };
+}
+
 export function snapshotOf(controller, { messages = false } = {}) {
   const s = controller.requireSession();
-  const stats = s.getSessionStats();
+  const stats = safeSessionStats(s);
+  let availableThinkingLevels = [];
+  try {
+    if (typeof s.getAvailableThinkingLevels === "function") {
+      const levels = s.getAvailableThinkingLevels();
+      if (Array.isArray(levels)) availableThinkingLevels = levels;
+    }
+  } catch {
+    availableThinkingLevels = [];
+  }
+  let supportsThinking = false;
+  try {
+    supportsThinking = typeof s.supportsThinking === "function" ? Boolean(s.supportsThinking()) : false;
+  } catch {
+    supportsThinking = false;
+  }
+  let activeTools = [];
+  try {
+    const names = s.getActiveToolNames?.();
+    if (Array.isArray(names)) activeTools = names;
+  } catch {
+    activeTools = [];
+  }
   return {
     epoch: controller.hub.epoch,
     seq: controller.hub.seq,
@@ -79,11 +204,11 @@ export function snapshotOf(controller, { messages = false } = {}) {
     sessionName: s.sessionName ?? null,
     model: serializeModel(s.model),
     thinkingLevel: s.thinkingLevel,
-    availableThinkingLevels: typeof s.getAvailableThinkingLevels === "function" ? s.getAvailableThinkingLevels() : [],
-    supportsThinking: typeof s.supportsThinking === "function" ? s.supportsThinking() : false,
+    availableThinkingLevels,
+    supportsThinking,
     // 虚拟模型下，最近一次成功响应实际落到的物理模型（没有虚拟选择时为 null）。
     routedModel: s.routedModel ? { provider: s.routedModel.model.provider, id: s.routedModel.model.id, thinkingLevel: s.routedModel.thinkingLevel ?? null } : null,
-    scopedModelCount: s.scopedModels.length,
+    scopedModelCount: Array.isArray(s.scopedModels) ? s.scopedModels.length : 0,
     isStreaming: s.isStreaming,
     isCompacting: s.isCompacting,
     isRetrying: Boolean(s.isRetrying),
@@ -94,8 +219,8 @@ export function snapshotOf(controller, { messages = false } = {}) {
     autoCompactionEnabled: s.autoCompactionEnabled,
     autoRetryEnabled: Boolean(s.autoRetryEnabled),
     pendingMessageCount: s.pendingMessageCount,
-    tools: { active: s.getActiveToolNames() },
-    contextUsage: s.getContextUsage?.() ?? null,
+    tools: { active: activeTools },
+    contextUsage: safeContextUsage(s),
     tokens: stats.tokens,
     cost: stats.cost,
     messageCounts: {

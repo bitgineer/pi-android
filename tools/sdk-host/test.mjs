@@ -2087,6 +2087,101 @@ try {
       rmSync(jitiTmpDir, { recursive: true, force: true });
     }
   }
+
+  // ---- 20. 统计容错 & preflight 永不静默挂起（回归测试） --------------------
+  {
+    const { Registry } = await import(join(repo, "app/src/main/assets/guest/sdk-host/commands/registry.mjs"));
+    const { register: registerSessionCmds } = await import(join(repo, "app/src/main/assets/guest/sdk-host/commands/session.mjs"));
+    const { safeSessionStats, snapshotOf } = await import(join(repo, "app/src/main/assets/guest/sdk-host/state.mjs"));
+
+    const corruptSession = {
+      sessionId: "corrupt-1",
+      sessionFile: "/tmp/corrupt-1.jsonl",
+      sessionName: "corrupt",
+      model: { provider: "openai", id: "gpt-4o" },
+      thinkingLevel: "off",
+      scopedModels: [],
+      isStreaming: false,
+      isCompacting: false,
+      steeringMode: "one-at-a-time",
+      followUpMode: "one-at-a-time",
+      autoCompactionEnabled: true,
+      pendingMessageCount: 0,
+      messages: [],
+      getActiveToolNames: () => ["read"],
+      getContextUsage: () => { throw new TypeError("corrupt context usage"); },
+      getSessionStats: () => { throw new TypeError("Cannot read properties of undefined (reading 'total')"); },
+      sessionManager: {
+        getEntries: () => [
+          { type: "usage", usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 } },
+          { type: "message", message: { role: "user", content: "hi" } },
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              content: [{ type: "toolCall", id: "tc1", name: "read" }],
+              usage: { input: 20, output: 10, cacheRead: 5, cacheWrite: 0, cost: { total: 0.02 } },
+            },
+          },
+        ],
+      },
+    };
+    const stats = safeSessionStats(corruptSession);
+    const snap = snapshotOf({
+      requireSession: () => corruptSession,
+      hub: { epoch: 1, seq: 1 },
+      cwd: "/tmp",
+      cfg: { agentDir: "/tmp/agent" },
+      extensionsBound: true,
+    });
+    expect(
+      "snapshotOf/safeSessionStats 在畸形 usage 记录导致 SDK getSessionStats 抛错时不崩且保留有效统计",
+      stats.userMessages === 1 &&
+        stats.assistantMessages === 1 &&
+        stats.toolCalls === 1 &&
+        stats.tokens.total === 185 &&
+        stats.cost === 0.02 &&
+        snap.tokens.total === 185 &&
+        snap.contextUsage === null,
+      JSON.stringify({ stats, snapTokens: snap.tokens }),
+    );
+
+    const replies = [];
+    const mockHub = {
+      epoch: 1,
+      seq: 1,
+      res: (id, ok, data) => replies.push({ id, ok, data }),
+      emit: () => {},
+    };
+    let blowUpSnapshot = false;
+    const mockReg = new Registry();
+    registerSessionCmds(mockReg, {
+      controller: {
+        hub: mockHub,
+        cwd: "/tmp",
+        cfg: { agentDir: "/tmp/agent" },
+        extensionsBound: true,
+        requireSession() {
+          if (blowUpSnapshot) throw new Error("session vanished mid-preflight");
+          return {
+            ...corruptSession,
+            async prompt(_msg, opts) {
+              blowUpSnapshot = true;
+              opts.preflightResult?.("started");
+              opts.preflightResult?.("started");
+            },
+          };
+        },
+      },
+    });
+    await mockReg.dispatch({ id: "c-preflight", cmd: "chat.send", args: { message: "hi" } }, mockHub);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      "chat.send 在 preflight 期间快照异常时仍立即返回唯一应答（不再静默挂起 30s）",
+      replies.length === 1 && replies[0].ok === true && replies[0].data.disposition === "started",
+      JSON.stringify(replies),
+    );
+  }
 } catch (error) {
   expect("测试过程没有异常", false, error?.stack ?? String(error));
   console.log("--- stderr tail ---\n" + h.stderrLines.join("").split("\n").slice(-15).join("\n"));

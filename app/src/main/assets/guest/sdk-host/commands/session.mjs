@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { DEFERRED } from "./registry.mjs";
 import { ERR, HostError, bad, bool, optStr, str } from "../protocol.mjs";
-import { snapshotOf, withState } from "../state.mjs";
+import { safeSessionStats, snapshotOf, withState } from "../state.mjs";
 
 function rethrowSessionCwdError(error) {
   if (error?.name === "MissingSessionCwdError") {
@@ -269,33 +269,56 @@ export function register(reg, { controller }) {
   // ---- 对话 ---------------------------------------------------------------
   // prompt 的两阶段应答：预检通过（已开始 / 已排队 / 已被扩展消费）就应答；
   // 预检失败走 reject；整轮跑完之后的失败不再有「应答」可发，作为 `agent.error` 事件报告。
+  // 注意：绝不能在 withState(...) 之前置「已应答」标记——若快照构建抛错，必须确保仍能发回
+  // ok（降级不带 state）或 fail，绝不让客户端白等超时；同时借助 reply.settled 幂等防重复应答
+  // （例如 Pi SDK 在 `_isEmittingAgentSettled` 期间延后重跑 prompt 时）。
+  function runDeferredPrompt(s, message, promptOpts, reply) {
+    const ack = (disposition) => {
+      if (reply.settled) return;
+      let payload;
+      try {
+        payload = withState(controller, { disposition });
+      } catch (error) {
+        controller.hub.emit("host.log", {
+          level: "warn",
+          message: `prompt preflight state snapshot failed: ${error?.message ?? error}`,
+        });
+        payload = { disposition };
+      }
+      reply.ok(payload);
+    };
+
+    Promise.resolve(controller.ensureHttpSettings?.())
+      .then(() =>
+        s.prompt(message, {
+          ...promptOpts,
+          source: "interactive",
+          preflightResult: (disposition) => ack(disposition),
+        }),
+      )
+      .then(() => {
+        if (!reply.settled) ack("unknown");
+      })
+      .catch((error) => {
+        const msg = String(error?.message ?? error);
+        if (!reply.settled) {
+          reply.fail(new HostError(ERR.REJECTED, msg));
+        } else {
+          controller.hub.emit("agent.error", { message: msg });
+        }
+      });
+  }
+
   reg.add("session.prompt", (args, call) => {
     const s = controller.requireSession();
     const message = promptMessage(args);
     const reply = call.defer();
-    let preflighted = false;
-    Promise.resolve(controller.ensureHttpSettings?.())
-      .then(() =>
-        s.prompt(message, {
-          images: args.images,
-          streamingBehavior: args.streamingBehavior,
-          source: "interactive",
-          preflightResult: (disposition) => {
-            preflighted = true;
-            reply.ok(withState(controller, { disposition }));
-          },
-        }),
-      )
-      .then(() => {
-        if (!preflighted) {
-          preflighted = true;
-          reply.ok(withState(controller, { disposition: "unknown" }));
-        }
-      })
-      .catch((error) => {
-        if (!preflighted) reply.fail(new HostError(ERR.REJECTED, String(error?.message ?? error)));
-        else controller.hub.emit("agent.error", { message: String(error?.message ?? error) });
-      });
+    runDeferredPrompt(
+      s,
+      message,
+      { images: args.images, streamingBehavior: args.streamingBehavior },
+      reply,
+    );
     return DEFERRED;
   });
   reg.add("session.steer", async (args) =>
@@ -319,29 +342,12 @@ export function register(reg, { controller }) {
     const behavior = optStr(args, "behavior") ?? "steer";
     if (behavior !== "steer" && behavior !== "followUp") throw bad("behavior 必须是 steer 或 followUp");
     const reply = call.defer();
-    let preflighted = false;
-    Promise.resolve(controller.ensureHttpSettings?.())
-      .then(() =>
-        s.prompt(message, {
-          images: args.images,
-          streamingBehavior: behavior,
-          source: "interactive",
-          preflightResult: (disposition) => {
-            preflighted = true;
-            reply.ok(withState(controller, { disposition }));
-          },
-        }),
-      )
-      .then(() => {
-        if (!preflighted) {
-          preflighted = true;
-          reply.ok(withState(controller, { disposition: "unknown" }));
-        }
-      })
-      .catch((error) => {
-        if (!preflighted) reply.fail(new HostError(ERR.REJECTED, String(error?.message ?? error)));
-        else controller.hub.emit("agent.error", { message: String(error?.message ?? error) });
-      });
+    runDeferredPrompt(
+      s,
+      message,
+      { images: args.images, streamingBehavior: behavior },
+      reply,
+    );
     return DEFERRED;
   });
   reg.add("chat.stop", async (args) => {
@@ -478,7 +484,7 @@ export function register(reg, { controller }) {
     }
     return { tree: roots, leafId };
   });
-  reg.add("session.stats", () => controller.requireSession().getSessionStats());
+  reg.add("session.stats", () => safeSessionStats(controller.requireSession()));
   reg.add("session.lastText", () => ({ text: controller.requireSession().getLastAssistantText() ?? null }));
   reg.add("session.forkMessages", () => ({ messages: controller.requireSession().getUserMessagesForForking() }));
   // ---- 写 -----------------------------------------------------------------

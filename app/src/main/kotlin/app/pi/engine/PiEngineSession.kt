@@ -1129,11 +1129,12 @@ class PiEngineSession(
      * 失败**不是**吞掉：变成一条 `PiEvent.Response(success=false)` 事件，界面沿用原来的 `lastError` 路径。
      * 需要结果的命令用 [api] / [commands]。
      */
-    fun fire(cmd: String, args: JsonObject = JsonObject(emptyMap())): Boolean {
+    fun fire(cmd: String, args: JsonObject = JsonObject(emptyMap()), timeoutMs: Long? = null): Boolean {
         if (client.isClosed) return false
+        val effectiveTimeoutMs = timeoutMs ?: if (cmd == "session.prompt" || cmd == "chat.send") 0L else null
         scope.launch {
             try {
-                commands.call(cmd, args)
+                commands.call(cmd, args, timeoutMs = effectiveTimeoutMs)
             } catch (e: HostException) {
                 if (e.code != HostException.CLOSED) {
                     val response = PiEvent.Response(

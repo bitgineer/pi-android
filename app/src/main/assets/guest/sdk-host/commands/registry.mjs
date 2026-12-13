@@ -44,22 +44,42 @@ export class Registry {
       return;
     }
     let deferred = false;
+    let settled = false;
     const call = {
       id,
       defer() {
         deferred = true;
         return {
-          ok: (data) => hub.res(id, true, data),
-          fail: (error) => hub.res(id, false, toWire(error)),
+          get settled() {
+            return settled;
+          },
+          ok: (data) => {
+            if (settled) return false;
+            settled = true;
+            hub.res(id, true, data ?? {});
+            return true;
+          },
+          fail: (error) => {
+            if (settled) return false;
+            settled = true;
+            hub.res(id, false, toWire(error));
+            return true;
+          },
         };
       },
     };
     try {
       const data = await handler(frame.args ?? {}, call);
       if (data === DEFERRED || deferred) return;
-      hub.res(id, true, data ?? {});
+      if (!settled) {
+        settled = true;
+        hub.res(id, true, data ?? {});
+      }
     } catch (error) {
-      hub.res(id, false, toWire(error));
+      if (!settled) {
+        settled = true;
+        hub.res(id, false, toWire(error));
+      }
     }
   }
 }

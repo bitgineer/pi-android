@@ -133,13 +133,13 @@ class HostCommands(
         return d
     }
 
-    /** 发送按钮用这个：空闲开新一轮，流式中按 [followUp] 排队。预检通过即返回，不等整轮。 */
-    suspend fun send(message: String, images: JsonArray? = null, followUp: Boolean = false): SendDisposition {
+    /** 发送按钮用这个：空闲开新一轮，流式中按 [followUp] 排队。预检通过即返回，不等整轮；不设 30s 截断，避免交互式扩展命令/input 钩子误超时。 */
+    suspend fun send(message: String, images: JsonArray? = null, followUp: Boolean = false, timeoutMs: Long = 0L): SendDisposition {
         val r = reply("chat.send", obj {
             put("message", JsonPrimitive(message))
             if (images != null && images.isNotEmpty()) put("images", images)
             if (followUp) put("behavior", JsonPrimitive("followUp"))
-        })
+        }, timeoutMs = timeoutMs)
         return when ((r.data["disposition"] as? JsonPrimitive)?.content) {
             "started" -> SendDisposition.Started
             "queued" -> SendDisposition.Queued
@@ -155,16 +155,17 @@ class HostCommands(
         reply("session.new", obj {
             parentSession?.let { put("parentSession", JsonPrimitive(it)) }
             cwd?.let { put("cwd", JsonPrimitive(it)) }
-        })
+        }, timeoutMs = LONG_TIMEOUT_MS)
 
     suspend fun switchSession(sessionPath: String, cwd: String? = null): HostReply =
         reply("session.switch", obj {
             put("sessionPath", JsonPrimitive(sessionPath))
             cwd?.let { put("cwd", JsonPrimitive(it)) }
-        })
+        }, timeoutMs = LONG_TIMEOUT_MS)
 
-    suspend fun fork(entryId: String): HostReply = reply("session.fork", obj { put("entryId", JsonPrimitive(entryId)) })
-    suspend fun clone(): HostReply = reply("session.clone")
+    suspend fun fork(entryId: String): HostReply =
+        reply("session.fork", obj { put("entryId", JsonPrimitive(entryId)) }, timeoutMs = LONG_TIMEOUT_MS)
+    suspend fun clone(): HostReply = reply("session.clone", timeoutMs = LONG_TIMEOUT_MS)
     /** 会话树内跳转（官方 `/tree`，`navigateTree`）：叶子移到更早的条目，可选为被离开的分支写摘要。 */
     suspend fun navigate(targetId: String, summarize: Boolean = false, customInstructions: String? = null, replaceInstructions: Boolean? = null, label: String? = null): HostReply =
         reply("session.navigate", obj {
