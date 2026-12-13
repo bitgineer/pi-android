@@ -48,7 +48,7 @@ jobs:
           BOOTSTRAP_URL = "https://github.com/termux/termux-packages/releases/latest/download/bootstrap-aarch64.zip"
           REPO_BASE = "https://packages-cf.termux.dev/apt/termux-main"
           PACKAGES_GZ_URL = f"{REPO_BASE}/dists/stable/main/binary-aarch64/Packages.gz"
-          ROOT_PKGS = ["nodejs-lts", "git", "ripgrep", "fd"]
+          ROOT_PKGS = ["nodejs-lts", "npm", "git", "ripgrep", "fd"]
 
           PAIRS = [
               ("com.termux/files", "app.pi/files/tmx"),
@@ -240,14 +240,56 @@ jobs:
 
           print(f"Relocated {files_patched} files and {symlinks_patched} symlinks")
 
+          # 4b. Normalize POSIX permissions across USR (0755 dirs/executables, 0644 regular files).
+          # Upstream Termux .deb archives pack binaries and libraries as 0700/0600, which breaks
+          # legacy APKs whose TarExtractor only checked other-rwx bits and leaves ugly 0711/0600
+          # trees under Android's 0077 umask.
+          EXEC_PREFIXES = (
+              "bin/",
+              "libexec/",
+              "lib/apt/methods/",
+              "lib/bash/",
+              "lib/git-core/",
+              "lib/gnupg/",
+              "lib/node_modules/.bin/",
+          )
+          usr_real = os.path.realpath(USR)
+          os.chmod(USR, 0o755)
+          symlink_exec_targets = []
+          for root, dirs, files in os.walk(USR):
+              for d in dirs:
+                  dp = os.path.join(root, d)
+                  if not os.path.islink(dp):
+                      os.chmod(dp, 0o755)
+              for f in files:
+                  fp = os.path.join(root, f)
+                  rel = os.path.relpath(fp, USR).replace(os.sep, "/")
+                  if os.path.islink(fp):
+                      if rel.startswith(EXEC_PREFIXES):
+                          resolved = os.path.realpath(fp)
+                          if resolved.startswith(usr_real + os.sep) and os.path.isfile(resolved):
+                              symlink_exec_targets.append(resolved)
+                      continue
+                  if not os.path.isfile(fp):
+                      continue
+                  st_mode = os.lstat(fp).st_mode
+                  is_exec = bool(st_mode & 0o111) or rel.startswith(EXEC_PREFIXES) or rel.endswith(".sh")
+                  os.chmod(fp, 0o755 if is_exec else 0o644)
+          for target in symlink_exec_targets:
+              os.chmod(target, 0o755)
+
           # 5. Verify critical binaries have zero leftover com.termux/files or com.termux/cache
-          for rel in ("bin/bash", "bin/apt-get", "bin/dpkg", "bin/node"):
+          #    and carry 0755 executable permissions (including symlink targets like bin/npm).
+          for rel in ("bin/bash", "bin/apt-get", "bin/dpkg", "bin/node", "bin/npm", "bin/git", "bin/rg", "bin/fd"):
               full = os.path.join(USR, rel)
-              assert os.path.exists(full), f"Missing critical binary: {rel}"
-              if os.path.isfile(full) and not os.path.islink(full):
-                  raw = open(full, "rb").read()
-                  for ob, _ in pair_bytes:
-                      assert ob not in raw, f"Unrelocated {ob!r} found in {rel}"
+              assert os.path.lexists(full), f"Missing critical binary: {rel}"
+              resolved = os.path.realpath(full)
+              assert os.path.isfile(resolved), f"Broken symlink or non-file critical binary: {rel} -> {resolved}"
+              mode_bits = os.stat(resolved).st_mode & 0o777
+              assert mode_bits == 0o755, f"Expected 0755 on {rel} ({resolved}), got {oct(mode_bits)}"
+              raw = open(resolved, "rb").read()
+              for ob, _ in pair_bytes:
+                  assert ob not in raw, f"Unrelocated {ob!r} found in {rel}"
 
           # 6. Write explicit apt.conf
           apt_dir = os.path.join(USR, "etc/apt")
@@ -299,7 +341,7 @@ jobs:
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "${{ github.repository }}" \
               --title "Termux Prebuilt Runtime ($TAG)" \
-              --notes "Pre-relocated Termux aarch64 runtime bundle (bootstrap + nodejs-lts + git + ripgrep + fd) for app.pi."
+              --notes "Pre-relocated Termux aarch64 runtime bundle (bootstrap + nodejs-lts + npm + git + ripgrep + fd) for app.pi."
           fi
           gh release upload "$TAG" \
             /tmp/termux-bundle-out/termux-pi-aarch64.tar.gz \

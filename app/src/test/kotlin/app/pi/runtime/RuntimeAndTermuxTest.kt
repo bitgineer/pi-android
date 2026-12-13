@@ -679,4 +679,44 @@ class RuntimeAndTermuxTest {
         assertTrue(cmd.contains("/data/data/app.pi/cache/tmx/apt/archives/git_2.49.0_aarch64.deb"))
         assertTrue(cmd.endsWith("dpkg --configure -a"))
     }
+
+    @Test
+    fun `normalizePrefixPermissions repairs 0600 binaries, 0711 bash, shared libs, and bin symlink targets`() {
+        val prefix = Files.createTempDirectory("pi-tmx-perm-heal").toFile()
+        try {
+            val binDir = File(prefix, "bin").apply { mkdirs() }
+            val libDir = File(prefix, "lib").apply { mkdirs() }
+            val npmBinDir = File(prefix, "lib/node_modules/npm/bin").apply { mkdirs() }
+
+            val bash = File(binDir, "bash").apply { writeText("#!/bin/sh\n") }
+            val node = File(binDir, "node").apply { writeText("#!/bin/sh\n") }
+            val git = File(binDir, "git").apply { writeText("#!/bin/sh\n") }
+            val libicu = File(libDir, "libicudata.so.79.1").apply { writeText("ELF") }
+            val npmCli = File(npmBinDir, "npm-cli.js").apply { writeText("#!/usr/bin/env node\n") }
+            val npmLink = File(binDir, "npm")
+            Files.createSymbolicLink(npmLink.toPath(), java.nio.file.Paths.get("../lib/node_modules/npm/bin/npm-cli.js"))
+
+            // Simulate the exact broken state from legacy prebuilt unpack + Android 0077 umask:
+            // dirs=0700, bash=0711, node/git/libicu/npm-cli.js=0600.
+            Files.setPosixFilePermissions(binDir.toPath(), PosixFilePermissions.fromString("rwx------"))
+            Files.setPosixFilePermissions(bash.toPath(), PosixFilePermissions.fromString("rwx--x--x"))
+            Files.setPosixFilePermissions(node.toPath(), PosixFilePermissions.fromString("rw-------"))
+            Files.setPosixFilePermissions(git.toPath(), PosixFilePermissions.fromString("rw-------"))
+            Files.setPosixFilePermissions(libicu.toPath(), PosixFilePermissions.fromString("rw-------"))
+            Files.setPosixFilePermissions(npmCli.toPath(), PosixFilePermissions.fromString("rw-------"))
+
+            val count = TermuxRelocation.normalizePrefixPermissions(prefix)
+            assertTrue(count >= 7)
+
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(binDir.toPath())))
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(bash.toPath())))
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(node.toPath())))
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(git.toPath())))
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(npmCli.toPath())))
+            assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(libicu.toPath())))
+            assertTrue(Files.isSymbolicLink(npmLink.toPath()))
+        } finally {
+            prefix.deleteRecursively()
+        }
+    }
 }

@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.zip.GZIPOutputStream
 
 class RuntimeCoreTest {
@@ -28,10 +29,50 @@ class RuntimeCoreTest {
             val utf8File = File(dir, "目录/你好.txt")
             assertTrue(utf8File.isFile)
             assertEquals("hello utf8\n", utf8File.readText())
+            assertFalse("0644 regular file must not be marked executable", utf8File.canExecute())
             val tool = File(dir, "bin/tool.sh")
             assertTrue(tool.isFile)
             assertTrue(tool.canExecute())
             assertFalse(File(dir.parentFile, "escape.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `TarExtractor preserves owner-only 0700 exec bits and does not mark 0644 files executable`() {
+        val dir = Files.createTempDirectory("pi-tar-mode-test").toFile()
+        try {
+            val tarGz = buildTarGz {
+                // Termux upstream .deb binaries (node, git, rg, fd) carry mode 0700 (no group/other bits).
+                addRegularEntry("usr/bin/node", "#!/bin/sh\necho v24\n".toByteArray(), mode = 0b111_000_000)
+                addRegularEntry("usr/bin/bash", "#!/bin/sh\necho bash\n".toByteArray(), mode = 0b111_101_101)
+                addRegularEntry("usr/lib/libicudata.so.79.1", "ELF".toByteArray(), mode = 0b110_100_100)
+                addRegularEntry("usr/etc/private.conf", "secret".toByteArray(), mode = 0b110_000_000)
+                addRegularEntry("usr/share/readonly.txt", "ro".toByteArray(), mode = 0b100_100_100)
+            }
+            val result = TarExtractor(dir).extractGzip(ByteArrayInputStream(tarGz))
+            assertEquals(5L, result.files)
+
+            val node = File(dir, "usr/bin/node")
+            assertTrue("0700 binary must be executable (regression for octal 0100 vs 0b100 bug)", node.canExecute())
+            assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(node.toPath())))
+
+            val bash = File(dir, "usr/bin/bash")
+            assertTrue(bash.canExecute())
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(bash.toPath())))
+
+            val libicu = File(dir, "usr/lib/libicudata.so.79.1")
+            assertFalse("0644 shared library must not be marked executable", libicu.canExecute())
+            assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(libicu.toPath())))
+
+            val conf = File(dir, "usr/etc/private.conf")
+            assertFalse(conf.canExecute())
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(conf.toPath())))
+
+            val ro = File(dir, "usr/share/readonly.txt")
+            assertFalse(ro.canExecute())
+            assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(ro.toPath())))
         } finally {
             dir.deleteRecursively()
         }

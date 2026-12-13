@@ -339,7 +339,120 @@ object TermuxRelocation {
         }
     }.getOrDefault(false)
 
-    private fun setPosixMode(file: File, perms: String, executable: Boolean) {
+    /**
+     * Normalize POSIX permissions across an installed Termux `$PREFIX` tree without following
+     * symlinks out of [prefixDir].
+     *
+     * Repairs environments damaged by Android's `0077` umask, legacy `0711`/`0600` unpacks, or
+     * upstream Termux `.deb` files packed as `0700`/`0600`:
+     *  - Directories -> `0755` (`rwxr-xr-x`)
+     *  - Regular files under executable directories (`bin/`, `libexec/`, `lib/apt/methods/`,
+     *    `lib/bash/`, `lib/git-core/`, `lib/gnupg/`, `lib/node_modules/.bin/`), `*.sh`, or files
+     *    already carrying any execute bit -> `0755` (`rwxr-xr-x`)
+     *  - Regular-file targets of symlinks inside `bin/`, `libexec/`, or `lib/node_modules/.bin/`
+     *    (e.g. `bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js`, `bin/corepack -> ...`) -> `0755`
+     *  - All other regular files (shared libraries `*.so*`, headers, configs, etc.) -> `0644`
+     *
+     * Returns the number of filesystem nodes normalized.
+     */
+    fun normalizePrefixPermissions(prefixDir: File): Int {
+        if (!prefixDir.isDirectory) return 0
+        val canonicalPrefix = runCatching { prefixDir.canonicalFile }.getOrDefault(prefixDir)
+        val prefixSlash = canonicalPrefix.path.trimEnd(File.separatorChar) + File.separatorChar
+        var normalized = 0
+        val symlinkExecTargets = mutableListOf<File>()
+
+        setPosixMode(canonicalPrefix, "rwxr-xr-x", executable = true)
+        normalized++
+
+        val stack = ArrayDeque<File>()
+        stack.addLast(canonicalPrefix)
+        while (stack.isNotEmpty()) {
+            val dir = stack.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                val path = child.toPath()
+                val rel = child.path.removePrefix(prefixSlash).replace(File.separatorChar, '/')
+                if (Files.isSymbolicLink(path)) {
+                    if (isExecutablePrefixPath(rel)) {
+                        resolveSymlinkTargetInside(child, canonicalPrefix)?.let { target ->
+                            symlinkExecTargets += target
+                        }
+                    }
+                    continue
+                }
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    setPosixMode(child, "rwxr-xr-x", executable = true)
+                    normalized++
+                    stack.addLast(child)
+                    continue
+                }
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue
+                val shouldBeExec = isExecutablePrefixPath(rel) ||
+                    rel.endsWith(".sh") ||
+                    hasAnyExecuteBit(child)
+                if (shouldBeExec) {
+                    setPosixMode(child, "rwxr-xr-x", executable = true)
+                } else {
+                    setPosixMode(child, "rw-r--r--", executable = false)
+                }
+                normalized++
+            }
+        }
+
+        for (target in symlinkExecTargets) {
+            val targetPath = target.toPath()
+            if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                setPosixMode(target, "rwxr-xr-x", executable = true)
+                normalized++
+            }
+        }
+        return normalized
+    }
+
+    private val PREFIX_EXECUTABLE_DIRS: List<String> = listOf(
+        "bin/",
+        "libexec/",
+        "lib/apt/methods/",
+        "lib/bash/",
+        "lib/git-core/",
+        "lib/gnupg/",
+        "lib/node_modules/.bin/",
+    )
+
+    private fun isExecutablePrefixPath(relativePath: String): Boolean =
+        PREFIX_EXECUTABLE_DIRS.any { relativePath.startsWith(it) }
+
+    private fun hasAnyExecuteBit(file: File): Boolean = runCatching {
+        val perms = Files.getPosixFilePermissions(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+        perms.any {
+            it == java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE ||
+                it == java.nio.file.attribute.PosixFilePermission.GROUP_EXECUTE ||
+                it == java.nio.file.attribute.PosixFilePermission.OTHERS_EXECUTE
+        }
+    }.getOrElse { file.canExecute() }
+
+    private fun resolveSymlinkTargetInside(link: File, canonicalPrefix: File): File? {
+        val basePath = canonicalPrefix.path.trimEnd(File.separatorChar) + File.separatorChar
+        var current = link
+        repeat(8) {
+            val path = current.toPath()
+            if (!Files.isSymbolicLink(path)) {
+                val resolved = runCatching { current.canonicalFile }.getOrNull() ?: return null
+                return if (resolved.path.startsWith(basePath)) resolved else null
+            }
+            val rawTarget = runCatching { Files.readSymbolicLink(path).toString() }.getOrNull() ?: return null
+            val next = if (rawTarget.startsWith("/")) {
+                File(rawTarget)
+            } else {
+                File(current.parentFile ?: canonicalPrefix, rawTarget)
+            }
+            current = next
+        }
+        return null
+    }
+
+    internal fun setPosixMode(file: File, perms: String, executable: Boolean) {
         val applied = runCatching {
             Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString(perms))
             true

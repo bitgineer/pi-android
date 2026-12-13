@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
+import java.util.EnumSet
 import java.util.zip.GZIPInputStream
 
 /**
@@ -221,6 +223,7 @@ class TarExtractor(
             when (typeFlag) {
                 '5' -> {
                     ensureDirectory(target)
+                    applyDirectoryMode(target, mode)
                     onEntry?.invoke(rawName)
                 }
                 '2' -> {
@@ -707,15 +710,56 @@ class TarExtractor(
     private val canonicalBase: String by lazy { destination.canonicalFile.path }
 
     private fun applyMode(file: File, mode: Long) {
-        // Only the executable bits are meaningful for us: Android cannot carry
-        // setuid/setgid across to the guest anyway, and newly created files are already readable
-        // by the app uid.
-        val owner = (mode and 0b000_000_100) != 0L // 0100
-        val group = (mode and 0b000_000_010) != 0L
-        val other = (mode and 0b000_000_001) != 0L
-        if (owner || group || other) {
-            file.setExecutable(true, false)
+        // Restore POSIX rwx bits from the tar octal mode. Always keep owner read+write so
+        // future in-place overwrite upgrades can replace read-only (0444) entries without EACCES.
+        // Note: POSIX owner/group/other exec bits are octal 0100/0010/0001 (0b001_000_000,
+        // 0b000_001_000, 0b000_000_001). Testing 0b100/0b010/0b001 instead tested *other* rwx
+        // (0o007), which dropped +x on owner-only 0700 executables (e.g. Termux node/git/rg/fd)
+        // while falsely marking 0644 data files executable.
+        val perms = EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+        )
+        val anyExec = (mode and POSIX_ANY_EXEC) != 0L
+        if (anyExec) perms.add(PosixFilePermission.OWNER_EXECUTE)
+        if ((mode and POSIX_GROUP_READ) != 0L) perms.add(PosixFilePermission.GROUP_READ)
+        if ((mode and POSIX_GROUP_WRITE) != 0L) perms.add(PosixFilePermission.GROUP_WRITE)
+        if ((mode and POSIX_GROUP_EXEC) != 0L) perms.add(PosixFilePermission.GROUP_EXECUTE)
+        if ((mode and POSIX_OTHER_READ) != 0L) perms.add(PosixFilePermission.OTHERS_READ)
+        if ((mode and POSIX_OTHER_WRITE) != 0L) perms.add(PosixFilePermission.OTHERS_WRITE)
+        if ((mode and POSIX_OTHER_EXEC) != 0L) perms.add(PosixFilePermission.OTHERS_EXECUTE)
+
+        val applied = runCatching {
+            Files.setPosixFilePermissions(file.toPath(), perms)
+            true
+        }.getOrDefault(false)
+        if (!applied) {
+            val worldReadable = (mode and (POSIX_GROUP_READ or POSIX_OTHER_READ)) != 0L
+            file.setReadable(true, !worldReadable)
+            file.setWritable(true, true)
+            if (anyExec) {
+                val worldExec = (mode and (POSIX_GROUP_EXEC or POSIX_OTHER_EXEC)) != 0L
+                file.setExecutable(true, !worldExec)
+            } else {
+                file.setExecutable(false, false)
+            }
         }
+    }
+
+    private fun applyDirectoryMode(dir: File, mode: Long) {
+        // Always keep owner rwx so subsequent entries can be unpacked into read-only (0555) dirs.
+        val perms = EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE,
+        )
+        if ((mode and POSIX_GROUP_READ) != 0L) perms.add(PosixFilePermission.GROUP_READ)
+        if ((mode and POSIX_GROUP_WRITE) != 0L) perms.add(PosixFilePermission.GROUP_WRITE)
+        if ((mode and POSIX_GROUP_EXEC) != 0L) perms.add(PosixFilePermission.GROUP_EXECUTE)
+        if ((mode and POSIX_OTHER_READ) != 0L) perms.add(PosixFilePermission.OTHERS_READ)
+        if ((mode and POSIX_OTHER_WRITE) != 0L) perms.add(PosixFilePermission.OTHERS_WRITE)
+        if ((mode and POSIX_OTHER_EXEC) != 0L) perms.add(PosixFilePermission.OTHERS_EXECUTE)
+        runCatching { Files.setPosixFilePermissions(dir.toPath(), perms) }
     }
 
     /**
@@ -798,5 +842,14 @@ class TarExtractor(
 
         /** 复制兜底递归的上限；超过就报失败，而不是无限展开。 */
         const val MAX_MIRROR_DEPTH: Int = 8
+
+        private const val POSIX_OWNER_EXEC: Long = 0b001_000_000L // 0100
+        private const val POSIX_GROUP_READ: Long = 0b000_100_000L // 0040
+        private const val POSIX_GROUP_WRITE: Long = 0b000_010_000L // 0020
+        private const val POSIX_GROUP_EXEC: Long = 0b000_001_000L // 0010
+        private const val POSIX_OTHER_READ: Long = 0b000_000_100L // 0004
+        private const val POSIX_OTHER_WRITE: Long = 0b000_000_010L // 0002
+        private const val POSIX_OTHER_EXEC: Long = 0b000_000_001L // 0001
+        private const val POSIX_ANY_EXEC: Long = POSIX_OWNER_EXEC or POSIX_GROUP_EXEC or POSIX_OTHER_EXEC // 0111
     }
 }

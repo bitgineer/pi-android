@@ -17,6 +17,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -160,8 +163,13 @@ class TermuxProvisioner(
             runCatching { paths.readyStampFile.delete() }
         }
         paths.prepareSkeleton()
-        if (repair && TermuxBootstrapInstaller.isInstalled(paths)) {
-            runCatching { TermuxRelocation.installAptRelocationHook(paths) }
+        if (TermuxBootstrapInstaller.isInstalled(paths) && (repair || !hasNativeToolchain(paths))) {
+            // Self-heal broken 0600/0711 permissions (e.g. from older prebuilt unpacks) BEFORE
+            // checking toolchain readiness so Retry immediately repairs without a full reinstall.
+            runCatching { TermuxRelocation.normalizePrefixPermissions(paths.prefix) }
+            if (repair) {
+                runCatching { TermuxRelocation.installAptRelocationHook(paths) }
+            }
         }
 
         // Fast-path: if neither bootstrap nor toolchain is complete, try CI prebuilt single-bundle first.
@@ -380,11 +388,17 @@ class TermuxProvisioner(
                     }
 
                     onProgress(0.90f, "切换并配置预构建 Termux 前缀…")
-                    if (paths.prefix.exists()) paths.prefix.deleteRecursively()
-                    if (!stagedUsr.renameTo(paths.prefix)) {
-                        stagedUsr.copyRecursively(paths.prefix, overwrite = true)
+                    if (paths.prefix.exists() && !paths.prefix.deleteRecursively()) {
+                        throw IOException("无法清理旧的 Termux 前缀目录：${paths.prefix.path}")
                     }
+                    moveOrCopyTreePreservingLinks(stagedUsr, paths.prefix)
                     paths.prepareSkeleton()
+                    // Normalize all directory/binary/shared-lib modes (heals 0700/0600/0711 quirks).
+                    TermuxRelocation.normalizePrefixPermissions(paths.prefix)
+                    if (!hasNativeToolchain(paths)) {
+                        Log.w(TAG, "Prebuilt bundle bin/node is still not executable after permission normalization")
+                        return false
+                    }
                     // Write explicit apt.conf & auto-relocation hook for the current package paths.
                     TermuxRelocation.installAptRelocationHook(paths)
 
@@ -527,10 +541,13 @@ class TermuxProvisioner(
             .orEmpty()
         if (debs.isEmpty()) {
             if (paths.nodeBinary.isFile) {
-                onProgress(0.96f, "配置 apt 自动重定位钩子…")
-                TermuxRelocation.installAptRelocationHook(paths)
-                writeStampAtomically(paths.toolchainStampFile, "v2:apt:${chosenPackages.joinToString(",")}")
-                return
+                TermuxRelocation.normalizePrefixPermissions(paths.prefix)
+                if (hasNativeToolchain(paths)) {
+                    onProgress(0.96f, "配置 apt 自动重定位钩子…")
+                    TermuxRelocation.installAptRelocationHook(paths)
+                    writeStampAtomically(paths.toolchainStampFile, "v2:apt:${chosenPackages.joinToString(",")}")
+                    return
+                }
             }
             throw TermuxProvisionException(
                 stage = ProvisionStage.Toolchain,
@@ -571,13 +588,21 @@ class TermuxProvisioner(
             runCatching { it.delete() }
         }
 
+        onProgress(0.94f, "校验并规范工具链执行权限…")
+        TermuxRelocation.normalizePrefixPermissions(paths.prefix)
+
         onProgress(0.96f, "配置 apt 自动重定位钩子…")
         TermuxRelocation.installAptRelocationHook(paths)
         writeStampAtomically(paths.toolchainStampFile, "v2:apt:${chosenPackages.joinToString(",")}")
     }
 
     private fun downloadToolchainPackages(): List<String> {
+        // Upstream Termux split `npm` out of `nodejs-lts` (>24.13.0) into a standalone package
+        // (`Recommends: npm`, not `Depends: npm`). Try installing `npm` alongside `nodejs-lts`
+        // first, falling back smoothly on older mirrors where `nodejs-lts` still bundles `npm`.
         val candidates = listOf(
+            listOf("nodejs-lts", "npm", "git", "ripgrep", "fd"),
+            listOf("nodejs", "npm", "git", "ripgrep", "fd"),
             listOf("nodejs-lts", "git", "ripgrep", "fd"),
             listOf("nodejs", "git", "ripgrep", "fd"),
             listOf("nodejs-lts", "git"),
@@ -707,8 +732,50 @@ class TermuxProvisioner(
             exec "$node" "$cliPath" "${'$'}@"
             """.trimIndent() + "\n",
         )
-        piWrapper.setExecutable(true, false)
+        TermuxRelocation.setPosixMode(piWrapper, "rwxr-xr-x", executable = true)
         writeStampAtomically(paths.engineStampFile, revision)
+    }
+
+    /**
+     * Move [sourceDir] into [targetDir], falling back to a symlink- and POSIX-mode-preserving
+     * recursive copy (never Kotlin `copyRecursively`, which dereferences symlinks and drops modes).
+     */
+    private fun moveOrCopyTreePreservingLinks(sourceDir: File, targetDir: File) {
+        if (sourceDir.renameTo(targetDir)) return
+        val moved = runCatching {
+            Files.move(sourceDir.toPath(), targetDir.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            true
+        }.getOrDefault(false)
+        if (moved) return
+
+        copyTreePreservingLinks(sourceDir, targetDir)
+    }
+
+    private fun copyTreePreservingLinks(sourceDir: File, targetDir: File) {
+        targetDir.mkdirs()
+        TermuxRelocation.setPosixMode(targetDir, "rwxr-xr-x", executable = true)
+        val children = sourceDir.listFiles() ?: return
+        for (child in children) {
+            val srcPath = child.toPath()
+            val dstFile = File(targetDir, child.name)
+            val dstPath = dstFile.toPath()
+            if (Files.isSymbolicLink(srcPath)) {
+                val linkTarget = Files.readSymbolicLink(srcPath)
+                if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(dstPath)) {
+                    Files.delete(dstPath)
+                }
+                Files.createSymbolicLink(dstPath, linkTarget)
+            } else if (Files.isDirectory(srcPath, LinkOption.NOFOLLOW_LINKS)) {
+                copyTreePreservingLinks(child, dstFile)
+            } else if (Files.isRegularFile(srcPath, LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(
+                    srcPath,
+                    dstPath,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.COPY_ATTRIBUTES,
+                )
+            }
+        }
     }
 
     private fun verifyReady() {

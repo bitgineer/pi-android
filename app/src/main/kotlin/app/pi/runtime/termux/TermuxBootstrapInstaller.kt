@@ -84,8 +84,12 @@ object TermuxBootstrapInstaller {
         paths.verifyRelocationInvariant()
 
         // Wipe only the volatile Termux prefix before fresh install; preserve Termux $HOME if present.
-        if (paths.prefix.exists()) {
-            paths.prefix.deleteRecursively()
+        if (paths.prefix.exists() && !paths.prefix.deleteRecursively()) {
+            val stubborn = findFirstRemainingPath(paths.prefix)
+            throw IOException(
+                "无法清理旧的 Termux 前缀目录" +
+                    (stubborn?.let { "（残留文件：$it，可能被外部 root 进程修改了属主或权限）" } ?: ""),
+            )
         }
         paths.stampFile.delete()
         paths.toolchainStampFile.delete()
@@ -147,6 +151,7 @@ object TermuxBootstrapInstaller {
 
                 if (entry.isDirectory) {
                     outCanonical.mkdirs()
+                    TermuxRelocation.setPosixMode(outCanonical, "rwxr-xr-x", executable = true)
                 } else {
                     outCanonical.parentFile?.mkdirs()
                     FileOutputStream(outCanonical).use { fos ->
@@ -157,7 +162,9 @@ object TermuxBootstrapInstaller {
                         }
                     }
                     if (shouldMarkExecutable(name)) {
-                        outCanonical.setExecutable(true, false)
+                        TermuxRelocation.setPosixMode(outCanonical, "rwxr-xr-x", executable = true)
+                    } else {
+                        TermuxRelocation.setPosixMode(outCanonical, "rw-r--r--", executable = false)
                     }
                     filesExtracted++
                 }
@@ -205,6 +212,7 @@ object TermuxBootstrapInstaller {
 
         onProgress(Progress(Phase.ConfiguringApt, 0.90f, "Writing apt.conf & auto-relocation hook…"))
         TermuxRelocation.installAptRelocationHook(paths)
+        TermuxRelocation.normalizePrefixPermissions(paths.prefix)
 
         paths.prepareSkeleton()
         val stampContent = "v2:$actualSha256:$targetMarker:$targetCacheMarker\n"
@@ -284,4 +292,19 @@ object TermuxBootstrapInstaller {
 
     private fun shouldMarkExecutable(entryName: String): Boolean =
         EXECUTABLE_PREFIXES.any { entryName.startsWith(it) } || entryName.endsWith(".sh")
+
+    private fun findFirstRemainingPath(dir: File): String? {
+        if (!dir.exists()) return null
+        val stack = ArrayDeque<File>()
+        stack.addLast(dir)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            val children = cur.listFiles()
+            if (children.isNullOrEmpty()) {
+                return cur.path
+            }
+            children.forEach { stack.addLast(it) }
+        }
+        return dir.path
+    }
 }
