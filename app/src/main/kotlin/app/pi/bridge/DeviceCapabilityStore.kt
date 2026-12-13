@@ -72,11 +72,10 @@ class DeviceCapabilityStore private constructor(context: Context) {
         _version.value = _version.value + 1
     }
 
-    /** Turn on the built-in extension, all 4 tool capability groups, and built-in media skills in one tap. */
+    /** Turn on the built-in extension and all 4 tool capability groups in one tap. */
     fun enableAll() {
         val editor = prefs.edit()
             .putBoolean(PREF_EXTENSION_ENABLED, true)
-            .putBoolean(PREF_BUILTIN_SKILLS, true)
         for (cap in DeviceCapability.entries) {
             editor.putBoolean(prefKey(cap), true)
         }
@@ -85,11 +84,10 @@ class DeviceCapabilityStore private constructor(context: Context) {
         _version.value = _version.value + 1
     }
 
-    /** Turn off the built-in extension, all 4 tool capability groups, and built-in media skills in one tap. */
+    /** Turn off the built-in extension and all 4 tool capability groups in one tap. */
     fun disableAll() {
         val editor = prefs.edit()
             .putBoolean(PREF_EXTENSION_ENABLED, false)
-            .putBoolean(PREF_BUILTIN_SKILLS, false)
         for (cap in DeviceCapability.entries) {
             editor.putBoolean(prefKey(cap), false)
         }
@@ -119,22 +117,6 @@ class DeviceCapabilityStore private constructor(context: Context) {
 
     fun setSessionDisabled(capability: DeviceCapability, disabled: Boolean) {
         if (disabled) sessionDisabled.add(capability.id) else sessionDisabled.remove(capability.id)
-        _version.value = _version.value + 1
-    }
-
-    /** Whether the 5 bundled media SKILL.md files are exposed to the model's `<skills>` prompt (default off). */
-    fun isBuiltinSkillsEnabled(): Boolean =
-        isExtensionEnabled() && prefs.getBoolean(PREF_BUILTIN_SKILLS, false)
-
-    fun isBuiltinSkillsPersistentlyEnabled(): Boolean =
-        prefs.getBoolean(PREF_BUILTIN_SKILLS, false)
-
-    fun setBuiltinSkillsEnabled(enabled: Boolean) {
-        val editor = prefs.edit().putBoolean(PREF_BUILTIN_SKILLS, enabled)
-        if (enabled && !isExtensionEnabled()) {
-            editor.putBoolean(PREF_EXTENSION_ENABLED, true)
-        }
-        editor.apply()
         _version.value = _version.value + 1
     }
 
@@ -277,7 +259,6 @@ class DeviceCapabilityStore private constructor(context: Context) {
     companion object {
         private const val PREFS_NAME = "pi-device-capabilities"
         private const val PREF_EXTENSION_ENABLED = "enabled.extension"
-        private const val PREF_BUILTIN_SKILLS = "enabled.builtin_skills"
 
         @Volatile
         private var instance: DeviceCapabilityStore? = null

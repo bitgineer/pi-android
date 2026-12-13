@@ -545,6 +545,24 @@ class StudioV4EngineTest {
         assertTrue(termuxScript.contains("/termux/usr/bin/node"))
         assertFalse("Termux wrapper must never hardcode /root/", termuxScript.contains("/root/"))
         assertFalse("Must never rely on #!/usr/bin/env", termuxScript.contains("/usr/bin/env"))
+
+        // Capability-bound skill auto-linking (no separate manual skills toggle)
+        assertEquals(
+            emptyList<String>(),
+            DeviceBridgeController.resolveSkillNamesForCapabilities(false, listOf("video_engine", "media_library")),
+        )
+        assertEquals(
+            emptyList<String>(),
+            DeviceBridgeController.resolveSkillNamesForCapabilities(true, listOf("shizuku_shell", "gpu_renderer")),
+        )
+        assertEquals(
+            listOf("android-media"),
+            DeviceBridgeController.resolveSkillNamesForCapabilities(true, listOf("media_library")),
+        )
+        assertEquals(
+            listOf("android-media", "hyperframes", "hyperframes-registry", "media-audio-sfx", "reverse-any-video"),
+            DeviceBridgeController.resolveSkillNamesForCapabilities(true, listOf("video_engine")),
+        )
     }
 
     @Test

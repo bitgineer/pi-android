@@ -493,23 +493,18 @@ async function usableCapabilitySet(): Promise<Set<string> | null> {
 	return new Set(health.capabilities.filter((c) => c.usable).map((c) => c.id));
 }
 
-function hasMediaOrStudio(usable: Set<string>): boolean {
-	return usable.has("media_library") || usable.has("video_engine") || usable.has("gpu_renderer");
-}
-
 // --------------------------------------------------------------- Extension ----
 
 export default async function (pi: ExtensionAPI) {
 	const initial = (await loadInitialUsableCapabilities()) ?? (await usableCapabilitySet()) ?? new Set<string>();
 	let lastKnownUsable = new Set<string>(initial);
 
-	// Expose explicit bundled SKILL.md paths via resources_discover (zero recursive PRoot crawl)
-	// strictly when at least one media/studio capability is enabled AND built-in media skills are enabled.
+	// Expose explicit capability-bound SKILL.md paths via resources_discover (zero recursive PRoot crawl).
+	// DeviceBridgeController computes the exact skill list from active capabilities:
+	//   video_engine -> 5 media/HyperFrames skills; media_library only -> android-media; Shizuku/browser only -> 0.
 	pi.on("resources_discover", async () => {
-		const usable = (await loadInitialUsableCapabilities()) ?? lastKnownUsable;
 		const skillPaths = await loadCurrentSkillPaths();
-		if (!hasMediaOrStudio(usable) || skillPaths.length === 0) return undefined;
-		return { skillPaths };
+		return skillPaths.length > 0 ? { skillPaths } : undefined;
 	});
 
 	pi.registerTool({

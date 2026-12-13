@@ -169,8 +169,10 @@ object DeviceBridgeController {
             put("auditLogPath", auditLog?.path ?: "")
             put("agslSupported", store.supportsAgsl())
             put("mediaReadGranted", store.hasMediaReadPermission())
+            val usableCapIds = store.states().filter { it.usable }.map { it.capability.id }
+            val activeSkills = resolveSkillNamesForCapabilities(store.isExtensionEnabled(), usableCapIds)
             put("extensionEnabled", store.isExtensionEnabled())
-            put("builtinSkillsEnabled", store.isBuiltinSkillsEnabled())
+            put("activeSkills", JSONArray(activeSkills))
             val caps = JSONArray()
             for (state in store.states()) {
                 caps.put(
@@ -256,6 +258,24 @@ object DeviceBridgeController {
         return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
     }
 
+    /**
+     * Pure capability-to-skill binding (single source of truth):
+     * - `video_engine` usable -> all 5 bundled media/HyperFrames skills
+     * - `media_library` usable alone -> `android-media` only (1 skill)
+     * - `shizuku_shell` / `gpu_renderer` alone or extension off -> 0 skills (0 prompt tokens)
+     */
+    internal fun resolveSkillNamesForCapabilities(
+        extensionEnabled: Boolean,
+        usableCaps: Collection<String>,
+    ): List<String> {
+        if (!extensionEnabled) return emptyList()
+        return when {
+            DeviceCapability.VideoEngine.id in usableCaps -> CORE_MEDIA_SKILLS
+            DeviceCapability.MediaLibrary.id in usableCaps -> listOf("android-media")
+            else -> emptyList()
+        }
+    }
+
     private fun buildTokenPayload(
         context: Context,
         token: String,
@@ -264,14 +284,10 @@ object DeviceBridgeController {
     ): String {
         val store = DeviceCapabilityStore.get(context)
         val extensionEnabled = store.isExtensionEnabled()
-        val builtinSkillsEnabled = extensionEnabled && store.isBuiltinSkillsEnabled()
         val effectiveCaps = if (extensionEnabled) usableCaps else emptyList()
         val skillsRoot = "$guestAgentDir/.builtin-skills"
-        val explicitSkillPaths = if (builtinSkillsEnabled) {
-            CORE_MEDIA_SKILLS.map { "$skillsRoot/$it/SKILL.md" }
-        } else {
-            emptyList()
-        }
+        val explicitSkillPaths = resolveSkillNamesForCapabilities(extensionEnabled, effectiveCaps)
+            .map { "$skillsRoot/$it/SKILL.md" }
         return JSONObject().apply {
             put("service", "pi-android-device-bridge")
             put("version", DeviceBridgeRouter.BRIDGE_VERSION)
@@ -281,7 +297,6 @@ object DeviceBridgeController {
             put("createdAt", System.currentTimeMillis())
             put("extensionEnabled", extensionEnabled)
             put("usableCapabilities", JSONArray(effectiveCaps))
-            put("builtinSkillsEnabled", builtinSkillsEnabled)
             put("skillsDir", skillsRoot)
             put("skillPaths", JSONArray(explicitSkillPaths))
             put("endpoints", JSONArray(DeviceBridgeRouter.ENDPOINTS))

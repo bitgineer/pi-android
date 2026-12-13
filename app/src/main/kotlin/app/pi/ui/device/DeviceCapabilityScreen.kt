@@ -137,7 +137,6 @@ fun DeviceCapabilityScreen(
                 videoEngine = DeviceCapabilityState(DeviceCapability.VideoEngine, false, true, false, null),
                 gpuRenderer = DeviceCapabilityState(DeviceCapability.GpuRenderer, false, true, false, null),
                 shizukuShell = DeviceCapabilityState(DeviceCapability.ShizukuShell, false, true, false, null),
-                builtinSkillsEnabled = false,
                 bridgeRunning = DeviceBridgeController.isRunning(),
                 bridgeReport = DeviceBridgeController.statusReport(),
                 tokenPresent = DeviceBridgeController.currentToken() != null,
@@ -191,6 +190,7 @@ fun DeviceCapabilityScreen(
             syncEngineLifecycle(tr("开启内置设备扩展与 $toolName", "Enable built-in extension & $toolName"), needsRestart = true)
             return
         }
+        val affectsSkills = toolName == "media_library" || toolName == "studio"
         scope.launch {
             withContext(Dispatchers.IO) { DeviceBridgeController.refreshTokenSnapshot(context) }
             val api = advanced()
@@ -204,29 +204,11 @@ fun DeviceCapabilityScreen(
                     }
                 }
             }
-            refresh()
-        }
-    }
-
-    fun syncBuiltinSkills(enabled: Boolean, wasExtensionEnabled: Boolean) {
-        if (!wasExtensionEnabled && enabled) {
-            syncEngineLifecycle(tr("开启内置设备扩展与媒体技能", "Enable built-in extension & media skills"), needsRestart = true)
-            return
-        }
-        scope.launch {
-            withContext(Dispatchers.IO) { DeviceBridgeController.refreshTokenSnapshot(context) }
-            val ext = extensionsAccess()?.ext
-            if (ext != null && !isTurnRunning()) {
-                runCatching { ext.reload() }
-                    .onSuccess {
-                        syncNotice = if (enabled) {
-                            tr("已重新加载并注入内置媒体技能。", "Reloaded with built-in media skills enabled.")
-                        } else {
-                            tr("已重新加载并清除内置媒体技能提示词。", "Reloaded; built-in media skills removed from prompt.")
-                        }
-                    }
-            } else if (ext != null) {
-                syncNotice = tr("已保存，执行 /reload 或新开会话后生效。", "Saved; run /reload or start a new session to apply.")
+            if (affectsSkills) {
+                val ext = extensionsAccess()?.ext
+                if (ext != null && !isTurnRunning()) {
+                    runCatching { ext.reload() }
+                }
             }
             refresh()
         }
@@ -260,7 +242,6 @@ fun DeviceCapabilityScreen(
                 videoEngine = store.state(DeviceCapability.VideoEngine),
                 gpuRenderer = store.state(DeviceCapability.GpuRenderer),
                 shizukuShell = store.state(DeviceCapability.ShizukuShell),
-                builtinSkillsEnabled = store.isBuiltinSkillsEnabled(),
                 bridgeRunning = DeviceBridgeController.isRunning(),
                 bridgeReport = DeviceBridgeController.statusReport(),
                 tokenPresent = DeviceBridgeController.currentToken() != null,
@@ -272,7 +253,11 @@ fun DeviceCapabilityScreen(
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
-        refresh()
+        if (store.isEnabled(DeviceCapability.MediaLibrary) && store.hasMediaReadPermission()) {
+            syncSingleTool("media_library", enabled = true, wasExtensionEnabled = store.isExtensionEnabled())
+        } else {
+            refresh()
+        }
         if (results.isNotEmpty() && results.values.none { it } && !store.hasMediaReadPermission()) {
             val activity = context.findActivity()
             val permanentlyDenied = activity != null && results.keys.none { perm ->
@@ -297,8 +282,12 @@ fun DeviceCapabilityScreen(
     val allStates = listOf(snapshot.mediaLibrary, snapshot.videoEngine, snapshot.gpuRenderer, snapshot.shizukuShell)
     val usableCount = allStates.count { it.usable }
     val enabledCount = allStates.count { it.enabled }
-    val allEnabled = snapshot.extensionEnabled && allStates.all { it.enabled } && snapshot.builtinSkillsEnabled
-    val anyEnabled = snapshot.extensionEnabled || enabledCount > 0 || snapshot.builtinSkillsEnabled
+    val activeSkillCount = DeviceBridgeController.resolveSkillNamesForCapabilities(
+        snapshot.extensionEnabled,
+        allStates.filter { it.usable }.map { it.capability.id },
+    ).size
+    val allEnabled = snapshot.extensionEnabled && allStates.all { it.enabled }
+    val anyEnabled = snapshot.extensionEnabled || enabledCount > 0
 
     Column(Modifier.fillMaxSize().settingsPageTopInset(contentPadding)) {
         PiTopBar(title = tr("设备能力", "Device Capabilities"), onBack = onBack, scrolled = scrolled)
@@ -338,10 +327,10 @@ fun DeviceCapabilityScreen(
                                     text = if (!snapshot.extensionEnabled) {
                                         tr("已关闭 · 零启动开销 · 不加载扩展/工具/技能", "Off · 0 startup overhead · no extension/tools/skills")
                                     } else {
-                                        val skillTag = if (snapshot.builtinSkillsEnabled) {
-                                            tr("含 5 项技能", "5 skills on")
+                                        val skillTag = if (activeSkillCount > 0) {
+                                            tr("自动挂载 $activeSkillCount 项技能", "$activeSkillCount skills linked")
                                         } else {
-                                            tr("技能已关", "skills off")
+                                            tr("0 技能开销", "0 skill tokens")
                                         }
                                         tr("已开启 · $usableCount/${allStates.size} 项工具就绪 · $skillTag", "On · $usableCount/${allStates.size} tools ready · $skillTag")
                                     },
@@ -492,7 +481,7 @@ fun DeviceCapabilityScreen(
                     badge = if (!snapshot.extensionEnabled) {
                         tr("内置扩展已关闭", "Extension off")
                     } else {
-                        tr("Media3 1.11 · 独立控制 studio 工具", "Media3 1.11 · Controls studio tool")
+                        tr("Media3 1.11 · 自动挂载 5 项媒体/HyperFrames 技能", "Media3 1.11 · Auto-links 5 media/HyperFrames skills")
                     },
                     badgeOk = snapshot.extensionEnabled,
                     onToggle = { enabled ->
@@ -602,66 +591,8 @@ fun DeviceCapabilityScreen(
                 )
             }
 
-            item(key = "builtin-skills", contentType = "skills_card") {
-                PiSettingsCard(modifier = Modifier.piStagger(index = 5, key = "builtin-skills", played = played)) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            PiIconTile(
-                                icon = PiIcons.Bookmark,
-                                size = 36.dp,
-                                iconSize = 20.dp,
-                                shape = PiSettingsCardShape,
-                                tone = if (snapshot.builtinSkillsEnabled) palette.accent else palette.muted,
-                                contentDescription = null,
-                            )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = tr("内置媒体技能（<skills> 提示词）", "Built-in Media Skills (<skills> prompt)"),
-                                    style = PiType.rowTitle,
-                                    color = palette.text,
-                                )
-                                Text(
-                                    text = when {
-                                        !snapshot.extensionEnabled -> tr("已关闭 · 内置扩展未开启", "Off · built-in extension is off")
-                                        snapshot.builtinSkillsEnabled -> tr("已开启 · 注入 5 项媒体技能", "On · injects 5 media skills")
-                                        else -> tr("已关闭 · 0 技能提示词注入", "Off · 0 skill prompt injection")
-                                    },
-                                    style = PiType.caption,
-                                    color = if (snapshot.builtinSkillsEnabled) palette.success else palette.muted,
-                                )
-                            }
-                            PiSwitch(
-                                checked = snapshot.builtinSkillsEnabled,
-                                enabled = !syncingEngine,
-                                onCheckedChange = { enabled ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val wasExtOn = snapshot.extensionEnabled
-                                    store.setBuiltinSkillsEnabled(enabled)
-                                    syncBuiltinSkills(enabled, wasExtOn)
-                                },
-                            )
-                        }
-                        Text(
-                            text = tr(
-                                "默认关闭。关闭后系统提示词中不会注入 android-media / hyperframes 等 5 项内置媒体技能，切换后自动重载生效。",
-                                "Off by default. Excludes the 5 bundled media skills (android-media, hyperframes, etc.) from the system prompt and reloads automatically.",
-                            ),
-                            style = PiType.caption,
-                            color = palette.muted,
-                        )
-                    }
-                }
-            }
-
             item(key = "diagnostics", contentType = "diagnostics_card") {
-                PiSettingsCard(modifier = Modifier.piStagger(index = 6, key = "diagnostics", played = played)) {
+                PiSettingsCard(modifier = Modifier.piStagger(index = 5, key = "diagnostics", played = played)) {
                     Column(Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier
@@ -910,7 +841,6 @@ private data class CapabilitySnapshot(
     val videoEngine: DeviceCapabilityState,
     val gpuRenderer: DeviceCapabilityState,
     val shizukuShell: DeviceCapabilityState,
-    val builtinSkillsEnabled: Boolean = false,
     val bridgeRunning: Boolean,
     val bridgeReport: String,
     val tokenPresent: Boolean,
