@@ -43,6 +43,8 @@ enum class ChatAction {
      * `export_html`.
      */
     ExportSession,
+    /** `/share [path]`：导出会话并直接拉起 Android 系统分享面板。 */
+    ShareSession,
     CopyLastAssistant,
     RenameSession,
     Compact,
@@ -188,6 +190,11 @@ val CLIENT_BUILTINS: Map<String, ClientBuiltin> = linkedMapOf(
         "导出会话（默认 HTML，或指定路径：.html / .jsonl）",
         "Export session (HTML default, or specify path: .html/.jsonl)",
     ),
+    "share" to ClientBuiltin(
+        ChatAction.ShareSession,
+        "导出并通过系统分享当前会话",
+        "Export and share current session",
+    ),
     "import" to ClientBuiltin(
         ChatAction.ImportSession,
         "从 JSONL 文件导入并恢复会话",
@@ -254,10 +261,6 @@ val CLIENT_BUILTINS: Map<String, ClientBuiltin> = linkedMapOf(
  * pi 有、这个客户端做不了的内建命令，各自的实话。
  */
 val UNSUPPORTED_BUILTIN_REASONS: Map<String, Pair<String, String>> = mapOf(
-    "share" to (
-        "分享需要把会话上传到 Radius 或用 gh 建 gist，本应用没有这条路；要把会话交出去请用 /export。" to
-            "Sharing requires Radius or gh gist, which is not available on Android. Use /export instead."
-        ),
     "hotkeys" to (
         "快捷键列表对触屏没有意义。" to
             "Desktop keyboard shortcuts do not apply on touchscreens."

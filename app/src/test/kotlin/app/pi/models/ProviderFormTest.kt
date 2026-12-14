@@ -447,4 +447,42 @@ class ProviderFormTest {
         assertTrue(explicitModel["reasoning"] == null)
         assertEquals("131072", explicitModel["contextWindow"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun supportsStrictModeCompatRoundTrips() {
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "baseUrl": "https://gw.example.com/v1",
+              "api": "openai-completions",
+              "compat": {
+                "supportsStrictMode": false
+              },
+              "models": [
+                {
+                  "id": "m1",
+                  "compat": {
+                    "supportsStrictMode": true
+                  }
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val form = ProviderForm.from("strict-gw", raw)
+        assertEquals(false, form.compat.supportsStrictMode)
+        assertTrue(!form.compat.extra.containsKey("supportsStrictMode"))
+        assertEquals(true, form.models.first().compat.supportsStrictMode)
+
+        val serialized = (form.toJson() as ProviderForm.Result.Ok).json
+        assertEquals(false, serialized["compat"]!!.jsonObject["supportsStrictMode"]!!.jsonPrimitive.boolean)
+        assertEquals(true, serialized["models"]!!.jsonArray.first().jsonObject["compat"]!!.jsonObject["supportsStrictMode"]!!.jsonPrimitive.boolean)
+
+        val cleared = (form.copy(compat = form.compat.copy(supportsStrictMode = null)).toJson() as ProviderForm.Result.Ok).json
+        assertNull(cleared["compat"])
+
+        val overrideOnlyStrict = (ProviderForm(id = "deepseek", compat = ProviderForm.CompatForm(supportsStrictMode = false)).toJson() as ProviderForm.Result.Ok).json
+        assertTrue(ProviderForm.hasEffectiveOverride(overrideOnlyStrict))
+    }
 }

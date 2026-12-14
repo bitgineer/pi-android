@@ -110,4 +110,43 @@ class PiSettingsFormattingTest {
         val persistedDefault = PiQuickAdd.persist(PiQuickAdd.builtinToolDefaults, setting.presetBaseline)
         assertEquals(emptyList<String>(), persistedDefault)
     }
+
+    @Test
+    fun `PiSettingsFileStore detects project overrides for flat and dotted keys`() {
+        val root = java.nio.file.Files.createTempDirectory("pi-settings-override-test").toFile()
+        try {
+            val agentDir = java.io.File(root, "agent").apply { mkdirs() }
+            val workspace = java.io.File(root, "workspace").apply { mkdirs() }
+            val projectPi = java.io.File(workspace, ".pi").apply { mkdirs() }
+            val globalFile = java.io.File(agentDir, "settings.json").apply {
+                writeText("""{"steeringMode":"one-at-a-time","compaction":{"enabled":true}}""")
+            }
+            val projectFile = java.io.File(projectPi, "settings.json").apply {
+                writeText("""{"steeringMode":"all","compaction":{"enabled":false}}""")
+            }
+            val store = app.pi.settings.PiSettingsFileStore(
+                globalFile = globalFile,
+                projectFile = projectFile,
+            )
+            assertTrue(store.isOverriddenInProject("steeringMode"))
+            assertTrue(store.isOverriddenInProject("compaction.enabled"))
+            assertTrue(!store.isOverriddenInProject("followUpMode"))
+            assertTrue(!store.isOverriddenInProject("compaction.reserveTokens"))
+            assertTrue(!store.isOverriddenInProject("app.theme.mode"))
+
+            store.remove("steeringMode")
+            assertTrue(!store.isOverriddenInProject("steeringMode"))
+            assertTrue(store.isOverriddenInProject("compaction.enabled"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `share slash command is mapped to ShareSession rather than unsupported`() {
+        assertTrue(!app.pi.ui.chat.UNSUPPORTED_BUILTIN_REASONS.containsKey("share"))
+        val builtin = app.pi.ui.chat.CLIENT_BUILTINS["share"]
+        assertNotNull("Expected /share to be registered in CLIENT_BUILTINS", builtin)
+        assertEquals(app.pi.ui.chat.ChatAction.ShareSession, builtin!!.action)
+    }
 }

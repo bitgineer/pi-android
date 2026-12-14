@@ -867,6 +867,9 @@ fun PiRoot() {
                                 Triple(s.stats?.contextUsage, modelLabel, s.meta.compacting)
                             }.distinctUntilChanged()
                         }.collectAsStateWithLifecycle(initialValue = Triple(null, null, false))
+                        val runtimeDiagnostics by remember(session) {
+                            session.state.map { it.runtimeDiagnostics }.distinctUntilChanged()
+                        }.collectAsStateWithLifecycle(initialValue = emptyList())
                         PiSettingsStack(
                             contentPadding = padding,
                             onBack = openChat,
@@ -931,6 +934,8 @@ fun PiRoot() {
                             liveModelLabel = liveCompaction.second,
                             isCompacting = liveCompaction.third,
                             onRunCompaction = { session.compact() },
+                            runtimeDiagnostics = runtimeDiagnostics,
+                            onDismissRuntimeDiagnostics = { session.dismissRuntimeDiagnostics() },
                         )
                         }
                     }

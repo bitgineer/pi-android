@@ -50,11 +50,13 @@ data class ProviderForm(
         val supportsDeveloperRole: Boolean? = null,
         val supportsReasoningEffort: Boolean? = null,
         val supportsStore: Boolean? = null,
+        val supportsStrictMode: Boolean? = null,
         val extra: JsonObject = JsonObject(emptyMap()),
     ) {
         val hasUiFields: Boolean
             get() = thinkingFormat.isNotBlank() || maxTokensField.isNotBlank() ||
-                supportsDeveloperRole != null || supportsReasoningEffort != null || supportsStore != null
+                supportsDeveloperRole != null || supportsReasoningEffort != null ||
+                supportsStore != null || supportsStrictMode != null
         val isEmpty: Boolean get() = !hasUiFields && extra.isEmpty()
 
         fun toJsonObject(): JsonObject? {
@@ -68,6 +70,8 @@ data class ProviderForm(
             else out.remove("supportsReasoningEffort")
             if (supportsStore != null) out["supportsStore"] = JsonPrimitive(supportsStore)
             else out.remove("supportsStore")
+            if (supportsStrictMode != null) out["supportsStrictMode"] = JsonPrimitive(supportsStrictMode)
+            else out.remove("supportsStrictMode")
             return if (out.isEmpty()) null else JsonObject(out)
         }
 
@@ -78,6 +82,7 @@ data class ProviderForm(
                 "supportsDeveloperRole",
                 "supportsReasoningEffort",
                 "supportsStore",
+                "supportsStrictMode",
             )
 
             fun from(obj: JsonObject?): CompatForm {
@@ -88,6 +93,7 @@ data class ProviderForm(
                     supportsDeveloperRole = (obj["supportsDeveloperRole"] as? JsonPrimitive)?.booleanOrNull,
                     supportsReasoningEffort = (obj["supportsReasoningEffort"] as? JsonPrimitive)?.booleanOrNull,
                     supportsStore = (obj["supportsStore"] as? JsonPrimitive)?.booleanOrNull,
+                    supportsStrictMode = (obj["supportsStrictMode"] as? JsonPrimitive)?.booleanOrNull,
                     extra = JsonObject(obj.filterKeys { it !in KNOWN_KEYS }),
                 )
             }

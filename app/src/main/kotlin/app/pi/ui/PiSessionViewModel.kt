@@ -373,6 +373,10 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
          * [switchWorkspace].
          */
         val workspace: WorkspaceState = WorkspaceState(),
+        /** Pi 1.7.0+ 持久运行时诊断（`runtime.diagnostics` + `session.open.diagnostics`）。 */
+        val runtimeDiagnostics: List<RuntimeDiagnostic> = emptyList(),
+        /** `/bug` 问题报告是否正在生成（用于聊天页显示可取消状态条）。 */
+        val bugReportRunning: Boolean = false,
     ) {
         /**
          * [nowMs] 的发布判据，全 App 只有这一处：转写里有没有一行工具调用还在等结果。
@@ -759,6 +763,8 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     fun refreshSessions() = loadSessionList(refresh = true)
+
+    fun cancelSessionListLoad() = sessionLibraryRepo.cancelLoading(viewModelScope) { session?.commands }
 
     fun setSessionSort(sort: SessionSort) = sessionLibraryRepo.setSort(
         scope = viewModelScope,
@@ -1377,6 +1383,12 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     fun generateBugReport(hint: String?, deliver: (String) -> Unit) = generateBugReportImpl(hint, deliver)
 
+    fun cancelBugReport() = cancelBugReportImpl()
+
+    fun dismissRuntimeDiagnostics() {
+        _state.update { s -> if (s.runtimeDiagnostics.isEmpty()) s else s.copy(runtimeDiagnostics = emptyList()) }
+    }
+
     internal var reloadingResources = false
 
     fun reloadResources() = reloadResourcesImpl()
@@ -1601,6 +1613,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun renameSession(name: String) = renameSessionImpl(name)
     fun renameSessionFromList(summary: SessionSummary, name: String) = renameSessionFromListImpl(summary, name)
     fun exportSession(fileName: String? = null) = exportSessionImpl(fileName)
+    fun shareSession(fileName: String? = null, onExported: (ExportedSession) -> Unit) = exportSessionImpl(fileName, onExported = onExported)
     fun dismissExport() = dismissExportImpl()
     fun copyLastAssistantText(onText: (String) -> Unit) = copyLastAssistantTextImpl(onText)
 

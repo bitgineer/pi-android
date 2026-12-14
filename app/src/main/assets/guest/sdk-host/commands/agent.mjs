@@ -13,9 +13,9 @@
  *   queue.messages                     待发的 steer / followUp 文本
  */
 
-import { resolve, sep } from "node:path";
 import { ERR, HostError, bad, optStr, str } from "../protocol.mjs";
 import { withState } from "../state.mjs";
+import { isInsideDir } from "./resourcefiles.mjs";
 
 /** `settings-schema` 里 `cacheWarming` 的三个字面量。 */
 const CACHE_MODES = ["off", "streaming", "idle"];
@@ -83,10 +83,9 @@ export function register(reg, { controller }) {
     const s = session();
     const out = optStr(args, "path");
     if (out) {
-      // 与 session.read 同一条规矩：宿主不是通用文件写口。只许写进工作目录或会话目录之内。
-      const abs = resolve(out);
-      const roots = [controller.cwd, controller.sessionDir].filter(Boolean).map((r) => resolve(r));
-      if (!roots.some((r) => abs === r || abs.startsWith(r + sep))) throw bad(`导出路径必须在工作目录或会话目录之内：${out}`);
+      // 与 session.export / session.read 同一条规矩：宿主不是通用文件写口，且防软链接逃逸。
+      const roots = [controller.cwd, controller.sessionDir].filter(Boolean);
+      if (!roots.some((r) => isInsideDir(out, r, true))) throw bad(`导出路径必须在工作目录或会话目录之内：${out}`);
     }
     return { path: s.exportToJsonl(out) };
   });

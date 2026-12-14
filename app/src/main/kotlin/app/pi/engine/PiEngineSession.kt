@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.io.BufferedWriter
@@ -603,7 +604,8 @@ class PiEngineSession(
                 hostHello = hello
                 val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
                 val remainingMs = (timeoutMs - elapsedMs).coerceAtLeast(30_000L)
-                commands.open(open, remainingMs)
+                val openReply = commands.open(open, remainingMs)
+                startupDiagnostics = (openReply.data as? JsonObject)?.get("diagnostics") as? JsonArray
                 lastServingMs = (System.nanoTime() - startedAt) / 1_000_000
                 if (!closing && _state.value == EngineState.Starting) _state.value = EngineState.Ready
                 handshakeResult.complete(Result.success(Unit))
@@ -643,6 +645,11 @@ class PiEngineSession(
     /** 握手结果（命令表与能力表）；`startHost` 成功前为 null。界面按能力点亮入口，不判断引擎版本。 */
     @Volatile
     var hostHello: app.pi.host.HostHello? = null
+        private set
+
+    /** `session.open` 应答里附带的启动期诊断列表（防止早于订阅发出的 `runtime.diagnostics` 丢失）。 */
+    @Volatile
+    var startupDiagnostics: JsonArray? = null
         private set
 
     /** 宿主明确拒绝打开会话时的原话；否则 null。 */

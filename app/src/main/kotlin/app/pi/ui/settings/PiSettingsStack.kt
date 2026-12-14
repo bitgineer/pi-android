@@ -180,6 +180,8 @@ fun PiSettingsStack(
     liveModelLabel: String? = null,
     isCompacting: Boolean = false,
     onRunCompaction: (() -> Unit)? = null,
+    runtimeDiagnostics: List<app.pi.ui.RuntimeDiagnostic> = emptyList(),
+    onDismissRuntimeDiagnostics: () -> Unit = {},
 ) {
     val activeStore = store ?: rememberInMemoryPiSettingsStore()
     // Single source of truth for the Settings sub-graph: Navigation 3 persistent back stack.
@@ -443,6 +445,8 @@ fun PiSettingsStack(
                     onLoadAvailableModels = onLoadAvailableModels,
                     initialProviderQuery = route.initialProvider,
                     initialOpenScoped = route.initialScoped,
+                    runtimeDiagnostics = runtimeDiagnostics,
+                    onDismissRuntimeDiagnostics = onDismissRuntimeDiagnostics,
                 )
 
                 PiSettingsRoute.DeviceCapabilities -> DeviceCapabilityScreen(
@@ -461,7 +465,6 @@ fun PiSettingsStack(
                     onBack = ::popRoute,
                     access = extensionsAccess,
                     advanced = advanced,
-                    onOpenMcp = { pushRoute(PiSettingsRoute.Mcp) },
                     onOpenCommandSettings = { pushRoute(PiSettingsRoute.Group("resources")) },
                     onSettingsSynced = {
                         onExternalSettingsWrite()
@@ -581,7 +584,6 @@ fun PiSettingsStack(
                     onOpenMcp = { replaceFromHome(PiSettingsRoute.Mcp) },
                     onOpenUpdate = { updateSheetOpen = true },
                     updateOutcome = updateOutcome,
-                    onOpenTerminal = onOpenTerminal,
                     onOpenDeviceCapabilities = { replaceFromHome(PiSettingsRoute.DeviceCapabilities) },
                     onOpenLicenses = { replaceFromHome(PiSettingsRoute.Licenses) },
                 )

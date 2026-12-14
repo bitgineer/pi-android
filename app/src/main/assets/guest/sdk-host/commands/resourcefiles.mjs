@@ -24,13 +24,40 @@ export const CONTEXT_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "C
 const SYSTEM_NAMES = ["SYSTEM.md", "APPEND_SYSTEM.md"];
 const CONFIG_DIR = ".pi";
 
-const real = (p) => {
+/**
+ * 解析路径的真实规范位置：文件已存在时直接 `realpathSync`；尚未创建时沿父目录向上找到
+ * 最近存在的祖先做 `realpathSync` 再拼接剩余段，既防止软链接逃逸沙箱，又避免在 `/sdcard`
+ * 或 Termux 软链接目录下新建文件被误判为越界。
+ */
+export function realPath(p) {
+  const abs = resolve(p);
   try {
-    return realpathSync(p);
+    return realpathSync(abs);
   } catch {
-    return resolve(p);
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...tail);
+      } catch {
+        // continue walking up until an existing ancestor is found
+      }
+    }
   }
-};
+}
+
+const real = realPath;
+
+/** `p` 位于 `dir` 之内（`allowEqual` 为 true 时允许等于 `dir` 本身）。 */
+export function isInsideDir(p, dir, allowEqual = false) {
+  const rel = relative(realPath(dir), realPath(p));
+  if (rel === "") return allowEqual;
+  return !rel.startsWith("..") && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
+}
 
 /** `p` 在 `dir` 里面（不含 dir 本身）。 */
 const inside = (p, dir) => {

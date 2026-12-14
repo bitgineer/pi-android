@@ -174,6 +174,8 @@ internal suspend fun PiSessionViewModel.resetStateForSystemChange(application: A
             lastUsage = null,
             turnUsage = null,
             lastError = null,
+            runtimeDiagnostics = emptyList(),
+            bugReportRunning = false,
         )
     }
     runCatching { app.pi.bridge.DeviceBridgeController.refreshTokenSnapshot(application) }
@@ -549,7 +551,24 @@ internal fun PiSessionViewModel.recentFailuresImpl(): List<String> {
         .map { it.message }
         .filter { it.isNotBlank() }
         .forEach { seen += it }
+    state.runtimeDiagnostics
+        .filter { it.type == "error" || it.type == "warning" }
+        .map { d -> if (d.path.isNullOrBlank()) d.message else "${d.message} (${d.path})" }
+        .filter { it.isNotBlank() }
+        .forEach { seen += it }
     return seen.toList().take(PiSessionViewModel.MAX_REPORTED_FAILURES)
+}
+
+internal fun parseRuntimeDiagnostics(arr: JsonArray?): List<RuntimeDiagnostic> {
+    if (arr == null || arr.isEmpty()) return emptyList()
+    return arr.mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        val msg = (obj["message"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (msg.isEmpty()) return@mapNotNull null
+        val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.lowercase() ?: "warning"
+        val path = (obj["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+        RuntimeDiagnostic(type = type, message = msg, path = path)
+    }
 }
 
 internal fun PiSessionViewModel.bootImpl(
@@ -843,6 +862,15 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                 _state.update { s -> s.copy(lastError = msg) }
                 pushNotice(msg, Notice.Tone.Error)
             }
+            if (ev.name == "runtime.diagnostics") {
+                val incoming = parseRuntimeDiagnostics((ev.data as? JsonObject)?.get("diagnostics") as? JsonArray)
+                if (incoming.isNotEmpty()) {
+                    _state.update { s ->
+                        val merged = (s.runtimeDiagnostics + incoming).distinct()
+                        if (merged == s.runtimeDiagnostics) s else s.copy(runtimeDiagnostics = merged)
+                    }
+                }
+            }
             if (ev.name == "project.trust.required") {
                 // 官方弹窗：项目里有要信任才加载的东西、又没人表态。事件只发一次，
                 // 错过（界面还没挂上）就再也问不到，所以状态存在这里，由 [ProjectTrustHost] 显示。
@@ -936,6 +964,8 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
         nowMs = null,
         lastUsage = null,
         turnUsage = null,
+        runtimeDiagnostics = parseRuntimeDiagnostics(engine.startupDiagnostics),
+        bugReportRunning = false,
     ) }
     appliedRevision = 0
     // The queue counters describe **this engine process's** queues, and the engine in

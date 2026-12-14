@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { DEFERRED } from "./registry.mjs";
 import { ERR, HostError, bad, bool, optStr, str } from "../protocol.mjs";
 import { safeSessionStats, snapshotOf, withState } from "../state.mjs";
+import { isInsideDir } from "./resourcefiles.mjs";
 
 function rethrowSessionCwdError(error) {
   if (error?.name === "MissingSessionCwdError") {
@@ -525,6 +526,12 @@ export function register(reg, { controller }) {
   reg.add("session.compact", async (args) => withState(controller, await controller.requireSession().compact(optStr(args, "customInstructions"))));
   reg.add("session.export", async (args) => {
     const outputPath = optStr(args, "outputPath");
+    if (outputPath) {
+      const roots = [controller.cwd, controller.sessionDir].filter(Boolean);
+      if (!roots.some((r) => isInsideDir(outputPath, r, true))) {
+        throw bad(`导出路径必须在工作目录或会话目录之内：${outputPath}`);
+      }
+    }
     const format = optStr(args, "format")?.toLowerCase();
     const s = controller.requireSession();
     if (format === "jsonl" || outputPath?.toLowerCase().endsWith(".jsonl")) {

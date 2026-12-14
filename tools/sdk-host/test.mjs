@@ -11,7 +11,7 @@
 import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { startHost } from "./client.mjs";
 
@@ -2000,13 +2000,101 @@ try {
       JSON.stringify(snapExt.data?.extensions),
     );
 
-    const exportJsonlPath = join(h.root, "exported-session.jsonl");
+    const exportJsonlPath = join(h.work, "exported-session.jsonl");
     const ej = await h.call("session.export", { outputPath: exportJsonlPath });
     expect(
       "session.export 对 .jsonl 后缀直接调用官方 SDK exportToJsonl 写出文件",
       ej.ok && typeof ej.data?.path === "string" && ej.data.path.endsWith(".jsonl") && existsSync(ej.data.path),
       JSON.stringify(ej),
     );
+
+    // P0 安全边界：session.export / session.exportJsonl 拒绝工作区与会话目录之外的绝对路径及 symlink 逃逸
+    const escapeHtml = join(h.root, "escape-outside.html");
+    const ejOut = await h.call("session.export", { outputPath: escapeHtml });
+    expect(
+      "session.export 拒绝写出到工作区/会话目录之外",
+      !ejOut.ok && ejOut.error?.code === "bad_args" && !existsSync(escapeHtml),
+      JSON.stringify(ejOut),
+    );
+    const symEscapeDir = join(h.work, "sym-escape-dir");
+    symlinkSync(h.root, symEscapeDir);
+    try {
+      const symTarget = join(symEscapeDir, "escape-via-link.jsonl");
+      const ejSym = await h.call("session.export", { outputPath: symTarget });
+      expect(
+        "session.export 拒绝通过工作区内 symlink 逃逸写出",
+        !ejSym.ok && ejSym.error?.code === "bad_args" && !existsSync(join(h.root, "escape-via-link.jsonl")),
+        JSON.stringify(ejSym),
+      );
+    } finally {
+      rmSync(symEscapeDir, { force: true });
+    }
+
+    // P0 内存与磁盘同步：session.contextEdit 必须立即刷新内存 finalized context 并广播 entry_appended
+    {
+      const ctxDir = join(h.agentDir, "sessions");
+      mkdirSync(ctxDir, { recursive: true });
+      const ctxFixture = join(ctxDir, "2026-11-21T09-00-00-000Z_ctx-edit-probe.jsonl");
+      const tsCtx = "2026-11-21T09:00:00.000Z";
+      writeFileSync(
+        ctxFixture,
+        [
+          JSON.stringify({ type: "session", version: 3, id: "ctx-edit-probe", timestamp: tsCtx, cwd: h.work }),
+          JSON.stringify({ type: "message", id: "ce-u1", parentId: null, timestamp: tsCtx, message: { role: "user", content: [{ type: "text", text: "ORIGINAL_SECRET_TEXT" }], timestamp: 1700000010000 } }),
+          JSON.stringify({ type: "message", id: "ce-a1", parentId: "ce-u1", timestamp: tsCtx, message: { role: "assistant", content: [{ type: "text", text: "ack" }], timestamp: 1700000011000 } }),
+        ].join("\n") + "\n",
+      );
+      const sw = await h.call("session.switch", { path: ctxFixture });
+      const beforeEditLen = h.frames.length;
+      const ce = await h.call("session.contextEdit", {
+        targetId: "ce-u1",
+        replacement: { content: [{ type: "text", text: "REDACTED_BY_EDIT" }] },
+      });
+      const msgsAfter = await h.call("session.messages");
+      const firstUserText = JSON.stringify(msgsAfter.data?.messages?.[0]?.content ?? "");
+      const appendedEvt = h.frames
+        .slice(beforeEditLen)
+        .find((f) => f.t === "evt" && f.name === "agent" && f.data?.event?.type === "entry_appended" && f.data?.event?.entry?.type === "context_edit");
+      expect(
+        "session.contextEdit 立即同步内存消息并广播 entry_appended",
+        sw.ok && ce.ok && firstUserText.includes("REDACTED_BY_EDIT") && !firstUserText.includes("ORIGINAL_SECRET_TEXT") && !!appendedEvt,
+        JSON.stringify({ swOk: sw.ok, ceOk: ce.ok, firstUserText, appendedEvt: !!appendedEvt }),
+      );
+      await h.call("session.new");
+      await h.call("session.delete", { path: ctxFixture });
+    }
+
+    // P0 设置层隔离：项目 .pi/settings.json 覆盖经 settings.reload 生效，但绝不污染全局 settings.json
+    {
+      const globalSettingsPath = join(h.agentDir, "settings.json");
+      const projPiDir = join(h.work, ".pi");
+      const projSettingsPath = join(projPiDir, "settings.json");
+      mkdirSync(projPiDir, { recursive: true });
+      const beforeGlobal = existsSync(globalSettingsPath) ? JSON.parse(readFileSync(globalSettingsPath, "utf8")) : {};
+      delete beforeGlobal.steeringMode;
+      delete beforeGlobal.followUpMode;
+      writeFileSync(globalSettingsPath, JSON.stringify(beforeGlobal, null, 2));
+      writeFileSync(
+        projSettingsPath,
+        JSON.stringify({ steeringMode: "all", followUpMode: "all", compaction: { enabled: false }, retry: { enabled: false } }, null, 2),
+      );
+      try {
+        const rel = await h.call("settings.reload");
+        const afterGlobal = existsSync(globalSettingsPath) ? JSON.parse(readFileSync(globalSettingsPath, "utf8")) : {};
+        expect(
+          "settings.reload 应用项目覆盖而不污染全局 settings.json",
+          rel.ok &&
+            rel.data?.effective?.steeringMode === "all" &&
+            rel.data?.effective?.compaction?.enabled === false &&
+            afterGlobal.steeringMode === undefined &&
+            afterGlobal.followUpMode === undefined,
+          JSON.stringify({ effective: rel.data?.effective, afterGlobal }),
+        );
+      } finally {
+        rmSync(projSettingsPath, { force: true });
+        await h.call("settings.reload");
+      }
+    }
   }
 
   // ---- 8. 退出 ----------------------------------------------------------

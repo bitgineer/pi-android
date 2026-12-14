@@ -116,6 +116,15 @@ class PiSettingsFileStore(
 
     fun appLocal(): JsonObject = appLocal.load()
 
+    /**
+     * 当前键是否由项目层 `.pi/settings.json` 显式覆盖（而非全局 `settings.json`）。
+     * 用于引擎热同步时区分作用域：项目层覆盖只走 `settings.reload`，绝不反调只写全局的 `SettingsManager.setXxx()`。
+     */
+    fun isOverriddenInProject(key: String): Boolean {
+        if (isAppLocalKey(key) || isGlobalOnlyKey(key)) return false
+        return project != null && projectFile?.isFile == true && lookup(project.load(), key) != null
+    }
+
     // ------------------------------------------------------------------ writing
 
     override fun write(key: String, value: JsonElement) {

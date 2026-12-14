@@ -1476,6 +1476,11 @@ private fun CompatEditorFields(
             value = compat.supportsStore,
             onChange = { onChange(compat.copy(supportsStore = it)) },
         )
+        CompatTriStateRow(
+            label = tr("工具严格模式（supportsStrictMode）", "Tool Strict Mode (supportsStrictMode)"),
+            value = compat.supportsStrictMode,
+            onChange = { onChange(compat.copy(supportsStrictMode = it)) },
+        )
 
         Text(
             if (compat.extra.isNotEmpty()) {

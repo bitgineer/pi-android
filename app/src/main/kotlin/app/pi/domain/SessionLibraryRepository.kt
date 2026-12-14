@@ -187,6 +187,24 @@ class SessionLibraryRepository(
         }
     }
 
+    fun cancelLoading(
+        scope: CoroutineScope,
+        commandsProvider: () -> HostCommands?,
+    ) {
+        val active = loadJob?.isActive == true
+        queryJob?.cancel()
+        queryJob = null
+        if (!active) return
+        generation += 1
+        loadJob?.cancel()
+        loadJob = null
+        _sessionList.value = _sessionList.value.copy(
+            loading = false,
+            streamingPartial = false,
+        )
+        scope.launch { library(commandsProvider).cancelList() }
+    }
+
     fun onProgress(p: SessionLoadProgress) {
         val cur = _sessionList.value
         if (!cur.loading || p.scope != cur.query.scope) return

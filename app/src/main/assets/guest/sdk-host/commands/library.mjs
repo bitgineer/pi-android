@@ -16,29 +16,30 @@
  *   session.contextEdit  追加「上下文编辑」：隐藏或替换更早的条目对模型的可见内容
  */
 
-import { join, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { unlink } from "node:fs/promises";
-import { ERR, HostError, bad, bool, optStr, str } from "../protocol.mjs";
+import { ERR, HostError, bad, optStr, str } from "../protocol.mjs";
 import { withState } from "../state.mjs";
+import { isInsideDir, realPath } from "./resourcefiles.mjs";
 
-export function register(reg, { controller }) {
+export function register(reg, { controller, hub }) {
   const sdk = () => {
     if (!controller.sdk) throw new HostError(ERR.NOT_OPEN, "先 session.open");
     return controller.sdk;
   };
   // 会话根：session.open 时定下的平铺目录。
-  const sessionDir = () => resolve(controller.sessionDir ?? join(controller.cfg.agentDir, "sessions"));
+  const sessionDir = () => realPath(controller.sessionDir ?? join(controller.cfg.agentDir, "sessions"));
   const inside = (path) => {
     const root = sessionDir();
-    const abs = resolve(path);
-    if (abs !== root && !abs.startsWith(root + sep)) throw bad(`路径不在会话目录内：${path}`);
-    return abs;
+    const resolved = realPath(path);
+    if (!isInsideDir(resolved, root, true)) throw bad(`路径不在会话目录内：${path}`);
+    return resolved;
   };
   const currentFile = () => {
     const f = controller.session?.sessionManager?.getSessionFile?.();
-    return f ? resolve(f) : undefined;
+    return f ? realPath(f) : undefined;
   };
 
   reg.add("session.read", (args) => {
@@ -120,6 +121,24 @@ export function register(reg, { controller }) {
     const replacement = args.replacement === null ? null : args.replacement;
     if (replacement !== null && !(replacement && typeof replacement === "object" && "content" in replacement)) throw bad("replacement 必须是 null 或 {content}");
     const id = sm.appendContextEdit(targetId, replacement);
+    const entry = sm.getEntry(id);
+    // 对齐官方 Pi 1.10 `AgentSession`（agent-session.js#941-946）：
+    // 写入 context_edit 后必须立即重建内存里的 finalized context 并广播 entry_appended，
+    // 否则当前会话下一轮请求仍会把已被隐藏/替换的旧消息发给模型。
+    if (typeof s._refreshFinalizedContext === "function") {
+      s._refreshFinalizedContext();
+    } else if (typeof sm.buildSessionProjection === "function" && s.agent?.state) {
+      s.agent.state.messages = sm.buildSessionProjection().messages;
+    } else if (typeof sm.buildSessionContext === "function" && s.agent?.state) {
+      s.agent.state.messages = sm.buildSessionContext().messages;
+    }
+    if (entry) {
+      if (typeof s._emit === "function") {
+        s._emit({ type: "entry_appended", entry });
+      } else {
+        hub.emit("agent", { event: { type: "entry_appended", entry } });
+      }
+    }
     return withState(controller, { id });
   });
 }

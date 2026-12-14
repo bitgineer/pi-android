@@ -153,19 +153,40 @@ internal fun PiSessionViewModel.onSettingWrittenImpl(key: String) {
         refreshCommands()
         return
     }
+    val inProject = (settingsStore as? PiSettingsFileStore)?.isOverriddenInProject(key) == true
+    val isCleared = settingsStore.read(key) == null
     if (key == "theme") {
         refreshTheme()
-        syncEngineSetting(key)
+        syncEngineSetting(key, forceReload = inProject || isCleared)
         return
     }
-    when (key) {
-        "steeringMode" -> queueModeOf(settingsStore.readString(key))?.let(::setSteeringMode)
-        "followUpMode" -> queueModeOf(settingsStore.readString(key))?.let(::setFollowUpMode)
-        "compaction.enabled" -> settingsStore.readBoolean(key)?.let(::setAutoCompaction)
-        "retry.enabled" -> settingsStore.readBoolean(key)?.let(::setAutoRetry)
-        "cacheWarming" -> settingsStore.readString(key)?.let { mode ->
-            val adv = session?.advanced ?: return@let
-            viewModelScope.launch { runCatching { adv.setCacheMode(mode) } }
+    var syncedViaDirectRpc = false
+    if (!inProject && !isCleared) {
+        when (key) {
+            "steeringMode" -> queueModeOf(settingsStore.readString(key))?.let {
+                setSteeringMode(it)
+                syncedViaDirectRpc = true
+            }
+            "followUpMode" -> queueModeOf(settingsStore.readString(key))?.let {
+                setFollowUpMode(it)
+                syncedViaDirectRpc = true
+            }
+            "compaction.enabled" -> settingsStore.readBoolean(key)?.let {
+                setAutoCompaction(it)
+                syncedViaDirectRpc = true
+            }
+            "retry.enabled" -> settingsStore.readBoolean(key)?.let {
+                setAutoRetry(it)
+                syncedViaDirectRpc = true
+            }
+            "cacheWarming" -> settingsStore.readString(key)?.let { mode ->
+                val adv = session?.advanced ?: return@let
+                syncedViaDirectRpc = true
+                viewModelScope.launch {
+                    runCatching { adv.setCacheMode(mode) }
+                    invalidateSettingsCache()
+                }
+            }
         }
     }
     if (key == "markdown.mermaid") {
@@ -185,21 +206,14 @@ internal fun PiSessionViewModel.onSettingWrittenImpl(key: String) {
     if (key == "enableSkillCommands") {
         refreshCommands()
     }
-    if (
-        key != "steeringMode" &&
-        key != "followUpMode" &&
-        key != "compaction.enabled" &&
-        key != "retry.enabled" &&
-        key != "cacheWarming" &&
-        !key.startsWith("app.")
-    ) {
-        syncEngineSetting(key)
+    if (!syncedViaDirectRpc && !key.startsWith("app.")) {
+        syncEngineSetting(key, forceReload = inProject || isCleared)
     }
 }
 
-private fun PiSessionViewModel.syncEngineSetting(key: String? = null) {
+private fun PiSessionViewModel.syncEngineSetting(key: String? = null, forceReload: Boolean = false) {
     val c = session?.commands ?: return
-    val sdkCall = key?.let { sdkSetterFor(it) }
+    val sdkCall = if (forceReload) null else key?.let { sdkSetterFor(it) }
     viewModelScope.launch {
         if (sdkCall != null) {
             val (method, params) = sdkCall
@@ -210,6 +224,7 @@ private fun PiSessionViewModel.syncEngineSetting(key: String? = null) {
             }
         }
         runCatching { c.settingsReload() }
+        invalidateSettingsCache()
     }
 }
 

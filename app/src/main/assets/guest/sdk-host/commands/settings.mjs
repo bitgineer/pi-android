@@ -52,24 +52,24 @@ export function register(reg, { controller, hub }) {
     if (method === "setHttpIdleTimeoutMs") await controller.applyHttpSettings?.();
     if (method === "setDefaultProjectTrust") await controller.reconcileProjectTrust?.();
     // 与 Pi 官方 `interactive-mode.js` / `settings-selector.js` 一致：同步运行中会话与 Agent 的实时状态。
+    // 注意：sm[method] 已经落盘，同步到 session/agent 时只改内存态，绝不再二次回写 settings.json。
     const session = controller.session;
     let stateMutated = false;
     if (session) {
       try {
-        if (method === "setSteeringMode" && typeof params[0] === "string") {
-          session.setSteeringMode?.(params[0]);
+        if (method === "setSteeringMode" && typeof params[0] === "string" && session.agent) {
+          session.agent.steeringMode = params[0];
           stateMutated = true;
-        } else if (method === "setFollowUpMode" && typeof params[0] === "string") {
-          session.setFollowUpMode?.(params[0]);
+        } else if (method === "setFollowUpMode" && typeof params[0] === "string" && session.agent) {
+          session.agent.followUpMode = params[0];
           stateMutated = true;
         } else if (method === "setCompactionEnabled" && typeof params[0] === "boolean") {
-          session.setAutoCompactionEnabled?.(params[0]);
           stateMutated = true;
         } else if (method === "setRetryEnabled" && typeof params[0] === "boolean") {
-          session.setAutoRetryEnabled?.(params[0]);
           stateMutated = true;
         } else if (method === "setCacheWarmingMode" && typeof params[0] === "string") {
-          session.setCacheWarmingMode?.(params[0]);
+          session._cacheWarmer?.onModeChanged?.();
+          stateMutated = true;
         } else if (method === "setTransport" && typeof params[0] === "string" && session.agent) {
           session.agent.transport = params[0];
         } else if (method === "setThinkingBudgets" && session.agent) {
@@ -88,7 +88,7 @@ export function register(reg, { controller, hub }) {
               ? (typeof params[2] === "string" ? params[2] : (typeof params[1] === "string" && !modelIdArg ? params[1] : null))
               : null;
             const nextLevel = levelArg ?? (sm.getDefaultThinkingLevel?.() ?? "medium");
-            session.setThinkingLevel?.(nextLevel);
+            session.setThinkingLevel?.(nextLevel, { persist: false });
             stateMutated = true;
           }
         } else if (method === "setEnabledModels" && typeof session.setScopedModels === "function") {
@@ -110,7 +110,8 @@ export function register(reg, { controller, hub }) {
     return view(sm);
   });
 
-  // 外部改了 settings.json（或无直接 setter 的嵌套键落盘后）让会话重读，并同步运行中会话/Agent/项目信任态。
+  // 外部改了 settings.json（或项目层 `.pi/settings.json` / 嵌套键落盘后）让会话重读，
+  // 仅同步内存态，绝不反向调用会污染全局 `globalSettings` 的 setter（修复项目覆盖串写全局 Bug）。
   reg.add("settings.reload", async () => {
     const sm = manager();
     const prevWarming = sm.getCacheWarmingMode?.();
@@ -121,25 +122,31 @@ export function register(reg, { controller, hub }) {
     const session = controller.session;
     if (session) {
       try {
-        const steering = sm.getSteeringMode?.();
-        if (steering) session.setSteeringMode?.(steering);
-        const followUp = sm.getFollowUpMode?.();
-        if (followUp) session.setFollowUpMode?.(followUp);
-        const compactionEnabled = sm.getCompactionEnabled?.();
-        if (typeof compactionEnabled === "boolean") session.setAutoCompactionEnabled?.(compactionEnabled);
-        const retryEnabled = sm.getRetryEnabled?.();
-        if (typeof retryEnabled === "boolean") session.setAutoRetryEnabled?.(retryEnabled);
+        if (session.agent) {
+          const steering = sm.getSteeringMode?.();
+          if (steering) session.agent.steeringMode = steering;
+          const followUp = sm.getFollowUpMode?.();
+          if (followUp) session.agent.followUpMode = followUp;
+          const transport = sm.getTransport?.();
+          if (transport) session.agent.transport = transport;
+          const budgets = sm.getThinkingBudgets?.();
+          if (budgets !== undefined) session.agent.thinkingBudgets = budgets;
+          const pr = sm.getProviderRetrySettings?.();
+          if (pr && typeof pr.maxRetryDelayMs === "number") {
+            session.agent.maxRetryDelayMs = pr.maxRetryDelayMs;
+          }
+        }
         const nextWarming = sm.getCacheWarmingMode?.();
         if (nextWarming && nextWarming !== prevWarming) {
-          session.setCacheWarmingMode?.(nextWarming);
+          session._cacheWarmer?.onModeChanged?.();
         }
         const cur = session.model;
         if (cur) {
           const override = sm.getModelThinkingLevel?.(cur.provider, cur.id);
           if (typeof override === "string") {
-            session.setThinkingLevel?.(override);
+            session.setThinkingLevel?.(override, { persist: false });
           } else if (prevOverride !== undefined) {
-            session.setThinkingLevel?.(sm.getDefaultThinkingLevel?.() ?? "medium");
+            session.setThinkingLevel?.(sm.getDefaultThinkingLevel?.() ?? "medium", { persist: false });
           }
         }
         if (typeof session.setScopedModels === "function") {
@@ -154,20 +161,6 @@ export function register(reg, { controller, hub }) {
         }
       } catch {
         // ignore if session not ready
-      }
-      if (session.agent) {
-        try {
-          const transport = sm.getTransport?.();
-          if (transport) session.agent.transport = transport;
-          const budgets = sm.getThinkingBudgets?.();
-          if (budgets !== undefined) session.agent.thinkingBudgets = budgets;
-          const pr = sm.getProviderRetrySettings?.();
-          if (pr && typeof pr.maxRetryDelayMs === "number") {
-            session.agent.maxRetryDelayMs = pr.maxRetryDelayMs;
-          }
-        } catch {
-          // ignore if agent shape differs
-        }
       }
       controller.pushState?.("settings.reload");
     }

@@ -115,6 +115,11 @@ class SessionLibrary(
         )
     }
 
+    /** 通知宿主中止正在进行的 `session.list` 磁盘扫描（关闭抽屉或被新查询覆盖时）。 */
+    suspend fun cancelList() {
+        runCatching { commands()?.call("session.list.cancel") }
+    }
+
     fun parseProgress(data: JsonElement?): SessionLoadProgress? {
         val o = data as? JsonObject ?: return null
         val scope = SessionScope.entries.firstOrNull { it.wire == str(o, "scope") } ?: return null

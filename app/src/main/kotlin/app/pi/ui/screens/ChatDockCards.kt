@@ -95,6 +95,17 @@ internal fun ChatDockStatusAndWidgets(
             )
         }
         androidx.compose.animation.AnimatedVisibility(
+            visible = state.bugReportRunning,
+            enter = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(170)) + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(150)),
+            exit = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(140)) + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)),
+        ) {
+            StatusActionRow(
+                text = tr("正在生成问题报告…", "Generating bug report…"),
+                actionLabel = tr("取消", "Cancel"),
+                onAction = { session.cancelBugReport() },
+            )
+        }
+        androidx.compose.animation.AnimatedVisibility(
             visible = state.queueSteering > 0 || state.queueFollowUp > 0,
             enter = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(170)) + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(150)),
             exit = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(140)) + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)),

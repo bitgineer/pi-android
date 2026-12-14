@@ -79,7 +79,6 @@ fun SettingsHome(
     onOpenMcp: (() -> Unit)? = null,
     onOpenUpdate: (() -> Unit)? = null,
     updateOutcome: AppUpdater.CheckOutcome? = null,
-    onOpenTerminal: (() -> Unit)? = null,
     onOpenDeviceCapabilities: (() -> Unit)? = null,
     onOpenLicenses: (() -> Unit)? = null,
 ) {
@@ -323,17 +322,6 @@ fun SettingsHome(
                                     } else {
                                         null
                                     },
-                                )
-                            }
-                        }
-                        if (onOpenTerminal != null) {
-                            item(key = "sys:terminal", contentPadding = PaddingValues(0.dp)) {
-                                PiSettingsEntryRow(
-                                    title = tr("内置终端", "Built-in Terminal"),
-                                    supporting = tr("打开内置原生多标签 Linux 终端（后台常驻）", "Open built-in native multi-tab Linux terminal"),
-                                    onClick = onOpenTerminal,
-                                    leadingIcon = PiIcons.Terminal,
-                                    leadingTint = palette.accent,
                                 )
                             }
                         }

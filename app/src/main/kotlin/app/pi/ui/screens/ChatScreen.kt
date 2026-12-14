@@ -1219,6 +1219,14 @@ internal fun ChatBody(
             // `/export <path>`: pi picks the writer from the extension
             // (`interactive-mode.ts:6062-6066`), and so does the ViewModel.
             ChatAction.ExportSession -> session.exportSession(args.takeIf { it.isNotBlank() })
+            ChatAction.ShareSession -> session.shareSession(args.takeIf { it.isNotBlank() }) { exported ->
+                exportScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        app.pi.ui.chat.SessionExportDelivery.share(context, exported)
+                    }
+                    session.notifyUser(result.sentence, warning = result.warning)
+                }
+            }
             ChatAction.CopyLastAssistant -> copyLastAssistant(session, context)
             // `/name <名字>` renames outright, exactly as pi does
             // (`interactive-mode.ts:6193-6207`); the dialog is for the bare `/name`,

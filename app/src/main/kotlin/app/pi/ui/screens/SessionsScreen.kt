@@ -201,6 +201,9 @@ fun SessionsScreen(
 
     // 读一次、之后秒开：依赖 VM 后台常驻列表与静默刷新。
     LaunchedEffect(Unit) { session.ensureSessionList() }
+    androidx.compose.runtime.DisposableEffect(session) {
+        onDispose { session.cancelSessionListLoad() }
+    }
     LaunchedEffect(view, sessionSlice.sessionFile) {
         if (view == SessionsView.Tree) session.refreshTree()
     }

@@ -304,22 +304,49 @@ internal fun PiSessionViewModel.hideEntryFromContextImpl(entryId: String) {
         engine.commands.hideFromContext(entryId)
         refreshTree()
         refreshStats()
+        pushNotice(tr("已从模型上下文隐藏，后续对话不再发送此消息。", "Hidden from model context for subsequent turns."), Notice.Tone.Info)
     }
 }
 
 /**
  * `/bug`：让当前模型描述「这个会话哪里不对」，成文后交给 [deliver]（界面负责复制到剪贴板）。
- * 宿主的 `session.bugReport` 要等一轮模型调用，所以先说一声在生成；失败如实说。
+ * 宿主的 `session.bugReport` 要等一轮模型调用，期间在聊天页显示可取消状态条；失败如实说。
  */
 internal fun PiSessionViewModel.generateBugReportImpl(hint: String?, deliver: (String) -> Unit) {
     val adv = advanced() ?: return pushNotice(tr("引擎未就绪：pi 现在不在运行，没有生成问题报告。", "Engine not ready: bug report not generated."), Notice.Tone.Warning)
+    if (_state.value.bugReportRunning) {
+        pushNotice(tr("问题报告已在生成中。", "Bug report is already generating."), Notice.Tone.Info)
+        return
+    }
+    _state.update { s -> s.copy(bugReportRunning = true) }
     pushNotice(tr("正在生成问题报告，要等模型回一轮…", "Generating bug report…"), Notice.Tone.Info)
     viewModelScope.launch {
-        runCatching { adv.bugReport(hint) }
-            .onSuccess { text ->
-                if (text.isBlank()) pushNotice(tr("模型没有给出报告内容。", "Model returned an empty report."), Notice.Tone.Warning) else deliver(text)
-            }
-            .onFailure { pushNotice(tr("生成问题报告失败：${it.message ?: it::class.simpleName}", "Bug report failed: ${it.message ?: it::class.simpleName}"), Notice.Tone.Warning) }
+        try {
+            runCatching { adv.bugReport(hint) }
+                .onSuccess { text ->
+                    if (text.isBlank()) pushNotice(tr("模型没有给出报告内容。", "Model returned an empty report."), Notice.Tone.Warning) else deliver(text)
+                }
+                .onFailure { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("abort", ignoreCase = true) || msg.contains("cancel", ignoreCase = true) || msg.contains("取消")) {
+                        pushNotice(tr("已取消生成问题报告。", "Bug report generation cancelled."), Notice.Tone.Info)
+                    } else {
+                        pushNotice(tr("生成问题报告失败：${msg.ifBlank { err::class.simpleName }}", "Bug report failed: ${msg.ifBlank { err::class.simpleName }}"), Notice.Tone.Warning)
+                    }
+                }
+        } finally {
+            _state.update { s -> if (s.bugReportRunning) s.copy(bugReportRunning = false) else s }
+        }
+    }
+}
+
+/** 取消正在生成的 `/bug` 问题报告（宿主 `session.bugReportCancel`）。 */
+internal fun PiSessionViewModel.cancelBugReportImpl() {
+    val adv = advanced()
+    _state.update { s -> if (s.bugReportRunning) s.copy(bugReportRunning = false) else s }
+    if (adv == null) return
+    viewModelScope.launch {
+        runCatching { adv.cancelBugReport() }
     }
 }
 
@@ -696,6 +723,7 @@ internal fun PiSessionViewModel.replaceEntryInContextImpl(entryId: String, text:
         engine.commands.replaceInContext(entryId, text)
         refreshTree()
         refreshStats()
+        pushNotice(tr("已更新发给模型的上下文版本，原始记录已保留。", "Updated model context version; original message preserved."), Notice.Tone.Info)
     }
 }
 

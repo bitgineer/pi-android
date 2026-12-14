@@ -98,6 +98,8 @@ fun ModelsScreen(
     onLoadAvailableModels: () -> Unit = {},
     initialProviderQuery: String? = null,
     initialOpenScoped: Boolean = false,
+    runtimeDiagnostics: List<app.pi.ui.RuntimeDiagnostic> = emptyList(),
+    onDismissRuntimeDiagnostics: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val isZh = PiLocale.isZh
@@ -349,7 +351,50 @@ fun ModelsScreen(
                 }
             }
 
-            val cardBaseIndex = (if (notice != null) 1 else 0) + (if (refresh != null) 1 else 0)
+            if (runtimeDiagnostics.isNotEmpty()) {
+                item(key = "runtime-diagnostics", contentType = "banner") {
+                    val palette = PiTheme.palette
+                    val hasError = runtimeDiagnostics.any { it.type.equals("error", ignoreCase = true) }
+                    val mentionsModelsJson = runtimeDiagnostics.any {
+                        it.message.contains("models.json", ignoreCase = true) ||
+                            it.path?.contains("models.json", ignoreCase = true) == true
+                    }
+                    val shown = runtimeDiagnostics.take(4)
+                    val overflow = (runtimeDiagnostics.size - shown.size).coerceAtLeast(0)
+                    val body = buildString {
+                        shown.forEachIndexed { i, diag ->
+                            if (i > 0) append('\n')
+                            append("• ")
+                            append(diag.message)
+                        }
+                        if (overflow > 0) {
+                            append('\n')
+                            append(tr("另有 $overflow 条诊断提示", "And $overflow more diagnostic(s)"))
+                        }
+                    }
+                    FormBanner(
+                        title = if (hasError) {
+                            tr("模型运行时诊断错误", "Model Runtime Errors")
+                        } else {
+                            tr("模型运行时诊断提示", "Model Runtime Diagnostics")
+                        },
+                        text = body,
+                        tone = if (hasError) palette.error else palette.warning,
+                        icon = PiIcons.Warning,
+                        actionLabel = if (mentionsModelsJson) tr("编辑 models.json", "Edit models.json") else null,
+                        onAction = if (mentionsModelsJson) ({ modelsJsonOpen = true }) else null,
+                        onDismiss = onDismissRuntimeDiagnostics,
+                        modifier = Modifier
+                            .piStagger(index = 2, key = "runtime-diagnostics", played = played)
+                            .padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
+                }
+            }
+
+            val cardBaseIndex =
+                (if (notice != null) 1 else 0) +
+                (if (refresh != null) 1 else 0) +
+                (if (runtimeDiagnostics.isNotEmpty()) 1 else 0)
 
             // ---- 1. 当前模型与即时思考等级 ----
             item(key = "current", contentType = "current_model") {

@@ -69,6 +69,14 @@ data class RuntimeSwitchState(
     val targetSystem: app.pi.runtime.termux.GuestSystem? = null,
 )
 
+/** Pi 1.7.0+ `runtime.diagnostics` 持久诊断条目（models.json 报错、资源/模型解析告警等）。 */
+@Immutable
+data class RuntimeDiagnostic(
+    val type: String,
+    val message: String,
+    val path: String? = null,
+)
+
 /**
  * Which workspace the engine is in, and the one signal the composer needs about a
  * switch.

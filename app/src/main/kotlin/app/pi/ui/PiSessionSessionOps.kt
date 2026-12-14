@@ -1044,7 +1044,10 @@ internal fun PiSessionViewModel.renameSessionFromListImpl(summary: SessionSummar
  * 确认只说文件、不说路径：落点是 App 私有目录，能打印的路径用户都打不开 —— 那份导出因此以
  * **交付句柄**收尾（[ExportedSession]）。一份都没写出来时说没写出来。
  */
-internal fun PiSessionViewModel.exportSessionImpl(fileName: String? = null) {
+internal fun PiSessionViewModel.exportSessionImpl(
+    fileName: String? = null,
+    onExported: ((ExportedSession) -> Unit)? = null,
+) {
     val raw = fileName?.trim()?.takeIf { it.isNotEmpty() }
     val name = raw?.let { sanitizeExportFileName(it) }
     if (raw != null && name == null) {
@@ -1055,9 +1058,9 @@ internal fun PiSessionViewModel.exportSessionImpl(fileName: String? = null) {
         return
     }
     when {
-        name != null && SessionExportNaming.isJsonl(name) -> exportJsonlOnly(name)
-        name != null -> exportHtmlOnly(name)
-        else -> exportHtmlOnly(SessionExportNaming.defaultHtmlName(_state.value.meta.sessionFile, System.currentTimeMillis()))
+        name != null && SessionExportNaming.isJsonl(name) -> exportJsonlOnly(name, onExported)
+        name != null -> exportHtmlOnly(name, onExported)
+        else -> exportHtmlOnly(SessionExportNaming.defaultHtmlName(_state.value.meta.sessionFile, System.currentTimeMillis()), onExported)
     }
 }
 
@@ -1072,22 +1075,28 @@ private fun PiSessionViewModel.sanitizeExportFileName(raw: String): String? {
 }
 
 /** `/export <path>` 的 HTML 分支（pi 的分派）。 */
-private fun PiSessionViewModel.exportHtmlOnly(htmlName: String) {
+private fun PiSessionViewModel.exportHtmlOnly(
+    htmlName: String,
+    onExported: ((ExportedSession) -> Unit)? = null,
+) {
     val activeTheme = _theme.value.name.takeIf { it.isNotBlank() }
     call(tr("导出会话", "Export session")) { api ->
         api.exportHtml("${guestWorkspace()}/$htmlName", themeName = activeTheme)
-        publish(listOfNotNull(exportedHtml(htmlName)))
+        publish(listOfNotNull(exportedHtml(htmlName)), onExported)
     }
 }
 
 /** `/export <名字>.jsonl`：直接调用官方 SDK `session.exportToJsonl()` 写出 JSONL。 */
-private fun PiSessionViewModel.exportJsonlOnly(jsonlName: String) {
+private fun PiSessionViewModel.exportJsonlOnly(
+    jsonlName: String,
+    onExported: ((ExportedSession) -> Unit)? = null,
+) {
     call(tr("导出会话", "Export session")) { api ->
         api.exportJsonl("${guestWorkspace()}/$jsonlName")
         val exported = File(defaultWorkspace(), jsonlName).takeIf { it.isFile }?.let {
             ExportedFile(jsonlName, SessionExportNaming.mimeTypeFor(jsonlName), it.absolutePath)
         } ?: exportedSessionFile(jsonlName)
-        publish(listOfNotNull(exported))
+        publish(listOfNotNull(exported), onExported)
     }
 }
 
@@ -1098,12 +1107,20 @@ private fun PiSessionViewModel.exportedHtml(htmlName: String): ExportedFile? =
     }
 
 /** 登记这一次导出，并说清哪一份能导回来。 */
-internal fun PiSessionViewModel.publish(files: List<ExportedFile>) {
+internal fun PiSessionViewModel.publish(
+    files: List<ExportedFile>,
+    onExported: ((ExportedSession) -> Unit)? = null,
+) {
     if (files.isEmpty()) {
         pushNotice(tr("导出没有写出文件，请重试。", "Export wrote no file; please try again."), Notice.Tone.Warning)
         return
     }
-    _state.update { s -> s.copy(exported = ExportedSession(files)) }
+    val sessionExport = ExportedSession(files)
+    _state.update { s -> s.copy(exported = sessionExport) }
+    if (onExported != null) {
+        onExported(sessionExport)
+        return
+    }
     val withSessionFile = files.any { it.name.endsWith(SessionExportNaming.JSONL_SUFFIX, ignoreCase = true) }
     pushNotice(
         if (withSessionFile) tr("会话已导出：`.jsonl` 那份是会话文件本身，可以导回来。", "Session exported: the .jsonl file can be re-imported later.") else tr("会话已导出。", "Session exported."),
