@@ -905,7 +905,6 @@ private fun parseThemePair(raw: String): Pair<String, String>? {
 }
 
 @Composable
-@Composable
 private fun UiScaleControlRow() {
     val context = LocalContext.current
     val palette = PiTheme.palette
@@ -935,7 +934,7 @@ private fun UiScaleControlRow() {
             ) {
                 Text(
                     text = tr("界面缩放", "UI Scale"),
-                    style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                     color = palette.text,
                 )
                 Text(
@@ -1020,6 +1019,7 @@ private fun UiScaleControlRow() {
     }
 }
 
+@Composable
 private fun AppearanceSectionHeader(title: String) {
     Text(
         text = title,
