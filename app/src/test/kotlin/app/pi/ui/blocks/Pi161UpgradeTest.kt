@@ -70,7 +70,7 @@ class Pi161UpgradeTest {
             toolCallId = "t1",
             toolName = "android_shizuku",
             status = app.pi.protocol.ToolStatus.Success,
-            elapsedMs = 450L,
+            durationMs = 450L,
             exitCode = 0,
         )
         val okReading = toolHeaderReading(base, ToolState.Success)!!
