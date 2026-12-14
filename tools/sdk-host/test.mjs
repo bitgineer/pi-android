@@ -2054,7 +2054,7 @@ try {
       const firstUserText = JSON.stringify(msgsAfter.data?.messages?.[0]?.content ?? "");
       const appendedEvt = h.frames
         .slice(beforeEditLen)
-        .find((f) => f.t === "evt" && f.name === "agent" && f.data?.event?.type === "entry_appended" && f.data?.event?.entry?.type === "context_edit");
+        .find((f) => f.t === "evt" && f.name === "agent" && f.data?.type === "entry_appended" && f.data?.entry?.type === "context_edit");
       expect(
         "session.contextEdit 立即同步内存消息并广播 entry_appended",
         sw.ok && ce.ok && firstUserText.includes("REDACTED_BY_EDIT") && !firstUserText.includes("ORIGINAL_SECRET_TEXT") && !!appendedEvt,

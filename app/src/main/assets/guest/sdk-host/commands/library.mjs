@@ -136,7 +136,7 @@ export function register(reg, { controller, hub }) {
       if (typeof s._emit === "function") {
         s._emit({ type: "entry_appended", entry });
       } else {
-        hub.emit("agent", { event: { type: "entry_appended", entry } });
+        hub.emit("agent", { type: "entry_appended", entry });
       }
     }
     return withState(controller, { id });
