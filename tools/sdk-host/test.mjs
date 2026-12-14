@@ -2044,7 +2044,7 @@ try {
           JSON.stringify({ type: "message", id: "ce-a1", parentId: "ce-u1", timestamp: tsCtx, message: { role: "assistant", content: [{ type: "text", text: "ack" }], timestamp: 1700000011000 } }),
         ].join("\n") + "\n",
       );
-      const sw = await h.call("session.switch", { path: ctxFixture });
+      const sw = await bounce("session.switch", { sessionPath: ctxFixture });
       const beforeEditLen = h.frames.length;
       const ce = await h.call("session.contextEdit", {
         targetId: "ce-u1",
@@ -2060,7 +2060,7 @@ try {
         sw.ok && ce.ok && firstUserText.includes("REDACTED_BY_EDIT") && !firstUserText.includes("ORIGINAL_SECRET_TEXT") && !!appendedEvt,
         JSON.stringify({ swOk: sw.ok, ceOk: ce.ok, firstUserText, appendedEvt: !!appendedEvt }),
       );
-      await h.call("session.new");
+      await bounce("session.new", {});
       await h.call("session.delete", { path: ctxFixture });
     }
 
