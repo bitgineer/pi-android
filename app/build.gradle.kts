@@ -38,8 +38,8 @@ android {
         applicationId = "app.pi"
         minSdk = 26
         targetSdk = piTargetSdk
-        versionCode = 20
-        versionName = "0.4.1"
+        versionCode = 21
+        versionName = "0.4.2"
 
         // The bundled runtime is aarch64-only: proot loader, glibc rootfs, Node.
         // One ABI, no `splits`: the APK carries hundreds of prebuilt binaries and
