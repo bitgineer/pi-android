@@ -22,7 +22,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Client-side Shizuku manager & UserService bridge.
@@ -275,8 +274,7 @@ object DeviceShizuku {
                     cancelRemote(execId)
                     return@execute
                 }
-                job.updateProgress(10, "running")
-                val totalStreamed = AtomicLong(0L)
+                job.updateProgress(0, "running")
                 val result = invokeExecStream(
                     service = service,
                     execId = execId,
@@ -286,11 +284,9 @@ object DeviceShizuku {
                     env = env,
                     timeoutMs = effectiveTimeoutMs,
                     maxOutputBytes = effectiveMaxBytes,
-                    onBytesStreamed = { delta ->
-                        val bytes = totalStreamed.addAndGet(delta.toLong())
-                        val kb = (bytes / 1024L).coerceAtLeast(1L)
-                        val pct = (10 + ((bytes * 80L) / effectiveMaxBytes.coerceAtLeast(1)).toInt()).coerceIn(10, 92)
-                        job.updateProgress(pct, "running (${kb} KiB)")
+                    onBytesStreamed = { _ ->
+                        // Keep job.updatedAtMs fresh as a stall-detector heartbeat without emitting fake percentage progress.
+                        job.updateProgress(0, "running")
                     },
                 )
                 if (job.isCancelled || result.optBoolean("cancelled", false)) {

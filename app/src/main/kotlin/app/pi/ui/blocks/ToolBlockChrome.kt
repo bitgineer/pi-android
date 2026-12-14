@@ -482,10 +482,9 @@ internal fun toolHeaderReading(
             }
         }
     }
-    // 退出码只有**调用结束后**才存在；而 `shellExitCode` 是从当前输出尾巴里正则刮出来的，
-    // 所以还在跑的命令只要屏幕上恰好出现那句话（`cat old.log`、嵌套调用…）就会提前显示。
-    // HEAD 的 `shellFooter` 本来就有这道守卫。
-    if (state != ToolState.Running) exitCode?.let { parts += tr("退出码 $it", "exit $it") }
+    // 退出码只有**调用结束后且非 0**才显示：成功（0）已由卡片绿色状态点表达，避免每张卡片都重复打印「退出码 0」。
+    // 而 `shellExitCode` 是从当前输出尾巴里正则刮出来的，运行中也不得提前显示。
+    if (state != ToolState.Running) exitCode?.takeIf { it != 0 }?.let { parts += tr("退出码 $it", "exit $it") }
     if (count > 0) parts += "$count $unit"
     extra?.let { parts += it }
     return if (parts.isEmpty()) null else parts.joinToString(" · ")

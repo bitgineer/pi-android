@@ -844,11 +844,12 @@ export default async function (pi: ExtensionAPI) {
 		},
 		renderResult(result, opts, theme) {
 			const d = (result.details ?? {}) as Record<string, unknown>;
-			let summary = theme.fg("muted", typeof d.stage === "string" ? `${d.stage} ${d.progress ?? 0}%` : "ok");
+			let summary = theme.fg("muted", d.status === "running" ? "running" : "ok");
 			if (typeof d.exitCode === "number") {
 				const tone = d.exitCode === 0 ? "success" : "error";
 				const dur = typeof d.durationMs === "number" ? ` (${d.durationMs}ms)` : "";
-				summary = theme.fg(tone, `exit=${d.exitCode} uid=${d.uid ?? "?"}${dur}`);
+				const head = d.exitCode === 0 ? `uid=${d.uid ?? "?"}` : `exit=${d.exitCode} uid=${d.uid ?? "?"}`;
+				summary = theme.fg(tone, `${head}${dur}`);
 			} else if (Array.isArray(d.packages)) {
 				summary = theme.fg("muted", `${d.packages.length} package(s)`);
 			} else if (typeof d.key === "string") {
@@ -856,7 +857,7 @@ export default async function (pi: ExtensionAPI) {
 			}
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
-		async execute(_toolCallId, params: Static<typeof ShizukuParams>, signal, onUpdate, ctx) {
+		async execute(_toolCallId, params: Static<typeof ShizukuParams>, signal) {
 			const action = params.action ?? "exec";
 			if (action === "status") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/status", {}, signal, 10_000);
@@ -878,23 +879,12 @@ export default async function (pi: ExtensionAPI) {
 				params.async || (params.timeoutMs ?? 30_000) > 30_000 ? 30_000 : reqTimeout,
 			);
 			if (typeof res.jobId === "string" && typeof res.status === "string") {
-				try {
-					const done = await waitForJob(res.jobId, {
-						signal,
-						maxWaitMs: Math.max(60_000, (params.timeoutMs ?? 300_000) + 30_000),
-						onProgress: (st) => {
-							ctx?.ui?.setStatus("android_media", `Shizuku (${st.stage}): ${st.progress}%`);
-							onUpdate?.({
-								content: [{ type: "text", text: `Shizuku (${st.stage}): ${st.progress}%` }],
-								details: st as unknown as Record<string, unknown>,
-							});
-						},
-					});
-					const payload = done.output ?? (done as unknown as Record<string, unknown>);
-					return buildResultWithImages(payload, []);
-				} finally {
-					ctx?.ui?.setStatus("android_media", undefined);
-				}
+				const done = await waitForJob(res.jobId, {
+					signal,
+					maxWaitMs: Math.max(60_000, (params.timeoutMs ?? 300_000) + 30_000),
+				});
+				const payload = done.output ?? (done as unknown as Record<string, unknown>);
+				return buildResultWithImages(payload, []);
 			}
 			return buildResultWithImages(res, []);
 		},

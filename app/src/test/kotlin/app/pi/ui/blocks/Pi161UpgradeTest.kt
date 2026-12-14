@@ -61,4 +61,36 @@ class Pi161UpgradeTest {
         assertEquals(ExtensionDialogMethod.Select, dialog.method)
         assertEquals("permission", dialog.blockedKind)
     }
+
+    @Test
+    fun `toolHeaderReading hides exit code 0 and shows non-zero exit codes when finished`() {
+        val base = app.pi.protocol.ToolCall(
+            key = "k1",
+            ts = 1000L,
+            toolCallId = "t1",
+            toolName = "android_shizuku",
+            status = app.pi.protocol.ToolStatus.Success,
+            elapsedMs = 450L,
+            exitCode = 0,
+        )
+        val okReading = toolHeaderReading(base, ToolState.Success)!!
+        assertTrue(
+            "Expected duration without exit 0, got: $okReading",
+            !okReading.contains("退出码") && !okReading.contains("exit", ignoreCase = true),
+        )
+
+        val failed = base.copy(status = app.pi.protocol.ToolStatus.Error, exitCode = 2)
+        val failReading = toolHeaderReading(failed, ToolState.Failed)!!
+        assertTrue(
+            "Expected non-zero exit code, got: $failReading",
+            failReading.contains("退出码 2") || failReading.contains("exit 2"),
+        )
+
+        val running = base.copy(status = app.pi.protocol.ToolStatus.Pending, exitCode = 2)
+        val runReading = toolHeaderReading(running, ToolState.Running)!!
+        assertTrue(
+            "Running card must not show exit code, got: $runReading",
+            !runReading.contains("退出码") && !runReading.contains("exit", ignoreCase = true),
+        )
+    }
 }

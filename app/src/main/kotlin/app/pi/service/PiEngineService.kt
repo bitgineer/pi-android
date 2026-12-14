@@ -154,6 +154,17 @@ class PiEngineService : Service() {
         if (mediaJob != null) {
             val title = formatMediaKindTitle(mediaJob.kind)
             val stageLabel = formatMediaStageLabel(mediaJob.stage, mediaJob.kind)
+            if (mediaJob.kind == "shizuku_exec") {
+                return RenderedNotif(
+                    key = "media:${mediaJob.primaryJobId}|$title|$stageLabel",
+                    title = title,
+                    text = stageLabel,
+                    progress = 0,
+                    indeterminate = false,
+                    showProgress = false,
+                    urgentTransition = true,
+                )
+            }
             val progress = mediaJob.progress.coerceIn(0, 100)
             val indeterminate = progress <= 0 && (mediaJob.stage == "queued" || mediaJob.stage == "preparing")
             val text = if (mediaJob.activeCount > 1) {
