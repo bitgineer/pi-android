@@ -67,6 +67,7 @@ import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.components.ConfigurePiDialogWindow
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import app.pi.ui.theme.contrastOn
 import app.pi.ui.components.rememberPiClipboard
 
@@ -361,234 +362,236 @@ internal fun MessageTextSelectDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        ConfigurePiDialogWindow(isDark = isDark)
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
+        ProvidePiUiScale {
+            ConfigurePiDialogWindow(isDark = isDark)
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = MaterialTheme.colorScheme.background,
             ) {
-                PiTopBar(
-                    title = tr("选择复制", "Select & copy"),
-                    subtitle = role.title,
-                    onBack = onDismiss,
-                    navigationIcon = PiIcons.Close,
-                    navigationContentDescription = tr("关闭", "Close"),
-                    scrolled = true,
-                    actions = if (hasMarkdown) {
-                        {
-                            val chipShape = RoundedCornerShape(999.dp)
-                            val activeBg = if (plainMode) palette.accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh
-                            val activeFg = if (plainMode) palette.accent else palette.muted
-                            Text(
-                                text = if (plainMode) tr("纯文本", "Plain") else tr("原文", "Raw"),
-                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
-                                color = activeFg,
-                                modifier = Modifier
-                                    .padding(end = 6.dp)
-                                    .piInteractiveSurface(
-                                        depth = if (plainMode) PiDepth.Raised else PiDepth.Flat,
-                                        shape = chipShape,
-                                        containerColor = activeBg,
-                                        borderColor = if (plainMode) palette.accent.copy(alpha = 0.45f) else palette.borderMuted.copy(alpha = 0.5f),
-                                        role = Role.Button,
-                                        pressedScale = PiMotion.pressScale,
-                                        haptic = PiHaptic.Tick,
-                                        onClick = { plainMode = !plainMode },
-                                    
-                                    )
-                                    .padding(horizontal = 11.dp, vertical = 6.dp),
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                )
-
-                // 模式切换条：自由划选 / 按段点选
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = PiSpacing.pageHorizontal, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    PiSeg(
-                        options = listOf(
-                            tr("自由划选", "Free select"),
-                            tr("按段点选", "Pick blocks"),
-                        ),
-                        selectedIndex = selectTab,
-                        onSelect = { selectTab = it },
-                        disabledIndices = if (blocks.isEmpty()) setOf(1) else emptySet(),
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = if (isAllSelected) tr("取消全选", "Clear") else tr("全选", "Select all"),
-                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.accent,
-                        modifier = Modifier
-                            .piClickable(
-                                role = Role.Button,
-                                pressedScale = PiMotion.pressScale,
-                                haptic = PiHaptic.Tick,
-                                onClick = {
-                                    if (selectTab == 0) {
-                                        if (isAllSelected) {
-                                            tfv = tfv.copy(selection = TextRange(0))
-                                        } else {
-                                            tfv = tfv.copy(selection = TextRange(0, displayText.length))
-                                            runCatching { freeFocusRequester.requestFocus() }
-                                        }
-                                    } else {
-                                        selectedBlockIndices = if (isAllSelected) {
-                                            emptySet()
-                                        } else {
-                                            blocks.mapTo(LinkedHashSet()) { it.index }
-                                        }
-                                    }
-                                },
-                            )
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                    )
-                }
-
-                // 主阅读 / 选区画布（全屏单层滚动，彻底告别弹层抢手势与嵌套滚动卡顿）
-                if (selectTab == 0) {
-                    val freeScroll = rememberScrollState()
-                    val selectionColors = remember(palette.accent) {
-                        TextSelectionColors(
-                            handleColor = palette.accent,
-                            backgroundColor = palette.accent.copy(alpha = 0.24f),
-                        )
-                    }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(freeScroll)
-                            .padding(horizontal = PiSpacing.pageHorizontal)
-                            .padding(top = 4.dp, bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
-                            BasicTextField(
-                                value = tfv,
-                                onValueChange = { next ->
-                                    if (next.text == displayText) {
-                                        tfv = next
-                                    }
-                                },
-                                readOnly = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(freeFocusRequester),
-                                textStyle = PiTheme.text.prose.copy(
-                                    fontFamily = PiTheme.typography.proseFontFamily(),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(Color.Transparent),
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(
-                            start = PiSpacing.pageHorizontal,
-                            end = PiSpacing.pageHorizontal,
-                            top = 2.dp,
-                            bottom = 24.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(blocks, key = { it.index }, contentType = { "select_block" }) { block ->
-                            val selected = block.index in selectedBlockIndices
-                            val blockText = if (plainMode) block.plainText else block.rawText
-                            val quickCopyText = if (block.kind == SelectableBlockKind.Code && !plainMode) {
-                                block.plainText
-                            } else {
-                                blockText
-                            }
-                            SelectableBlockCard(
-                                block = block,
-                                displayText = blockText,
-                                selected = selected,
-                                onToggle = {
-                                    selectedBlockIndices = if (selected) {
-                                        selectedBlockIndices - block.index
-                                    } else {
-                                        selectedBlockIndices + block.index
-                                    }
-                                },
-                                onQuickCopy = {
-                                    copyAndClose(quickCopyText)
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // 吸底操作栏：实时字数/段数反馈 + 引用 + 复制所选 / 复制全部
-                HorizontalDivider(
-                    thickness = PiSpacing.hairlineThin,
-                    color = palette.borderMuted.copy(alpha = 0.55f),
-                )
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(horizontal = PiSpacing.pageHorizontal, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
                 ) {
-                    val statusLine = when {
-                        selectTab == 0 && hasActiveSelection ->
-                            tr("已选 ${freeSelectedText.length} 字", "${freeSelectedText.length} chars selected")
-                        selectTab == 0 ->
-                            tr("共 ${displayText.length} 字", "${displayText.length} chars")
-                        selectedBlockIndices.isNotEmpty() ->
-                            tr(
-                                "已选 ${selectedBlockIndices.size} / ${blocks.size} 段 · ${blocksSelectedText.length} 字",
-                                "${selectedBlockIndices.size} / ${blocks.size} blocks · ${blocksSelectedText.length} chars",
-                            )
-                        else ->
-                            tr("共 ${blocks.size} 段", "${blocks.size} blocks")
-                    }
-                    Text(
-                        text = statusLine,
-                        style = PiTheme.text.meta,
-                        color = if (hasActiveSelection) palette.accent else palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    PiTopBar(
+                        title = tr("选择复制", "Select & copy"),
+                        subtitle = role.title,
+                        onBack = onDismiss,
+                        navigationIcon = PiIcons.Close,
+                        navigationContentDescription = tr("关闭", "Close"),
+                        scrolled = true,
+                        actions = if (hasMarkdown) {
+                            {
+                                val chipShape = RoundedCornerShape(999.dp)
+                                val activeBg = if (plainMode) palette.accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh
+                                val activeFg = if (plainMode) palette.accent else palette.muted
+                                Text(
+                                    text = if (plainMode) tr("纯文本", "Plain") else tr("原文", "Raw"),
+                                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                                    color = activeFg,
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .piInteractiveSurface(
+                                            depth = if (plainMode) PiDepth.Raised else PiDepth.Flat,
+                                            shape = chipShape,
+                                            containerColor = activeBg,
+                                            borderColor = if (plainMode) palette.accent.copy(alpha = 0.45f) else palette.borderMuted.copy(alpha = 0.5f),
+                                            role = Role.Button,
+                                            pressedScale = PiMotion.pressScale,
+                                            haptic = PiHaptic.Tick,
+                                            onClick = { plainMode = !plainMode },
+                                    
+                                        )
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
+
+                    // 模式切换条：自由划选 / 按段点选
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = PiSpacing.pageHorizontal, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        val effectiveContent = if (hasActiveSelection) activeSelectionText else displayText
-                        if (actions != null) {
-                            SelectDockButton(
-                                icon = PiIcons.Quote,
-                                label = if (hasActiveSelection) tr("引用所选", "Quote selected") else tr("引用全部", "Quote all"),
-                                primary = false,
-                                modifier = Modifier.weight(1f),
-                                onClick = { quoteAndClose(effectiveContent) },
+                        PiSeg(
+                            options = listOf(
+                                tr("自由划选", "Free select"),
+                                tr("按段点选", "Pick blocks"),
+                            ),
+                            selectedIndex = selectTab,
+                            onSelect = { selectTab = it },
+                            disabledIndices = if (blocks.isEmpty()) setOf(1) else emptySet(),
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            text = if (isAllSelected) tr("取消全选", "Clear") else tr("全选", "Select all"),
+                            style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.accent,
+                            modifier = Modifier
+                                .piClickable(
+                                    role = Role.Button,
+                                    pressedScale = PiMotion.pressScale,
+                                    haptic = PiHaptic.Tick,
+                                    onClick = {
+                                        if (selectTab == 0) {
+                                            if (isAllSelected) {
+                                                tfv = tfv.copy(selection = TextRange(0))
+                                            } else {
+                                                tfv = tfv.copy(selection = TextRange(0, displayText.length))
+                                                runCatching { freeFocusRequester.requestFocus() }
+                                            }
+                                        } else {
+                                            selectedBlockIndices = if (isAllSelected) {
+                                                emptySet()
+                                            } else {
+                                                blocks.mapTo(LinkedHashSet()) { it.index }
+                                            }
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+
+                    // 主阅读 / 选区画布（全屏单层滚动，彻底告别弹层抢手势与嵌套滚动卡顿）
+                    if (selectTab == 0) {
+                        val freeScroll = rememberScrollState()
+                        val selectionColors = remember(palette.accent) {
+                            TextSelectionColors(
+                                handleColor = palette.accent,
+                                backgroundColor = palette.accent.copy(alpha = 0.24f),
                             )
                         }
-                        SelectDockButton(
-                            icon = if (hasActiveSelection) PiIcons.Copy else PiIcons.SelectAll,
-                            label = if (hasActiveSelection) tr("复制所选", "Copy selected") else tr("复制全部", "Copy all"),
-                            primary = true,
-                            modifier = Modifier.weight(1.25f),
-                            onClick = { copyAndClose(effectiveContent) },
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(freeScroll)
+                                .padding(horizontal = PiSpacing.pageHorizontal)
+                                .padding(top = 4.dp, bottom = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
+                                BasicTextField(
+                                    value = tfv,
+                                    onValueChange = { next ->
+                                        if (next.text == displayText) {
+                                            tfv = next
+                                        }
+                                    },
+                                    readOnly = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(freeFocusRequester),
+                                    textStyle = PiTheme.text.prose.copy(
+                                        fontFamily = PiTheme.typography.proseFontFamily(),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                    cursorBrush = SolidColor(Color.Transparent),
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(
+                                start = PiSpacing.pageHorizontal,
+                                end = PiSpacing.pageHorizontal,
+                                top = 2.dp,
+                                bottom = 24.dp,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(blocks, key = { it.index }, contentType = { "select_block" }) { block ->
+                                val selected = block.index in selectedBlockIndices
+                                val blockText = if (plainMode) block.plainText else block.rawText
+                                val quickCopyText = if (block.kind == SelectableBlockKind.Code && !plainMode) {
+                                    block.plainText
+                                } else {
+                                    blockText
+                                }
+                                SelectableBlockCard(
+                                    block = block,
+                                    displayText = blockText,
+                                    selected = selected,
+                                    onToggle = {
+                                        selectedBlockIndices = if (selected) {
+                                            selectedBlockIndices - block.index
+                                        } else {
+                                            selectedBlockIndices + block.index
+                                        }
+                                    },
+                                    onQuickCopy = {
+                                        copyAndClose(quickCopyText)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // 吸底操作栏：实时字数/段数反馈 + 引用 + 复制所选 / 复制全部
+                    HorizontalDivider(
+                        thickness = PiSpacing.hairlineThin,
+                        color = palette.borderMuted.copy(alpha = 0.55f),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                            .padding(horizontal = PiSpacing.pageHorizontal, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val statusLine = when {
+                            selectTab == 0 && hasActiveSelection ->
+                                tr("已选 ${freeSelectedText.length} 字", "${freeSelectedText.length} chars selected")
+                            selectTab == 0 ->
+                                tr("共 ${displayText.length} 字", "${displayText.length} chars")
+                            selectedBlockIndices.isNotEmpty() ->
+                                tr(
+                                    "已选 ${selectedBlockIndices.size} / ${blocks.size} 段 · ${blocksSelectedText.length} 字",
+                                    "${selectedBlockIndices.size} / ${blocks.size} blocks · ${blocksSelectedText.length} chars",
+                                )
+                            else ->
+                                tr("共 ${blocks.size} 段", "${blocks.size} blocks")
+                        }
+                        Text(
+                            text = statusLine,
+                            style = PiTheme.text.meta,
+                            color = if (hasActiveSelection) palette.accent else palette.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val effectiveContent = if (hasActiveSelection) activeSelectionText else displayText
+                            if (actions != null) {
+                                SelectDockButton(
+                                    icon = PiIcons.Quote,
+                                    label = if (hasActiveSelection) tr("引用所选", "Quote selected") else tr("引用全部", "Quote all"),
+                                    primary = false,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { quoteAndClose(effectiveContent) },
+                                )
+                            }
+                            SelectDockButton(
+                                icon = if (hasActiveSelection) PiIcons.Copy else PiIcons.SelectAll,
+                                label = if (hasActiveSelection) tr("复制所选", "Copy selected") else tr("复制全部", "Copy all"),
+                                primary = true,
+                                modifier = Modifier.weight(1.25f),
+                                onClick = { copyAndClose(effectiveContent) },
+                            )
+                        }
                     }
                 }
             }

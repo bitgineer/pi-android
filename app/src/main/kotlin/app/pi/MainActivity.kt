@@ -16,7 +16,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -26,7 +28,12 @@ import app.pi.i18n.PiLocale
 import app.pi.ui.PiMemoryTrimmer
 import app.pi.ui.PiRoot
 import app.pi.ui.PiSessionViewModel
+import app.pi.ui.render.PiRichBlockHeightCache
+import app.pi.ui.render.RowHeightCache
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.PiUiScale
+import app.pi.ui.theme.ProvidePiBaseScaleSource
+import app.pi.ui.theme.ProvidePiUiScale
 
 class MainActivity : ComponentActivity() {
 
@@ -182,18 +189,32 @@ class MainActivity : ComponentActivity() {
             val localizedResources = remember(activeLanguage, PiLocale.isZh) {
                 PiLocale.localizedResources(this@MainActivity, activeLanguage)
             }
+            val uiScalePercent = PiUiScale.scalePercent
+            var initialScaleObserved by remember { mutableStateOf(false) }
+            LaunchedEffect(uiScalePercent) {
+                if (initialScaleObserved) {
+                    RowHeightCache.shared.clear()
+                    PiRichBlockHeightCache.clear()
+                } else {
+                    initialScaleObserved = true
+                }
+            }
 
-            CompositionLocalProvider(LocalPiResources provides localizedResources) {
-                PiTheme(
-                    dark = theme.dark,
-                    palette = theme.palette,
-                    // `app.appearance.typography` / `.lineHeight` / `.fontSize`, resolved
-                    // once in `readPrefs`. It replaced the bare `fontScaleDelta`: the same
-                    // offset is inside the profile, together with the preset's sizes, gaps,
-                    // headings and radii.
-                    typographyProfile = typographyProfile,
-                ) {
-                    PiRoot()
+            ProvidePiBaseScaleSource {
+                ProvidePiUiScale(uiScalePercent) {
+                    CompositionLocalProvider(LocalPiResources provides localizedResources) {
+                        PiTheme(
+                            dark = theme.dark,
+                            palette = theme.palette,
+                            // `app.appearance.typography` / `.lineHeight` / `.fontSize`, resolved
+                            // once in `readPrefs`. It replaced the bare `fontScaleDelta`: the same
+                            // offset is inside the profile, together with the preset's sizes, gaps,
+                            // headings and radii.
+                            typographyProfile = typographyProfile,
+                        ) {
+                            PiRoot()
+                        }
+                    }
                 }
             }
         }

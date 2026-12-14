@@ -1,6 +1,7 @@
 package app.pi.ui.settings
 
 import app.pi.i18n.tr
+import app.pi.ui.theme.PiUiScale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -143,6 +144,9 @@ internal fun PiSetting.display(element: JsonElement?): String {
         }
 
         PiRowKind.Number -> {
+            if (key == PiUiScale.SETTING_KEY) {
+                return formatSettingNumber(key, PiUiScale.scalePercent, unit)
+            }
             if (isTimeoutSettingKey(key)) {
                 val raw = element.primitiveText()?.trim()
                 if (raw != null && raw.equals("disabled", ignoreCase = true)) {

@@ -97,6 +97,7 @@ import app.pi.ui.components.ConfigurePiDialogWindow
 import app.pi.ui.screens.PiExifOrientation
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -184,15 +185,17 @@ fun PiImageViewer(
             decorFitsSystemWindows = false,
         ),
     ) {
-        // 深黑沉浸式画廊背景：始终使用浅色状态栏图标，不受亮色主题白底刺眼干扰。
-        ConfigurePiDialogWindow(isDark = true)
-        PiImageGalleryContent(
-            sources = sources,
-            initialIndex = initialIndex.coerceIn(0, sources.lastIndex),
-            onDismiss = { currentOnDismiss() },
-            onMessage = onMessage,
-            onRemoveAt = onRemoveAt,
-        )
+        ProvidePiUiScale {
+            // 深黑沉浸式画廊背景：始终使用浅色状态栏图标，不受亮色主题白底刺眼干扰。
+            ConfigurePiDialogWindow(isDark = true)
+            PiImageGalleryContent(
+                sources = sources,
+                initialIndex = initialIndex.coerceIn(0, sources.lastIndex),
+                onDismiss = { currentOnDismiss() },
+                onMessage = onMessage,
+                onRemoveAt = onRemoveAt,
+            )
+        }
     }
 }
 

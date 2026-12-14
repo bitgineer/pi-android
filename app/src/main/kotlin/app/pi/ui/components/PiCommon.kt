@@ -71,6 +71,7 @@ import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiPalette
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import java.util.Locale
 
 /**
@@ -290,45 +291,47 @@ fun PiMenu(
         onDismissRequest = { currentOnDismiss() },
         properties = PopupProperties(focusable = true),
     ) {
-        val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
-        // Start visibly above 0f and snap to 1f in finally so a focusable Popup window
-        // can never stay invisible while trapping taps or focus.
-        val enterAlpha = remember { androidx.compose.animation.core.Animatable(if (animEnabled) 0.2f else 1f) }
-        androidx.compose.runtime.LaunchedEffect(Unit) {
-            if (animEnabled) {
-                try {
-                    enterAlpha.animateTo(1f, PiMotion.snap())
-                } finally {
-                    enterAlpha.snapTo(1f)
+        ProvidePiUiScale {
+            val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+            // Start visibly above 0f and snap to 1f in finally so a focusable Popup window
+            // can never stay invisible while trapping taps or focus.
+            val enterAlpha = remember { androidx.compose.animation.core.Animatable(if (animEnabled) 0.2f else 1f) }
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                if (animEnabled) {
+                    try {
+                        enterAlpha.animateTo(1f, PiMotion.snap())
+                    } finally {
+                        enterAlpha.snapTo(1f)
+                    }
                 }
             }
-        }
-        Column(
-            modifier = modifier
-                .graphicsLayer {
-                    alpha = enterAlpha.value
-                    val scale = 0.96f + 0.04f * enterAlpha.value
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .width(if (hasAnySymbol) PI_MENU_WIDTH else 208.dp)
-                .heightIn(max = maxHeight)
-                .piSurface(
-                    depth = PiDepth.Floating,
-                    shape = menuShape,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                )
-                .verticalScroll(rememberScrollState())
-                .padding(vertical = PI_MENU_VERTICAL_PADDING),
-        ) {
-            items.forEach { item ->
-                if (item.dividerBefore) {
-                    HorizontalDivider(
-                        thickness = 0.5.dp,
-                        color = PiTheme.palette.borderMuted.copy(alpha = 0.55f),
+            Column(
+                modifier = modifier
+                    .graphicsLayer {
+                        alpha = enterAlpha.value
+                        val scale = 0.96f + 0.04f * enterAlpha.value
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .width(if (hasAnySymbol) PI_MENU_WIDTH else 208.dp)
+                    .heightIn(max = maxHeight)
+                    .piSurface(
+                        depth = PiDepth.Floating,
+                        shape = menuShape,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     )
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = PI_MENU_VERTICAL_PADDING),
+            ) {
+                items.forEach { item ->
+                    if (item.dividerBefore) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = PiTheme.palette.borderMuted.copy(alpha = 0.55f),
+                        )
+                    }
+                    PiMenuRow(item = item, showSymbolSlot = hasAnySymbol, onDismiss = onDismiss)
                 }
-                PiMenuRow(item = item, showSymbolSlot = hasAnySymbol, onDismiss = onDismiss)
             }
         }
     }

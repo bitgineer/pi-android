@@ -2,6 +2,7 @@ package app.pi.ui.settings
 
 import androidx.compose.ui.graphics.vector.ImageVector
 import app.pi.i18n.PiLocale
+import app.pi.ui.theme.PiUiScale
 import app.pi.i18n.tr
 import app.pi.ui.components.EffectiveKind
 import app.pi.ui.components.PiIcons
@@ -831,6 +832,22 @@ private fun buildSettings(zh: Boolean): List<PiSetting> {
                 "18" to "18sp",
             ),
             emptyListLabel = emptyDefault,
+        ),
+        PiSetting(
+            key = PiUiScale.SETTING_KEY,
+            title = t("界面缩放", "UI Scale"),
+            description = t(
+                "应用内全局 DPI 缩放（70%–120%）：默认 86% 对齐 480 dp 观感，100% 还原系统原生比例；仅存本机，不随双系统切换变化。",
+                "In-app DPI scale (70%–120%): defaults to 86% for a 480 dp feel, or 100% for native system scale; stored locally on device.",
+            ),
+            kind = PiRowKind.Number,
+            group = G_APPEARANCE,
+            section = t("外观", "Appearance"),
+            effective = EffectiveKind.Immediate,
+            defaultValue = num(PiUiScale.DEFAULT_PERCENT),
+            min = PiUiScale.MIN_PERCENT,
+            max = PiUiScale.MAX_PERCENT,
+            unit = "%",
         ),
         PiSetting(
             key = "app.appearance.typography",

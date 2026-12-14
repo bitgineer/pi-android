@@ -8,7 +8,6 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.graphics.Typeface
 import android.util.Log
-import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
@@ -44,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -222,12 +222,9 @@ fun TerminalPane(
                 .background(palette.background),
         ) {
             if (activeTab != null) {
-                val textSizePx = remember(fontSizeSp, context) {
-                    TypedValue.applyDimension(
-                        TypedValue.COMPLEX_UNIT_SP,
-                        fontSizeSp,
-                        context.resources.displayMetrics,
-                    ).roundToInt().coerceAtLeast(12)
+                val density = LocalDensity.current
+                val textSizePx = remember(fontSizeSp, density) {
+                    with(density) { fontSizeSp.sp.toPx() }.roundToInt().coerceAtLeast(12)
                 }
                 val bgArgb = palette.background.toArgb()
                 var lastBgArgb by remember { mutableIntStateOf(0) }

@@ -143,6 +143,7 @@ import app.pi.ui.settings.PiSettingsMetrics
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import app.pi.ui.theme.StateChip
 import app.pi.ui.theme.StateTone
 import java.io.ByteArrayInputStream
@@ -534,8 +535,10 @@ internal fun WorkspaceViewer(
                 decorFitsSystemWindows = false,
             ),
         ) {
-            ConfigurePiDialogWindow(isDark = isDark)
-            viewerContent()
+            ProvidePiUiScale {
+                ConfigurePiDialogWindow(isDark = isDark)
+                viewerContent()
+            }
         }
     }
 

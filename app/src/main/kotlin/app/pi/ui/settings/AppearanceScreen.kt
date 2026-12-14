@@ -41,7 +41,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.computedStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -51,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -84,7 +87,10 @@ import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.PiThemeEntry
 import app.pi.ui.theme.PiThemeLoader
 import app.pi.ui.theme.PiThemeScope
+import app.pi.ui.theme.LocalPiBaseScaleSource
 import app.pi.ui.theme.PiTypographyProfile
+import app.pi.ui.theme.PiUiScale
+import kotlin.math.roundToInt
 import app.pi.ui.theme.PiWenKaiFamily
 import app.pi.ui.theme.contrastOn
 import java.io.File
@@ -688,6 +694,9 @@ fun AppearanceScreen(
                                 onSelect = { writeStr("app.appearance.typography", it) },
                             )
                         }
+                        item(key = "typo:uiScale", contentPadding = PaddingValues(0.dp)) {
+                            UiScaleControlRow()
+                        }
                     }
                 }
             }
@@ -896,6 +905,121 @@ private fun parseThemePair(raw: String): Pair<String, String>? {
 }
 
 @Composable
+@Composable
+private fun UiScaleControlRow() {
+    val context = LocalContext.current
+    val palette = PiTheme.palette
+    val committedPercent = PiUiScale.scalePercent
+    var draftPercent by remember { mutableIntStateOf(committedPercent) }
+    LaunchedEffect(committedPercent) {
+        draftPercent = committedPercent
+    }
+    val baseWidthDp = LocalPiBaseScaleSource.current?.configuration?.screenWidthDp
+        ?: LocalConfiguration.current.screenWidthDp
+    val effectiveWidthDp = PiUiScale.effectiveWidthDp(baseWidthDp, draftPercent)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = tr("界面缩放", "UI Scale"),
+                    style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                    color = palette.text,
+                )
+                Text(
+                    text = tr(
+                        "等效宽 ${effectiveWidthDp}dp · 系统原生 ${baseWidthDp}dp（松手生效）",
+                        "Effective ${effectiveWidthDp}dp · Native ${baseWidthDp}dp (applies on release)",
+                    ),
+                    style = PiTheme.text.meta,
+                    color = palette.muted,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = "${draftPercent}%",
+                style = PiTheme.text.monoSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = PiFontFeatures.TABULAR,
+                ),
+                color = palette.accent,
+            )
+        }
+
+        app.pi.ui.components.PiSlider(
+            value = draftPercent.toFloat(),
+            onValueChange = { raw ->
+                draftPercent = PiUiScale.clampPercent(raw.roundToInt())
+            },
+            valueRange = PiUiScale.MIN_PERCENT.toFloat()..PiUiScale.MAX_PERCENT.toFloat(),
+            steps = PiUiScale.MAX_PERCENT - PiUiScale.MIN_PERCENT - 1,
+            onValueChangeFinished = {
+                if (draftPercent != PiUiScale.scalePercent) {
+                    PiUiScale.setScalePercent(context, draftPercent)
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            PiUiScale.PRESET_PERCENTS.forEach { preset ->
+                val selected = draftPercent == preset
+                val label = when (preset) {
+                    PiUiScale.DEFAULT_PERCENT -> tr("86% 推荐", "86% Rec")
+                    PiUiScale.NATIVE_PERCENT -> tr("100% 原生", "100% Native")
+                    else -> "${preset}%"
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (selected) palette.accent.copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) palette.accent.copy(alpha = 0.45f) else Color.Transparent,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .piClickable(haptic = PiHaptic.Tick) {
+                            draftPercent = preset
+                            PiUiScale.setScalePercent(context, preset)
+                        }
+                        .padding(vertical = 7.dp, horizontal = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = PiTheme.text.meta.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontFeatureSettings = PiFontFeatures.TABULAR,
+                        ),
+                        color = if (selected) palette.accent else palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
 private fun AppearanceSectionHeader(title: String) {
     Text(
         text = title,

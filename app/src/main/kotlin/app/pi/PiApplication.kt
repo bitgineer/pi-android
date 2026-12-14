@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.os.Build
 import app.pi.bridge.MediaJobManager
 import app.pi.i18n.PiLocale
+import app.pi.ui.theme.PiUiScale
 import app.pi.i18n.PiStrings
 import app.pi.runtime.PiCrashStore
 import app.pi.service.PiEngineService
@@ -31,6 +32,7 @@ class PiApplication : Application() {
         PiCrashStore.installUncaughtExceptionHandler(this)
         // PiLocale.init() invokes the callback once synchronously when ready.
         PiLocale.init(this) { createNotificationChannels() }
+        PiUiScale.init(this)
         MediaJobManager.setObserver { snapshot ->
             PiEngineService.reportMediaJob(this, snapshot)
         }

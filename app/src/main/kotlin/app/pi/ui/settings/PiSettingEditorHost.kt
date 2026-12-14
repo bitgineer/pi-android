@@ -1,7 +1,9 @@
 package app.pi.ui.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import app.pi.ui.theme.PiThemeEntry
+import app.pi.ui.theme.PiUiScale
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
@@ -93,19 +95,32 @@ fun PiSettingEditorSheet(
         }
 
         PiRowKind.Number -> {
-            val rawEl = store.read(setting.key)
-            val initialNum = rawEl?.intValueOrNull() ?: (rawEl as? JsonPrimitive)
-                ?.takeIf { it.isString && it.content.equals("disabled", ignoreCase = true) }
-                ?.let { 0 }
-            PiNumberEditorSheet(
-                setting = setting,
-                initial = initialNum,
-                onSet = { value ->
-                    if (value == null) store.remove(setting.key) else store.write(setting.key, JsonPrimitive(value))
-                    onWritten(setting)
-                },
-                onDismiss = onDismiss,
-            )
+            val context = LocalContext.current
+            if (setting.key == PiUiScale.SETTING_KEY) {
+                PiNumberEditorSheet(
+                    setting = setting,
+                    initial = PiUiScale.scalePercent,
+                    onSet = { value ->
+                        PiUiScale.setScalePercent(context, value ?: PiUiScale.DEFAULT_PERCENT)
+                        onWritten(setting)
+                    },
+                    onDismiss = onDismiss,
+                )
+            } else {
+                val rawEl = store.read(setting.key)
+                val initialNum = rawEl?.intValueOrNull() ?: (rawEl as? JsonPrimitive)
+                    ?.takeIf { it.isString && it.content.equals("disabled", ignoreCase = true) }
+                    ?.let { 0 }
+                PiNumberEditorSheet(
+                    setting = setting,
+                    initial = initialNum,
+                    onSet = { value ->
+                        if (value == null) store.remove(setting.key) else store.write(setting.key, JsonPrimitive(value))
+                        onWritten(setting)
+                    },
+                    onDismiss = onDismiss,
+                )
+            }
         }
 
         PiRowKind.Text -> PiTextEditorSheet(

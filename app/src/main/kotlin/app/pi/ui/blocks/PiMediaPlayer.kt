@@ -101,6 +101,7 @@ import app.pi.ui.components.PiSlider
 import app.pi.ui.components.piPressScale
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import app.pi.ui.theme.contrastOn
 import java.io.File
 import java.util.Locale
@@ -531,149 +532,151 @@ internal fun PiMediaPlayerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        ConfigurePiDialogWindow(isDark = if (darkCinema) true else PiTheme.isDark)
-        val bg = if (darkCinema) CINEMA_BG else MaterialTheme.colorScheme.surface
-        val fg = if (darkCinema) CINEMA_FG else MaterialTheme.colorScheme.onSurface
-        val muted = if (darkCinema) CINEMA_MUTED else PiTheme.palette.muted
+        ProvidePiUiScale {
+            ConfigurePiDialogWindow(isDark = if (darkCinema) true else PiTheme.isDark)
+            val bg = if (darkCinema) CINEMA_BG else MaterialTheme.colorScheme.surface
+            val fg = if (darkCinema) CINEMA_FG else MaterialTheme.colorScheme.onSurface
+            val muted = if (darkCinema) CINEMA_MUTED else PiTheme.palette.muted
 
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = bg,
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = bg,
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    val glassBg = if (darkCinema) Color.White.copy(alpha = 0.09f) else MaterialTheme.colorScheme.surfaceContainerHigh
-                    val glassBorder = if (darkCinema) Color.White.copy(alpha = 0.15f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(glassBg)
-                                .border(0.75.dp, glassBorder, CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            MediaChromeIconButton(
-                                icon = PiIcons.Close,
-                                contentDescription = tr("关闭", "Close"),
-                                tint = fg,
-                                onClick = onDismiss,
-                            )
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                        ) {
-                            Text(
-                                text = file.name,
-                                style = PiTheme.text.prose.copy(fontWeight = FontWeight.SemiBold),
-                                color = fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = (if (isAudio) tr("音频", "Audio") else tr("视频", "Video")) + " · $sizeLabel",
-                                style = PiTheme.text.meta,
-                                color = muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        val glassBg = if (darkCinema) Color.White.copy(alpha = 0.09f) else MaterialTheme.colorScheme.surfaceContainerHigh
+                        val glassBorder = if (darkCinema) Color.White.copy(alpha = 0.15f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                         Row(
                             modifier = Modifier
-                                .height(38.dp)
-                                .clip(CircleShape)
-                                .background(glassBg)
-                                .border(0.75.dp, glassBorder, CircleShape)
-                                .padding(horizontal = 2.dp),
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            MediaChromeIconButton(
-                                icon = PiIcons.Download,
-                                contentDescription = tr("保存到相册", "Save to Gallery"),
-                                tint = fg,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                MediaLibraryEngine.saveToGallery(
-                                                    context = context,
-                                                    sourcePath = file.absolutePath,
-                                                    displayName = file.name,
-                                                    album = "Pi",
-                                                )
-                                            }
-                                        }
-                                        statusBanner = res.fold(
-                                            onSuccess = { tr("已保存到系统相册", "Saved to Gallery") },
-                                            onFailure = { tr("保存失败：${it.message}", "Save failed: ${it.message}") },
-                                        )
-                                    }
-                                },
-                            )
                             Box(
                                 modifier = Modifier
-                                    .width(0.75.dp)
-                                    .height(16.dp)
-                                    .background(glassBorder),
-                            )
-                            MediaChromeIconButton(
-                                icon = PiIcons.Share,
-                                contentDescription = tr("分享", "Share"),
-                                tint = fg,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    scope.launch {
-                                        val ready = withContext(Dispatchers.IO) {
-                                            runCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(glassBg)
+                                    .border(0.75.dp, glassBorder, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MediaChromeIconButton(
+                                    icon = PiIcons.Close,
+                                    contentDescription = tr("关闭", "Close"),
+                                    tint = fg,
+                                    onClick = onDismiss,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = file.name,
+                                    style = PiTheme.text.prose.copy(fontWeight = FontWeight.SemiBold),
+                                    color = fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = (if (isAudio) tr("音频", "Audio") else tr("视频", "Video")) + " · $sizeLabel",
+                                    style = PiTheme.text.meta,
+                                    color = muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .background(glassBg)
+                                    .border(0.75.dp, glassBorder, CircleShape)
+                                    .padding(horizontal = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                MediaChromeIconButton(
+                                    icon = PiIcons.Download,
+                                    contentDescription = tr("保存到相册", "Save to Gallery"),
+                                    tint = fg,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    MediaLibraryEngine.saveToGallery(
+                                                        context = context,
+                                                        sourcePath = file.absolutePath,
+                                                        displayName = file.name,
+                                                        album = "Pi",
+                                                    )
+                                                }
+                                            }
+                                            statusBanner = res.fold(
+                                                onSuccess = { tr("已保存到系统相册", "Saved to Gallery") },
+                                                onFailure = { tr("保存失败：${it.message}", "Save failed: ${it.message}") },
+                                            )
                                         }
-                                        shareLocalMediaFile(context, ready)
-                                    }
-                                },
-                            )
+                                    },
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.75.dp)
+                                        .height(16.dp)
+                                        .background(glassBorder),
+                                )
+                                MediaChromeIconButton(
+                                    icon = PiIcons.Share,
+                                    contentDescription = tr("分享", "Share"),
+                                    tint = fg,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        scope.launch {
+                                            val ready = withContext(Dispatchers.IO) {
+                                                runCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
+                                            }
+                                            shareLocalMediaFile(context, ready)
+                                        }
+                                    },
+                                )
+                            }
                         }
+                        PiMediaPlayerSurface(
+                            file = file,
+                            autoPlay = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
                     }
-                    PiMediaPlayerSurface(
-                        file = file,
-                        autoPlay = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                    )
-                }
 
-                AnimatedVisibility(
-                    visible = statusBanner != null,
-                    enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
-                    exit = fadeOut(tween(160)),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 60.dp),
-                ) {
-                    statusBanner?.let { msg ->
-                        Surface(
-                            color = if (darkCinema) CINEMA_DOCK_BG else MaterialTheme.colorScheme.inverseSurface,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.border(0.75.dp, CINEMA_BORDER, RoundedCornerShape(999.dp)),
-                        ) {
-                            Text(
-                                text = msg,
-                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                                color = if (darkCinema) CINEMA_FG else MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                            )
+                    AnimatedVisibility(
+                        visible = statusBanner != null,
+                        enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+                        exit = fadeOut(tween(160)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 60.dp),
+                    ) {
+                        statusBanner?.let { msg ->
+                            Surface(
+                                color = if (darkCinema) CINEMA_DOCK_BG else MaterialTheme.colorScheme.inverseSurface,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.border(0.75.dp, CINEMA_BORDER, RoundedCornerShape(999.dp)),
+                            ) {
+                                Text(
+                                    text = msg,
+                                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                                    color = if (darkCinema) CINEMA_FG else MaterialTheme.colorScheme.inverseOnSurface,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                )
+                            }
                         }
                     }
                 }

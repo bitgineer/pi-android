@@ -55,6 +55,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.ProvidePiUiScale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -129,108 +130,110 @@ fun PiDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        ConfigurePiDialogWindow(isDark = isDark, blurBehind = true)
-        val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
-        val scope = rememberCoroutineScope()
-        // Start visibly above 0f and snap to 1f in finally so an interrupted animation
-        // can never leave a transparent touch-blocking dialog window on screen.
-        val enter = remember { Animatable(if (animEnabled) 0.15f else 1f) }
-        var dismissing by remember { mutableStateOf(false) }
-        var dismissJob by remember { mutableStateOf<Job?>(null) }
+        ProvidePiUiScale {
+            ConfigurePiDialogWindow(isDark = isDark, blurBehind = true)
+            val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+            val scope = rememberCoroutineScope()
+            // Start visibly above 0f and snap to 1f in finally so an interrupted animation
+            // can never leave a transparent touch-blocking dialog window on screen.
+            val enter = remember { Animatable(if (animEnabled) 0.15f else 1f) }
+            var dismissing by remember { mutableStateOf(false) }
+            var dismissJob by remember { mutableStateOf<Job?>(null) }
 
-        fun runDismissAnimation() {
-            if (dismissing) return
-            dismissJob?.cancel()
-            dismissJob = scope.launch {
-                dismissing = true
-                try {
-                    if (animEnabled) {
+            fun runDismissAnimation() {
+                if (dismissing) return
+                dismissJob?.cancel()
+                dismissJob = scope.launch {
+                    dismissing = true
+                    try {
+                        if (animEnabled) {
+                            enter.animateTo(
+                                targetValue = 0f,
+                                animationSpec = tween(durationMillis = PiMotion.durationFast, easing = PiMotion.accelerate),
+                            )
+                        }
+                        currentOnDismiss()
+                        delay(180L)
                         enter.animateTo(
-                            targetValue = 0f,
-                            animationSpec = tween(durationMillis = PiMotion.durationFast, easing = PiMotion.accelerate),
+                            targetValue = 1f,
+                            animationSpec = PiMotion.standard(),
                         )
+                    } finally {
+                        dismissing = false
                     }
-                    currentOnDismiss()
-                    delay(180L)
-                    enter.animateTo(
-                        targetValue = 1f,
-                        animationSpec = PiMotion.standard(),
-                    )
-                } finally {
-                    dismissing = false
                 }
             }
-        }
 
-        val animatedDismiss = remember { { runDismissAnimation() } }
-        DisposableEffect(Unit) {
-            dismissTrigger = animatedDismiss
-            onDispose { dismissTrigger = null }
-        }
+            val animatedDismiss = remember { { runDismissAnimation() } }
+            DisposableEffect(Unit) {
+                dismissTrigger = animatedDismiss
+                onDispose { dismissTrigger = null }
+            }
 
-        LaunchedEffect(Unit) {
-            if (animEnabled) {
-                try {
-                    enter.animateTo(1f, PiMotion.standard())
-                } finally {
-                    if (!dismissing) enter.snapTo(1f)
+            LaunchedEffect(Unit) {
+                if (animEnabled) {
+                    try {
+                        enter.animateTo(1f, PiMotion.standard())
+                    } finally {
+                        if (!dismissing) enter.snapTo(1f)
+                    }
                 }
             }
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    alpha = if (dismissing) {
-                        enter.value.coerceIn(0f, 1f)
-                    } else {
-                        (0.35f + 0.65f * enter.value).coerceIn(0f, 1f)
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            // Backdrop scrim as lower sibling: outside taps run smooth exit; card taps
-            // never leak through and never consume child pointer events.
             Box(
                 modifier = Modifier
-                    .matchParentSize()
-                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = PiDialogScrimAlpha))
-                    .clickable(
-                        interactionSource = null,
-                        indication = null,
-                        onClick = animatedDismiss,
-                    ),
-            )
-            Surface(
-                modifier = modifier
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(PiDialogWrapPadding)
-                    .widthIn(max = PiDialogMaxWidth)
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .graphicsLayer {
-                        val s = 0.96f + 0.04f * enter.value
-                        scaleX = s
-                        scaleY = s
-                    }
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                awaitPointerEvent()
+                        alpha = if (dismissing) {
+                            enter.value.coerceIn(0f, 1f)
+                        } else {
+                            (0.35f + 0.65f * enter.value).coerceIn(0f, 1f)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                // Backdrop scrim as lower sibling: outside taps run smooth exit; card taps
+                // never leak through and never consume child pointer events.
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = PiDialogScrimAlpha))
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = animatedDismiss,
+                        ),
+                )
+                Surface(
+                    modifier = modifier
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(PiDialogWrapPadding)
+                        .widthIn(max = PiDialogMaxWidth)
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            val s = 0.96f + 0.04f * enter.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent()
+                                }
                             }
                         }
-                    }
-                    .piSurface(
-                        depth = PiDepth.Overlay,
-                        shape = PiDialogShape,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        borderColor = PiTheme.palette.borderMuted,
-                        borderWidth = PiDialogHairline,
-                    ),
-                color = Color.Transparent,
-            ) {
-                Column(modifier = Modifier.padding(PiDialogContentPadding), content = content)
+                        .piSurface(
+                            depth = PiDepth.Overlay,
+                            shape = PiDialogShape,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            borderColor = PiTheme.palette.borderMuted,
+                            borderWidth = PiDialogHairline,
+                        ),
+                    color = Color.Transparent,
+                ) {
+                    Column(modifier = Modifier.padding(PiDialogContentPadding), content = content)
+                }
             }
         }
     }
