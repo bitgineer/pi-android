@@ -1,9 +1,10 @@
 <p align="right"><strong>简体中文</strong> · <a href="README.md">English</a></p>
 
 <div align="center">
+<img src="brand/pi-readme-icon.png" alt="Pi for Android" width="84" />
 <h1>Pi for Android</h1>
-<p><strong>装在口袋里的全能 AI 工作站</strong>：零模糊 120Hz 优雅阅读 · Ubuntu + 原生 Termux 双系统 · Media3 硬件管线 + HyperFrames 创作引擎</p>
-<p><sub>基于官方 Pi SDK（<code>@earendil-works/pi-coding-agent</code> 1.10.0）构建的第三方 Android 客户端，非官方出品。</sub></p>
+<p><strong>基于官方 Pi SDK 的原生 Android AI 编程与全能 Agent 客户端</strong> —— Ubuntu 24.04 + 原生 Termux 双系统 Linux、零模糊 120Hz Compose 界面、100% 互通上游 Pi 1.10 生态。</p>
+<p><sub>致敬并直调始祖项目 <a href="https://github.com/earendil-works/pi"><strong>Pi Coding Agent</strong></a>（源自 <a href="https://github.com/badlogic/pi-mono"><code>badlogic/pi-mono</code></a>，核心包 <code>@earendil-works/pi-coding-agent</code> 1.10.0）的第三方 Android 客户端，非官方出品。</sub></p>
 <p>
 <a href="https://github.com/heikeyangle-code/pi-android/releases/latest"><img src="https://img.shields.io/github/v/release/heikeyangle-code/pi-android?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&style=flat-square" alt="最新版本" /></a>
 <a href="https://github.com/heikeyangle-code/pi-android/releases"><img src="https://img.shields.io/github/downloads/heikeyangle-code/pi-android/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&style=flat-square" alt="总下载量" /></a>
@@ -16,128 +17,91 @@
 </p>
 <p>
 <a href="https://github.com/heikeyangle-code/pi-android/releases/latest"><strong>下载最新 APK</strong></a> ·
-<a href="#双系统架构ubuntu-2404--原生零开销-termux">Ubuntu + Termux 双系统</a> ·
-<a href="#media3-硬件管线--hyperframes-创作引擎与-pimedia">Media3 + HyperFrames 视频引擎</a> ·
-<a href="#安装与版本选择">安装与版本选择</a> ·
-<a href="#社区与-qq-交流群">加入 QQ 群（1136663743）</a>
+<a href="#双系统-linuxubuntu-2404--原生零开销-termux">双系统 Linux</a> ·
+<a href="#原生编码工作区与多标签-pty-终端">编码与终端</a> ·
+<a href="#模型自由7-档思考深度与-tree-分支">模型与 /tree</a> ·
+<a href="#完整-pi-110-生态mcp-与移动虚拟-tui">生态与虚拟 TUI</a> ·
+<a href="#社区与-qq-交流群">QQ 群（1136663743）</a>
 </p>
 </div>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-zh-light.webp" /><img src="docs/assets/hero-zh-light.webp" alt="Pi for Android 聊天主界面展示，包含 Markdown 表格、MathJax 数学公式、Mermaid 图表与代码高亮" width="100%" /></picture>
-
-<p align="center"><img src="docs/assets/demo-chat-zh.gif" alt="Pi for Android 16 秒聊天流式输出演示，展示输入提问、思考计时、实时表格与公式渲染以及队列排队" width="460" /><br /><sub>16 秒实录演示：流式排版、离线公式与消息排队（<a href="docs/assets/demo-chat-zh.mp4">高清 MP4 版本</a>）。</sub></p>
-
-<p align="center">
-<a href="#离线富文本阅读模型自由与全能工作区">优雅聊天 &amp; 写代码</a> ·
-<a href="#双系统架构ubuntu-2404--原生零开销-termux">Ubuntu + Termux 双系统</a> ·
-<a href="#media3-硬件管线--hyperframes-创作引擎与-pimedia">Media3 + HyperFrames 视频</a> ·
-<a href="#给开发者">架构与源码</a>
-</p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-zh-light.webp" /><img src="docs/assets/hero-zh-light.webp" alt="Pi for Android 原生 Compose 主界面展示实时编码回合、字级 Diff 与双系统 Linux 运行环境" width="100%" /></picture>
 
 ---
 
 ## 为什么选择 Pi for Android？
 
-大多数手机 AI 客户端只能做两件事之一：要么是只能发文字的「云端聊天套壳」，要么是在狭窄终端里手敲命令、靠纯 CPU 软编发热掉电的「折腾党工具」。
+大多数手机 AI 应用只是无法操作本机的「云端聊天套壳」；而在纯终端里手敲 CLI Agent，又免不了窄屏小字、触控别扭和繁琐的环境折腾。
 
-**Pi for Android 把原生移动端体验、真机 Linux 双系统与手机 SoC 硬件管线融进了同一个 App：**
+**Pi for Android 直接将始祖库 [Pi Coding Agent](https://github.com/earendil-works/pi)（`@earendil-works/pi-coding-agent` 1.10.0）搬进原生 Android 界面，不魔改内核、不设封闭围墙：**
 
-- **双系统架构（Ubuntu 24.04 + 原生 Termux）**：既开箱内置完整的 **Ubuntu 24.04 ARM64**（支持 `PRoot` / `Proroot` / `TAWCROOT` / Root `Chroot` 四引擎），又可选一键启用**内置原生 Bionic Termux 第二系统**——零容器系统调用翻译开销，原生内核直跑，双系统目录与包管理完全隔离，同时无缝共享 `/sdcard` 与安卓原生硬件桥接。
-- **Media3 硬件管线 + HyperFrames 创作引擎**：分工清晰、告别在剪辑器里手搓特效——**Media3** 专心负责最稳最快的底层能力（无损直通剪辑、`<video>` 硬解码、多轨音频混音/淡入淡出/自动避让、系统 WebView 零拷贝 OES 叠层与 `MediaCodec` 硬编码）；所有复杂视觉、字幕、排版、转场与动效统一交给 **HyperFrames（HTML/CSS/SVG/GSAP/Lottie/WebGL + 456 个内置离线组件 + 19 个离线音效）**，全程芯片硬编，默认关闭 **0 Token 占用**。
-- **零模糊 120Hz 原生界面 & Navigation 3**：全面清理高耗电实时 GPU 模糊，配合 **AndroidX Navigation 3** 双页预测返回手势、一体式悬浮输入条与层级化 Steer / Follow-up 排队托盘，旗舰机与中端机同样丝滑跟手。
-- **官方 Pi 1.10.0 极简内核，完整生态互通**：直调 `@earendil-works/pi-coding-agent` 1.10.0 SDK，克制不臃肿——**不内置**强绑定子代理或自带搜索，100% 兼容上游扩展、技能、主题、MCP 与 `~/.pi` 配置；需要什么能力，直接装社区包或让 AI 在聊天里现场帮你写。
+- **直调官方 Pi 1.10.0 内核，桌面生态 100% 互通**：通过强类型 JSONL 帧协议直接驱动官方 SDK。保持 Pi 的极简哲学——**不强塞**子代理或默认搜索浪费 Token，桌面端的 `~/.pi/agent/` 扩展、技能、提示模板、MCP、快捷键与主题 JSON 拿来即用。
+- **双系统 Linux（Ubuntu 24.04 + 原生零开销 Termux）**：开箱内置完整 **Ubuntu 24.04 ARM64**（支持 `TAWCROOT v8` / `PRoot` / `Proroot` / Root `Chroot` 四引擎），并支持一键部署**内置原生 Bionic Termux 第二系统**——零容器系统调用翻译开销，内核直跑。
+- **零模糊 120Hz 原生移动端编码体验**：陶瓷质感 Jetpack Compose 界面、**AndroidX Navigation 3** 双页预测返回手势、悬浮双胶囊顶栏、两层一体悬浮输入框（支持流式中 **Steer 引导 / Follow-up 后续** 排队）、字级内联 Diff、多标签 PTY 终端与桌面扩展**移动虚拟 TUI**。
+- **模型自主与纯本机数据主权**：支持 OAuth 登录、API Key 与任意自定义中转（支持 JSONC 注释 `models.json`、内置模型目录静默自动能力补全与保存即热同步 `session.model`），对话以标准 JSONL 留在手机本机，随时 `/tree` 分支回溯。
 
 ---
 
-## 双系统架构：Ubuntu 24.04 + 原生零开销 Termux
+## 双系统 Linux：Ubuntu 24.04 + 原生零开销 Termux
 
-一台手机、两种完整 Linux 运行哲学，在设置中一键切换，互不污染：
+一台手机、两种完整 Linux 运行哲学，在 **设置 → 引擎与运行环境** 中一键切换、严格隔离，并在启动异常时自动回滚：
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-dual-system-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-dual-system-zh-light.webp" /><img src="docs/assets/scene-dual-system-zh-light.webp" alt="Ubuntu 24.04 与原生 Termux 双系统切换、四引擎与硬链去重存储、内置多标签 PTY 终端" width="100%" /></picture>
 
 | 对比维度 | Ubuntu 24.04 容器系统（默认开箱即用） | 内置 Termux 第二系统（可选一键部署） |
 | :--- | :--- | :--- |
 | **底层运行机制** | `ubuntu-base 24.04.3 arm64`（`glibc`），经由容器引擎运行 | Android 原生 **Bionic** 二进制，经 **16 字节精准原地 ELF 重定位**（`com.termux/files` → `app.pi/files/tmx`）由内核直接执行 |
-| **运行时引擎** | 4 种可选：`PRoot`（默认兼容）、`Proroot`、开源单进程 seccomp `TAWCROOT`、Root `Chroot` | **零容器转换、零 `ptrace` 拦截开销**，原生接近裸机性能 |
-| **包管理与生态** | 标准 Ubuntu `apt` / `glibc`（通用 Linux 预编译工具、Python wheel、Node 生态兼容性极佳） | Termux `pkg` / `apt`（内置自动重定位钩子，支持官方与镜像源双通道极速预构建包部署） |
-| **数据隔离与互通** | 独立 `$HOME/.pi/agent` 与 `$HOME/projects` | 独立 `$HOME/.pi/agent` 与 `$HOME/projects`；与 Ubuntu 一样直接共享 `/sdcard`、`pimedia` CLI 及全套安卓硬件桥接 |
+| **运行时引擎** | 4 种可选：单进程 seccomp **`TAWCROOT v8`**、**`PRoot`**、**`Proroot`**、**Root `Chroot`** | **零容器转换、零 `ptrace` 拦截开销**，原生接近裸机性能 |
+| **包管理与工具链** | 标准 Ubuntu `apt` / `glibc`（通用 Linux 二进制、Python wheel、Node 工具链兼容性最好） | Termux `pkg` / `apt`（内置自动重定位钩子与 POSIX 权限自愈，预构建包自带 `nodejs-lts`、`npm`、`git`、`ripgrep`、`fd`） |
+| **隔离与互通** | 独立 `$HOME/.pi/agent` 与 `$HOME/projects` | 独立 `$HOME/.pi/agent` 与 `$HOME/projects`；双系统共享 `/sdcard` 与内置多标签 PTY 终端 |
 
 ---
 
-## Media3 硬件管线 + HyperFrames 创作引擎与 `pimedia`
+## 原生编码工作区与多标签 PTY 终端
 
-在手机上用传统 `PRoot + CPU FFmpeg + 残血无头 Chromium` 做视频或代码动画，往往意味着慢、烫、爆内存、WebGL 退化且读不到系统相册。**Pi for Android 用清晰的 3 层职责边界打通了手机 SoC 硬件管线与标准 Web 创作能力：**
+选中任意内部项目或手机外部目录，AI 即可直接读写文件、展示字级内联 Diff 并运行测试；你既可以在生成过程中实时「引导」或排队「后续」指令，也可以随时切进内置**多标签 PTY 终端**（带 `ESC / TAB / CTRL / ALT / 方向键` 扩展按键栏）亲自上手。
 
-```mermaid
-flowchart LR
-    U["Linux / Termux 写脚本与页面\n(Python · Node · pimedia CLI · 456 离线 HyperFrames)"]
-    B["本地安全桥接\n127.0.0.1 · 256-bit Bearer · 审计日志"]
-    T0["Tier 0 · Media3 无损直通\n零重编码流复制拼接 / 封装"]
-    T1["Tier 1 · Media3 硬件管线\n&lt;video&gt; 硬解码 · 变速裁剪 · 多轨混音/避让 · 静态叠层"]
-    T2["Tier 2 · HyperFrames 零拷贝 OES\nHTML/CSS/SVG/GSAP/Lottie/WebGL 确定性逐帧合成"]
-    OUT["SoC MediaCodec 硬编 H.264 / HEVC MP4\n+ 聊天内 ExoPlayer 即点即播 + 一键存相册"]
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-coding-workspace-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-coding-workspace-zh-light.webp" /><img src="docs/assets/scene-coding-workspace-zh-light.webp" alt="实时编码回合与字级 Diff、原生工作区与本会话改动抽屉、语法高亮代码阅读器" width="100%" /></picture>
 
-    U <--> B
-    B --> T0 & T1 & T2 --> OUT
-```
-
-### 4 个精炼原生工具 × 4 组按需开启能力
-
-| 能力分组 | 工具名称 | 实战能力一览 |
-| :--- | :--- | :--- |
-| **相册与素材库** | `media_library`<br>*(直接加载)* | 按时长/分辨率/日期 SQL 检索系统 `MediaStore` 相册与分组；批量解析音视频元信息/HDR/EXIF/XMP；完整读写 UTF-8 中文 EXIF+XMP 或一键清除 GPS 隐私；通过 **Media3 `FrameExtractor`** 抽关键帧、联系表、时间轴拼条（支持 `inlineImage` 直喂视觉模型看图）；支持镜头切点检测、GPU 画面异常扫描、**BS.1770-5** 响度/BPM/节拍/VAD 音频分析与成片一键写入相册。 |
-| **硬件创作工坊** | `studio`<br>*(直接加载)* | **3 层 Media3 硬件管线 + HyperFrames Web Studio**（`check` / `still` / `preview` / `render` / `pdf` / `cache_clear`）：Media3 专攻无损直通剪辑、`<video>` 硬解码、多轨音频混音/淡入淡出/自动避让（支持自定义 `duckWindows`）与 `MediaCodec` 硬编码；复杂视觉、字幕、转场、配色滤镜、Lottie 与 3D 动效统一在 HyperFrames HTML/CSS/SVG/WebGL 中通过零拷贝 WebView OES 确定性逐帧合成，内置内容寻址分段缓存与渲染管线内 `verifyFrames` 自动视觉质检。 |
-| **硬件无头浏览器** | `web_browser`<br>*(延迟加载)* | 驱动系统硬件加速 Chromium WebView（多会话、独立 `ProfileStore` Cookie 隔离）：支持异步 JS `eval`、点击/输入/滚动、正文提取、网络抓包、整页拼接长截图（可直传模型看图）与原生 `PdfDocument` 矢量 PDF 导出。 |
-| **Shizuku 设备 Shell** | `android_shizuku`<br>*(直接加载)* | 接入官方 **Shizuku AIDL `UserService`**（兼容 Sui），以 ADB（`uid=2000`）或 Root 身份直接执行完整安卓 Shell 命令、流式管道输出（最高 4 MiB）、查询应用包名与 `getprop` 系统属性。 |
-
-### 内置 `pimedia` CLI & 离线创意资产库（Ubuntu 与 Termux 双系统通用）
-
-开启媒体能力后，AI 与终端在 **Ubuntu 和 Termux** 中均可直接调用 `PATH` 上的 `pimedia` 命令，无需联网下载庞大素材库：
-- **`pimedia catalog` / `pimedia add`**：即时检索并安装随包内置的 **456 个离线 HyperFrames 组件、动画块与范例**（仅 1.1 MB Brotli 高压缩包）。
-- **`pimedia themes`**：一键套用官方动态视频 CSS 主题规范（`bold` / `editorial` / `neutral`）。
-- **`pimedia sfx`**：开箱即用的 **19 个离线高质量音效 MP3**（转场、提示、节拍、氛围），随时配音卡点。
-- **5 套内置媒体技能**：仅在开启媒体能力时通过 `resources_discover` 按需注入，不浪费任何无关 Token。
-
-> **零 Token 开销 & 后台护航**：四组能力**默认全关（0 Token 占用）**，支持「仅本会话临时暂停」。长时渲染自动拉起前台服务与唤醒锁，通知栏实时展示渲染进度（支持 **Android 16 `Notification.ProgressStyle`**）并可一键取消；成片直接内嵌聊天卡片，点开内置 **ExoPlayer** 原生验收。
+- **清爽工具卡与实时排队**：陶瓷思考卡配思考深度色阶左轨，`Read` / `Edit` / `Write` / `Grep` / `Bash` 卡片自动隐藏冗余 `exit code 0`，流式运行中直接支持 **Steer 引导** 与 **Follow-up 后续** 排队。
+- **全能工作区与「本会话改动」**：O(1) 极速目录浏览、UTF-8 / UTF-16 / GB18030 自动编码识别、超大文件流式分块阅读、原生 **代码 / PDF / SVG / ZIP·JAR·APK / HTML** 预览，以及随时拉起的「本会话改动」内联 Diff 抽屉。
+- **全程前台保活**：长回合编码与构建任务自动受前台服务与唤醒锁护航，通知栏极简汇报实时状态，切后台不中断。
 
 ---
 
-## 离线富文本阅读、模型自由与全能工作区
+## 模型自由、7 档思考深度与 `/tree` 分支
 
-### 好看、好读的离线富文本体验
-离线渲染 Markdown、表格、**MathJax 4** 数学公式、**Mermaid 12** 流程图表与语法高亮代码，流式输出稳如磐石不跳动；支持 **Android 系统分享直达聊天**（从微信、相册或文件管理器一键发图/视频/音频/PDF 给 AI）；长回答可一键打开独立 **Copy Studio 划选工作台**按段复制。
+完整对齐 Pi 1.10 `ModelRuntime` 统一供应商注册表与 `SettingsManager` 语义，无云端账号绑定：
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/f1-reading-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/f1-reading-zh-light.webp" /><img src="docs/assets/f1-reading-zh-light.webp" alt="Pi for Android 离线富渲染界面：MathJax 数学公式、Mermaid 流程图、代码高亮与全屏划选复制工作台" width="100%" /></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-models-tree-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-models-tree-zh-light.webp" /><img src="docs/assets/scene-models-tree-zh-light.webp" alt="统一模型与供应商管理、自定义代理编辑器与自动目录补全、深色 /tree 会话分支树" width="100%" /></picture>
 
-### 你的模型，你的历史（升级至 Pi SDK 1.10.0）
-支持订阅账号 OAuth 直接登录（展示账户 `signedInLabel` 标识）、API Key，以及任意自建 OpenAI / Anthropic / Gemini（含最新 **`google-interactions`** API）兼容中转；一键 **Fetch Models** 保留上游 `reasoning_levels` / `thinkingLevelMap`（支持 `off` 到 `xhigh` / `max` 全 7 档思考深度），支持 **模型 `label` / `rank` 智能排序与检索**、自动跟随模型身份的系统提示词分区（Pi 1.10.0）、`/tree` 会话分支树与纯本机 JSONL 存档。
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/f2-models-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/f2-models-zh-light.webp" /><img src="docs/assets/f2-models-zh-light.webp" alt="模型与供应商管理、思考深度与上下文用量控制以及会话分支树界面" width="100%" /></picture>
-
-### 需要时，直接让它动手写代码与管文件
-选中手机项目目录即可让 AI 读写文件、展示字级内联 Diff，随时切进内置**多标签 PTY 终端**（Ubuntu 或 Termux 双系统通用）亲自操作。工作区支持 O(1) 极速目录浏览、UTF-8 / UTF-16 / GB18030 自动编码识别、超大文件流式分块阅读，并内置原生 **PDF / SVG / ZIP·JAR·APK / HTML / ExoPlayer 音视频预览器**与按需弹出的「本会话改动」抽屉。
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/f3-coding-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/f3-coding-zh-light.webp" /><img src="docs/assets/f3-coding-zh-light.webp" alt="编码回合工具卡片与字级 Diff、工作区文件浏览与多标签本地终端" width="100%" /></picture>
+- **OAuth、API Key 与任意中转**：支持订阅账号 OAuth 登录（展示 `signedInLabel` 状态标识）、API Key，以及任意 OpenAI / Anthropic / Gemini（含最新 **`google-interactions`** 协议）兼容中转。
+- **静默目录补全 & 保存即热同步**：原生兼容带 JSONC 注释的 `models.json`，保留 `audio` 等扩展模态与 `CompatForm.supportsStrictMode`；拉取或配置模型时自动按 Pi 内置目录静默补全能力，保存后立即热同步当前会话 `session.model`，无需重启或重切模型。
+- **7 档思考深度 & `/tree` 分支回溯**：完整保留上游 `reasoning_levels` / `thinkingLevelMap`（`off` → `minimal` → `low` → `medium` → `high` → `xhigh` → `max`），支持模型 `label` / `rank` 检索与排序、扁平 O(N) `/tree` 会话分支树与叶子回退编辑，以及 `/fork`、`/clone`、`/share`、`/export`、`/compact`。
 
 ---
 
-## 极简核心，完整兼容 Pi 生态与虚拟 TUI
+## 完整 Pi 1.10 生态、MCP 与移动虚拟 TUI
 
-底层直接运行官方 `@earendil-works/pi-coding-agent` 1.10.0 SDK：不强加冗余默认工作流，100% 兼容上游扩展、技能、提示模板、主题 JSON、快捷键配置、MCP 服务器与 Code Mode。桌面端 Pi 扩展绘制的字符面板与状态栏会通过**移动虚拟 TUI** 无损映射到手机屏幕（保留 80 列桌面布局下限 + 边缘渐隐横向滑动 + 触控链接与快捷按键芯片）。
+底层直接运行官方 `@earendil-works/pi-coding-agent` 1.10.0 SDK，完整承接桌面端生态能力：
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/f4-ecosystem-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/f4-ecosystem-zh-light.webp" /><img src="docs/assets/f4-ecosystem-zh-light.webp" alt="官方 Pi 扩展与技能管理界面以及 MCP 工具服务器与 Code Mode 编排视图" width="100%" /></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-ecosystem-tui-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-ecosystem-tui-zh-light.webp" /><img src="docs/assets/scene-ecosystem-tui-zh-light.webp" alt="Pi 1.10 资源中心、MCP 2026-07-28 与 Code Mode 管理、移动虚拟 TUI 80 列桌面扩展面板" width="100%" /></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/f6-virtual-tui-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/f6-virtual-tui-zh-light.webp" /><img src="docs/assets/f6-virtual-tui-zh-light.webp" alt="移动端虚拟 TUI 字符面板与悬浮扩展状态组件" width="100%" /></picture>
+- **与桌面 `~/.pi` 100% 互通**：在资源中心统一管理扩展、技能、提示模板、主题 JSON 与经过校验的 `keybindings.json`；项目级 `.pi/settings.json` 与全局 `settings.json` 严格隔离，互不污染。
+- **MCP `2026-07-28` 与非阻塞 Code Mode**：支持无状态 MCP `2026-07-28` 协议、Pi 1.10 `registerPendingNamespace()`（未就绪服务器不阻塞启动）以及 Code Mode 脚本编排。
+- **移动虚拟 TUI**：桌面端 Pi 扩展绘制的字符面板与状态栏直接投影为 80 列虚拟 TUI 网格，支持丝滑横滑、ANSI 配色、可点链接、悬浮 Widget 与自动提取的触控快捷按键芯片。
 
 ---
 
 ## 方案对比
 
-| 维度 | 云端聊天套壳 App | Termux + 命令行 pi | Pi for Android |
+| 维度 | 云端聊天套壳 App | Termux + 命令行 `pi` | Pi for Android |
 | :--- | :--- | :--- | :--- |
-| **聊天阅读与体验** | 渲染能力参差不齐 | 纯终端小字滚动 | 零模糊 120Hz 原生 UI + Navigation 3 + 离线 MathJax 4 / Mermaid 12 |
-| **本地 Linux 环境** | 无本机运行环境 | 仅 Bionic Termux，需手动折腾 | **Ubuntu 24.04（4 引擎）+ 原生零开销 Termux 双系统** + 多标签 PTY + 全格式原生文件预览 |
-| **模型与数据自主权** | 账号和记录多在云端 | 本机保存，纯配置文件管理 | 纯本机 JSONL；OAuth / API Key / 一键拉取模型 / 7 档思考深度 / `/tree` 分支 |
-| **视频、动画与 GPU** | 云端受限或不支持 | 软编 FFmpeg 慢发热、PRoot Chrome 易崩 | **Media3 硬件管线 + HyperFrames 零拷贝 OES** + **456 离线组件** + **`pimedia` CLI** + **硬件 WebView** + **Shizuku** |
-| **桌面 Pi 扩展界面** | 不兼容 | 原生终端显示，手机操作不便 | 虚拟 TUI 投影（80 列下限 + 丝滑横滑 + 快捷动作芯片） |
+| **官方 Pi 内核** | 无 | 上游命令行 | **直调官方 Pi 1.10.0 SDK**，100% 兼容上游 `~/.pi` 生态 |
+| **本地 Linux 环境** | 无本机运行环境 | 仅 Termux，需手动配置 | **Ubuntu 24.04（4 引擎）+ 原生 Termux 双系统**，开箱即用 |
+| **移动端编码体验** | 仅聊天框 | 窄屏纯终端滚动 | **120Hz 零模糊 Compose**、Navigation 3、字级 Diff、多标签 PTY 与原生预览 |
+| **模型与数据主权** | 多在云端 | 纯手改 JSON 配置 | 纯本机 JSONL；OAuth、JSONC `models.json`、自动目录补全、热同步、7 档思考与 `/tree` |
+| **桌面 Pi 扩展界面** | 不兼容 | 触屏操作不便 | **移动虚拟 TUI**（80 列下限 + 丝滑横滑 + 快捷动作芯片） |
 
 ---
 
@@ -146,130 +110,120 @@ flowchart LR
 **系统要求**：Android 8.0（API 26）及以上、`arm64-v8a` 64 位设备。**无需 Root，无需提前安装 Termux。**
 
 > [!NOTE]
-> **双系统版本说明**：受 Android 10+ W^X 安全策略限制，**内置原生 Termux 第二系统仅支持 `sideload28`（`targetSdk = 28`）安装包**；`modern36`（`targetSdk = 36`）可正常使用 Ubuntu 24.04 容器及全部硬件媒体功能，但不支持内置 Termux。绝大多数用户直接下载 **`pi-android-*-sideload28-arm64.apk`** 即可。
+> **安装包怎么选？** 受 Android 10+ W^X 安全策略限制，**内置原生 Termux 第二系统仅支持 `sideload28`（`targetSdk = 28`）**；`modern36`（`targetSdk = 36`）可正常使用 Ubuntu 24.04 容器，但不支持内置 Termux。绝大多数用户直接下载 **`pi-android-*-sideload28-arm64.apk`** 即可。
 
 ### 快速上手
 
 1. 前往 [GitHub Releases](https://github.com/heikeyangle-code/pi-android/releases/latest) 下载 **`pi-android-*-sideload28-arm64.apk`** 并安装。
-2. 首次打开稍等片刻，应用会自动解包内置运行时。
-3. 前往 **设置 → 模型与供应商**，通过 OAuth 登录、填写 API Key 或一键拉取自建中转模型列表即可开始聊天。
-4. *（按需进阶）*
-   - 部署或切换 **内置 Termux 第二系统**：进入 **设置 → 运行时与双系统**。
-   - 开启 **相册素材 / Media3 + HyperFrames 硬件创作 / 硬件浏览器 / Shizuku**：进入 **设置 → 设备能力** 按需启用。
-   - 后续升级直接在应用内 **设置 → 应用更新** 原地覆盖安装，不会清除对话、设置与已装工具。
+2. 首次打开稍等片刻，应用会自动解包内置 Ubuntu 24.04 + Node.js + Pi 1.10.0 运行时。
+3. 前往 **设置 → 模型与供应商**，通过 OAuth 登录、填写 API Key 或配置自定义中转即可开始使用。
+4. *（按需）* 前往 **设置 → 引擎与运行环境** 一键部署或切换至 **原生 Termux**；后续可在 **设置 → 应用更新** 原地覆盖升级，不丢会话与环境。
 
 ---
 
 ## 社区与 QQ 交流群
 
-欢迎加入 **Pi for Android 用户交流群**，一起反馈 Bug、交流双系统玩法、分享 HyperFrames 视频模板与自定义 Pi 扩展！
+欢迎加入 **Pi for Android 用户交流群**，一起反馈 Bug、交流双系统玩法与自定义 Pi 扩展！
 
 <div align="center">
 
-<img src="docs/assets/qq-group-qr.jpg" alt="Pi for Android QQ 交流群二维码（群名：pi，群号：1136663743）" width="260" />
+<img src="docs/assets/qq-group-qr.jpg" alt="Pi for Android QQ 交流群二维码（群名：pi，群号：1136663743）" width="240" />
 
 | 交流群名称 | QQ 群号（直接复制搜索加入） | 讨论内容 |
 | :---: | :---: | :--- |
-| **pi** | **`1136663743`** | 新版抢先体验 · 双系统 / 侧载答疑 · 扩展与技能分享 · HyperFrames 视频玩法 |
+| **pi** | **`1136663743`** | 新版抢先体验 · 双系统 / 侧载答疑 · Pi 扩展与技能分享 |
 
 </div>
 
-- **QQ 群号**：`1136663743`（群名：`pi`，手机 QQ 扫码或搜索群号即可加入）
-- **问题反馈与功能建议**：[GitHub Issues](https://github.com/heikeyangle-code/pi-android/issues)
-- **历史版本与更新日志**：[GitHub Releases](https://github.com/heikeyangle-code/pi-android/releases)
+- **QQ 群号**：`1136663743`（群名：`pi`） · **问题反馈**：[GitHub Issues](https://github.com/heikeyangle-code/pi-android/issues) · **历史版本**：[GitHub Releases](https://github.com/heikeyangle-code/pi-android/releases)
 
 ---
 
 ## 常见问题
 
 <details>
-<summary>1. 需要 Root 或懂 Linux 命令行才能用吗？</summary>
+<summary>1. 和始祖库 Pi 是什么关系？</summary>
 
-都不需要。日常聊天、系统分享素材、甚至让 AI 用 `studio` 和 456 个离线 HyperFrames 帮你剪视频/做动效，全程用自然语言即可完成；只有在你想让它改项目代码或折腾开发环境时，才需要选项目目录或打开终端。
+Pi for Android 是基于官方始祖项目 **[`earendil-works/pi`](https://github.com/earendil-works/pi)**（源自 **[`badlogic/pi-mono`](https://github.com/badlogic/pi-mono)**，核心包 `@earendil-works/pi-coding-agent` 1.10.0）构建的第三方原生 Android 前端。它没有在 Kotlin 里另写一套 Agent 循环，而是通过薄薄一层 Node.js `sdk-host` 直接调用官方 SDK，从而保证与上游功能、扩展和 `~/.pi` 配置完全一致。
 
 </details>
 
 <details>
 <summary>2. Ubuntu 和内置 Termux 双系统会互相覆盖文件吗？</summary>
 
-不会。两套系统在根目录、环境变量、包管理器（`apt`/glibc vs `pkg`/Bionic）以及用户工作目录（各自独立的 `~/.pi/agent` 与 `~/projects`）上严格隔离，但同时共享手机 `/sdcard`、内置 `pimedia` CLI 以及全套安卓原生硬件桥接能力。
+不会。两套系统在根目录、包管理器（`apt`/glibc vs `pkg`/Bionic）及用户目录（`~/.pi/agent` 与 `~/projects`）上完全隔离，但共享 `/sdcard` 与内置多标签 PTY 终端。
 
 </details>
 
 <details>
-<summary>3. 为什么没有内置网络搜索、子代理等功能？</summary>
+<summary>3. 为什么不内置网络搜索或子代理？</summary>
 
-应用遵循 Pi 的极简哲学：**不内置**强绑定子代理或默认搜索工作流，避免无关工具白白挤占上下文 Token。由于 100% 兼容上游 `@earendil-works/pi-coding-agent` 1.10.0 生态，需要任何功能时直接装上游扩展 / 技能 / MCP，或者直接在聊天里让 AI 帮你装、帮你写即可；需要浏览动态网页时也可按需开启内置的 `web_browser` 硬件浏览器。
-
-</details>
-
-<details>
-<summary>4. 对话与凭据安全吗？开启原生设备能力会多耗 Token 吗？</summary>
-
-会话历史（JSONL）、设置与凭据均仅保存在手机本机，无开发者后端、无广告与遥测 SDK。四组原生设备能力默认全关（**0 Token 占用**），仅在开启后通过仅本机可达的 `127.0.0.1` 回环端口 + 每会话 256-bit Bearer Token 通信，并写入预写式 JSONL 审计日志，随时可按会话一键暂停。
+遵循 Pi 始祖库的极简理念：不内置强绑定工作流挤占上下文 Token。需要任何能力时，直接安装上游扩展、技能或 MCP，或直接在聊天里让 AI 帮你装、帮你写。
 
 </details>
 
 <details>
-<summary>5. 安装包多大？升级会丢数据吗？</summary>
+<summary>4. Ubuntu 的四种引擎（TAWCROOT / PRoot / Proroot / Chroot）怎么选？</summary>
 
-单个 APK 约 155 MB（内含 Ubuntu 24.04 ARM64 基础系统、Node.js、Git、ripgrep、fd、离线公式/图表引擎与 456 个离线 HyperFrames/SFX 资源包）。首次解包后建议预留约 1 GB 空间（若再启用内置 Termux 第二系统建议额外预留约 1 GB）。使用应用内 **设置 → 应用更新** 或覆盖安装同变体新版 APK，均会完整保留你的对话、设置和环境数据。
-
-</details>
-
-<details>
-<summary>6. Ubuntu 的四种容器引擎（PRoot / Proroot / TAWCROOT / Chroot）怎么选？</summary>
-
-日常默认用 **PRoot** 最稳；**Proroot** 与开源单进程 seccomp 引擎 **TAWCROOT**（CI 从源码编译）用于探索更低系统调用开销，切换前会自动执行探针检测并在失败时回退；如果你设备已 Root，可开启 **Chroot (Root)** 获得接近原生性能（卸载/切换时会自动安全清理挂载树）。详见 [docs/runtime-engines.md](docs/runtime-engines.md)。
+**TAWCROOT (v8)**（开源单进程 seccomp，CI 源码编译）开销更低、多线程 Node.js 更稳；**PRoot** 兼容性最广；**Proroot** 为可选低开销方案；已 Root 设备可使用 **Chroot (Root)** 获得接近原生性能（切换时自动清理挂载）。详见 [docs/runtime-engines.md](docs/runtime-engines.md)。
 
 </details>
 
 <details>
-<summary>7. 为什么不在 Google Play 上架？</summary>
+<summary>5. 数据存在哪里？为什么不上 Google Play？</summary>
 
-主力推荐的侧载版本为了允许执行本地二进制工具链而固定 `targetSdk = 28`，这与 Google Play 的目标 API 政策冲突；同时仓库采用公开固定侧载签名以便无缝覆盖升级。
+会话历史（JSONL）、设置与凭据均仅保存在手机本机，无遥测与广告 SDK。主力 `sideload28` 版本为了在 Android 10+ 执行本地 Linux 二进制而固定 `targetSdk = 28`，与 Google Play 目标 API 政策冲突；两个变体均使用固定侧载签名以便无缝原地升级。
 
 </details>
 
 ---
 
-## 数据、权限与风险提示
+## 更多内置与可选能力
 
-- **数据流向**：无遥测、无广告 SDK。网络请求仅发往你自行配置的模型接口、MCP 服务器、显式指令访问的网页、Termux/Ubuntu 软件包镜像以及手动触发的 GitHub 更新检查。
-- **核心权限**：`INTERNET` 访问模型接口；前台服务（`specialUse`）+ 唤醒锁 + 通知权限保障长回合与硬件渲染后台不中断并实时汇报进度；`MANAGE_EXTERNAL_STORAGE` 仅在你主动选择外部目录作代码工作区时申请；`usesCleartextTraffic` 用于本地回环通信与 Markdown `http://` 图片。
-- **可选能力权限与安全边界**：
-  - **相册与素材库**：仅主动授权时申请系统媒体读取权限（支持 Android 14+ 部分照片授权）。
-  - **硬件创作工坊 & 硬件浏览器**：直接处理工作区文件并调用安卓芯片硬编/WebView，不申请额外敏感权限。
-  - **Shizuku 设备 Shell**：仅在你自行安装并授权 Shizuku 后生效，开启后 AI 具备 ADB（`uid=2000`）或 Root 命令执行能力，请仅在需要时开启并在用完后立即暂停。
+在核心编码、双系统 Linux 与 Pi 生态之外，应用也附带了以下辅助能力（所有设备端扩展**默认全部关闭，0 Token 占用**）：
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-themes-reading-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-themes-reading-zh-light.webp" /><img src="docs/assets/scene-themes-reading-zh-light.webp" alt="OKLab 感知主题工坊与离线 Markdown、MathJax 4、Mermaid 12 排版预览" width="100%" /></picture>
+
+- **OKLab 主题工坊与离线富文本阅读**：内置 OKLab/OKHSL 59 项标准 Pi Theme Token 合成器（含 `Carbon`、`Warm Ink`、`Tokyo Night`、`Rosé Pine`、`Flexoki`、`Catppuccin`、`OLED` 等双模式预设），以及离线 Markdown、**MathJax 4**、**Mermaid 12**、**Copy Studio** 划选复制工作台与 Android 系统分享接收（`ACTION_SEND`）。
+- **按需开启的本机设备扩展** *（位于「设置 → 设备能力」，默认全关，未开启时零启动开销、零提示词注入）*：
+  - `android_shizuku`：接入官方 Shizuku AIDL `UserService`，按需执行 ADB / Root Shell 命令。
+  - `web_browser`：持久化硬件加速 Chromium WebView（支持 JS `eval`、正文提取、整页截图与矢量 PDF）。
+  - `media_library` & `studio`：可选的相册素材检索、Media3 硬件音视频管线、HyperFrames OES 渲染与 `pimedia` CLI（仅在开启对应能力时自动联动挂载内置媒体技能）。
+
+---
+
+## 数据、权限与安全边界
+
+- **零遥测**：无任何统计与广告 SDK，网络请求仅发往你配置的模型接口、MCP 服务器、软件包镜像与手动更新检查。
+- **路径安全与回环隔离**：会话导出与库命令内置符号链接路径越界防护；可选设备扩展仅通过 `127.0.0.1` + 每会话 256-bit Bearer Token 通信，并写入预写式 JSONL 审计日志。
+- **权限说明**：`INTERNET`（模型接口）、前台服务 + 唤醒锁 + 通知（后台回合保活）、`MANAGE_EXTERNAL_STORAGE`（仅主动选择外部文件夹作工作区时申请）；相册与 Shizuku 权限仅在主动启用对应扩展时请求。
 
 ---
 
 ## 给开发者
 
 <details>
-<summary>展开架构图、技术文档、CI 门禁、源码构建与素材生成命令</summary>
+<summary>展开架构图、技术文档、CI 门禁与源码构建命令</summary>
 
 ### 架构概览
 
 ```mermaid
 flowchart TB
     A["Android 原生界面（Kotlin · Jetpack Compose · Navigation 3）"]
-    B["离线渲染管线（GFM · MathJax 4 · Mermaid 12）· 虚拟 TUI · 多标签 PTY 终端 · 原生预览（PDF/SVG/ZIP/HTML/ExoPlayer）"]
+    B["移动虚拟 TUI · 多标签 PTY 终端 · 原生预览器 · 离线 Markdown/MathJax/Mermaid"]
     C["强类型 JSONL 帧协议（seq · epoch · backpressure）"]
     D["Node.js SDK 宿主（host.bundle.mjs + builtin:pi-android-bridge）"]
     E["官方 @earendil-works/pi-coding-agent 1.10.0 SDK"]
-    F1["系统 1：Ubuntu 24.04 ARM64 / Node 24\n(PRoot · Proroot · TAWCROOT · Root Chroot)"]
-    F2["系统 2：内置原生 Bionic Termux\n零容器开销 · 16 字节 ELF 重定位 · pimedia CLI"]
-    G["Android 原生硬件桥接（127.0.0.1 · 256-bit Bearer · 审计日志）\nPiStudioEngine 3 层管线 (Media3 无损直通 / 硬件音视频 / HyperFrames WebView OES + 456 离线组件) · WebView Browser · MediaStore · Shizuku UserService"]
+    F1["系统 1：Ubuntu 24.04 ARM64 / Node 24\n(TAWCROOT v8 · PRoot · Proroot · Root Chroot)"]
+    F2["系统 2：内置原生 Bionic Termux\n零容器开销 · 16 字节 ELF 重定位"]
 
     A --> B --> C <--> D --> E
     D --> F1
     D --> F2
-    D <--> G
 ```
 
-- **核心文档**：[架构设计](docs/sdk-host/architecture.md) · [通信协议](docs/sdk-host/protocol.md) · [SDK 升级指南](docs/sdk-host/upgrading.md) · [运行时引擎说明](docs/runtime-engines.md) · [工程规范 AGENTS.md](AGENTS.md)
-- **自动化门禁**：GitHub Actions 每次推送运行 6 项流水线（`tawcroot` NDK 源码编译、`SDK Host` 契约与运行态 394 项校验含冷启动 `import-audit`、`Static safety guards` 含冷启动守卫与双语校验、`JVM unit tests`、`APK modern36`、`APK sideload28`）。
+- **技术文档**：[架构设计](docs/sdk-host/architecture.md) · [通信协议](docs/sdk-host/protocol.md) · [SDK 升级指南](docs/sdk-host/upgrading.md) · [运行时引擎说明](docs/runtime-engines.md) · [工程规范 AGENTS.md](AGENTS.md)
+- **自动化门禁（每次推送 6 项 CI）**：`tawcroot` NDK 编译、`SDK Host` 契约与 394 项运行态校验（含冷启动 `import-audit`）、`Static safety guards`（冷启动与双语守卫）、`JVM unit tests`、`APK modern36`、`APK sideload28`。
 
 ### 从源码构建
 
@@ -277,45 +231,24 @@ flowchart TB
 git clone https://github.com/heikeyangle-code/pi-android.git
 cd pi-android
 
-# 1. 运行 SDK 宿主契约、运行态测试、pimedia CLI 测试与冷启动守卫
+# 1. 运行 SDK 宿主契约、运行态测试、冷启动守卫与单测
 node tools/sdk-host/contract.mjs
 node tools/sdk-host/test.mjs
-node --test tools/pimedia.test.mjs
 node tools/check-startup-perf.mjs
 ./gradlew :protocol:test :app:testDebugUnitTest
 
-# 2. 拉取内置运行时分包并编译 Release APK
+# 2. 拉取运行时分包并编译 Release APK
 node tools/fetch-runtime.mjs
 ./gradlew :app:assembleSideload28Release
 # 或 ./gradlew :app:assembleModern36Release
 ```
 
-### 重新生成 README 素材
-
-```bash
-# 需要本机已安装 Python 3、Playwright、Chromium、ffmpeg 与 cwebp
-python3 tools/readme-assets/render.py
-```
-
-脚本源码位于 [tools/readme-assets/](tools/readme-assets/)，输出目录为 [docs/assets/](docs/assets/)。
-
 </details>
-
-## 参与贡献
-
-欢迎提交 Issue 与 Pull Request，也欢迎到 QQ 群 **`1136663743`** 交流想法！改动代码前请先阅读 [AGENTS.md](AGENTS.md) 了解冷启动性能守卫、渲染约束与双语规范；若修改了 `app/src/main/assets/guest/sdk-host/` 或 `app/src/main/assets/pi-extensions/pi-android-bridge/`，提交前请运行 `node tools/sdk-host/build-bundle.mjs` 重新打包并验证测试通过。
 
 ## 许可证与致谢
 
-本项目采用 [MIT 许可证](LICENSE) 开源。安装包内随附的第三方组件按各自上游许可证分发，完整清单与许可证全文可在应用内 **设置 → 开源许可** 或仓库目录 [app/src/main/assets/licenses/](app/src/main/assets/licenses/) 中查阅。
+本项目采用 [MIT 许可证](LICENSE) 开源。安装包内随附的第三方组件按各自上游许可证分发，详见应用内 **设置 → 开源许可** 或 [app/src/main/assets/licenses/](app/src/main/assets/licenses/)。
 
-致谢以下开源与上游项目：
-
-- **[@earendil-works/pi-coding-agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)**：提供核心 Agent 会话、工具、扩展与 MCP 运行时能力。
-- **[AndroidX Jetpack Media3](https://developer.android.com/media/media3)**、**[AndroidX Navigation 3](https://developer.android.com/guide/navigation)** 与 **[AndroidX WebKit](https://developer.android.com/jetpack/androidx/releases/webkit)**：提供硬件视频合成（`Transformer`）、零拷贝 OES 纹理叠层（`Effect`）、音视频播放（`ExoPlayer`）、帧与元数据检测（`Inspector`）、双页预测返回导航、`ProfileStore` 与 `WebViewAssetLoader`。
-- **[Termux](https://github.com/termux)**：提供 `terminal-emulator`、`terminal-view`、`proot`、`libandroid-shmem` 与原生 Bionic 软件包生态。
-- **[proroot](https://github.com/coderredlab/proroot)**：提供可选的实验性容器运行时（专有组件，未修改原样分发，条款见 `proroot-license.txt`）。
-- **[wmww/tawc](https://github.com/wmww/tawc)**：提供实验性单进程 `seccomp` 容器后端 `tawcroot`（MIT）。
-- **离线富渲染引擎**：[Mermaid](https://github.com/mermaid-js/mermaid) 与 [MathJax](https://github.com/mathjax/MathJax) 提供图表与数学公式矢量渲染。
-- **Android 渲染与系统库**：[JetBrains Markdown](https://github.com/JetBrains/markdown)、[AndroidSVG](https://bigbadaboom.github.io/androidsvg/)、[jsoup](https://jsoup.org/)、[SnakeYAML](https://bitbucket.org/snakeyaml/snakeyaml) 与 [Shizuku API](https://github.com/RikkaApps/Shizuku-API)。
-- **随包字体**：IBM Plex Sans SC、JetBrains Mono、Geist Mono、Source Han Serif CN、LXGW WenKai。
+- **始祖项目**：**[earendil-works/pi](https://github.com/earendil-works/pi)**（源自 **[badlogic/pi-mono](https://github.com/badlogic/pi-mono)**）/ **`@earendil-works/pi-coding-agent`** —— 核心 Agent 运行时、工具、扩展与 MCP 能力。
+- **[Termux](https://github.com/termux)**（`terminal-emulator`、`terminal-view`、`proot` 与原生 Bionic 生态）、**[wmww/tawc](https://github.com/wmww/tawc)**（`tawcroot`）与 **[proroot](https://github.com/coderredlab/proroot)**。
+- **[AndroidX Navigation 3](https://developer.android.com/guide/navigation)**、**[Jetpack Media3](https://developer.android.com/media/media3)**、**[AndroidX WebKit](https://developer.android.com/jetpack/androidx/releases/webkit)**、**[Shizuku API](https://github.com/RikkaApps/Shizuku-API)**、**[Mermaid](https://github.com/mermaid-js/mermaid)**、**[MathJax](https://github.com/mathjax/MathJax)** 与随包字体（IBM Plex Sans SC、JetBrains Mono、Geist Mono、Source Han Serif CN、LXGW WenKai）。
