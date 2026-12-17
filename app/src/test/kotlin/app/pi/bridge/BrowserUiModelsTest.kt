@@ -101,4 +101,55 @@ class BrowserUiModelsTest {
             normalizeBrowserUrlForViewMode("https://m.unknown-custom.example/path", toDesktop = true),
         )
     }
+
+    @Test
+    fun browserDisplayModeFromId_handlesExplicitAndLegacyValues() {
+        assertEquals(BrowserDisplayMode.Auto, BrowserDisplayMode.fromId("auto"))
+        assertEquals(BrowserDisplayMode.AlwaysShow, BrowserDisplayMode.fromId("always_show"))
+        assertEquals(BrowserDisplayMode.Background, BrowserDisplayMode.fromId("background"))
+        assertEquals(BrowserDisplayMode.AlwaysShow, BrowserDisplayMode.fromId(null, legacyDefaultHeaded = true))
+        assertEquals(BrowserDisplayMode.Auto, BrowserDisplayMode.fromId(null, legacyDefaultHeaded = false))
+        assertEquals(BrowserDisplayMode.Auto, BrowserDisplayMode.fromId("unknown_value", legacyDefaultHeaded = false))
+    }
+
+    @Test
+    fun shouldAutoOpenBrowserOverlay_enforcesChatForegroundAndDisplayModes() {
+        // Never auto-open when user is outside Chat screen (Settings / Workbench / Terminal / Sessions)
+        for (mode in BrowserDisplayMode.values()) {
+            assertFalse(shouldAutoOpenBrowserOverlay(mode, requestedHeaded = true, isUserRequest = true, isChatForeground = false))
+            assertFalse(shouldAutoOpenBrowserOverlay(mode, requestedHeaded = true, isUserRequest = false, isChatForeground = false))
+            assertFalse(shouldAutoOpenBrowserOverlay(mode, requestedHeaded = false, isUserRequest = true, isChatForeground = false))
+        }
+
+        // Background mode never auto-opens even on Chat
+        assertFalse(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Background, requestedHeaded = true, isUserRequest = true, isChatForeground = true))
+        assertFalse(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Background, requestedHeaded = true, isUserRequest = false, isChatForeground = true))
+
+        // Auto mode: background browsing stays silent; explicit headed or request_user opens on Chat
+        assertFalse(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Auto, requestedHeaded = null, isUserRequest = false, isChatForeground = true))
+        assertFalse(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Auto, requestedHeaded = false, isUserRequest = false, isChatForeground = true))
+        assertTrue(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Auto, requestedHeaded = true, isUserRequest = false, isChatForeground = true))
+        assertTrue(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.Auto, requestedHeaded = null, isUserRequest = true, isChatForeground = true))
+
+        // AlwaysShow mode: opens on Chat unless explicitly opted out via headed=false
+        assertTrue(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.AlwaysShow, requestedHeaded = null, isUserRequest = false, isChatForeground = true))
+        assertTrue(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.AlwaysShow, requestedHeaded = true, isUserRequest = false, isChatForeground = true))
+        assertFalse(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.AlwaysShow, requestedHeaded = false, isUserRequest = false, isChatForeground = true))
+        assertTrue(shouldAutoOpenBrowserOverlay(BrowserDisplayMode.AlwaysShow, requestedHeaded = false, isUserRequest = true, isChatForeground = true))
+    }
+
+    @Test
+    fun normalizeBrowserRef_acceptsStandardShorthandFormats() {
+        assertEquals("e1", normalizeBrowserRef("e1"))
+        assertEquals("e42", normalizeBrowserRef("@e42"))
+        assertEquals("e7", normalizeBrowserRef("[e7]"))
+        assertEquals("e12", normalizeBrowserRef("  E12  "))
+        assertEquals("e9", normalizeBrowserRef("[@e9]"))
+        assertNull(normalizeBrowserRef(null))
+        assertNull(normalizeBrowserRef(""))
+        assertNull(normalizeBrowserRef("e0"))
+        assertNull(normalizeBrowserRef("button#submit"))
+        assertNull(normalizeBrowserRef("e12x"))
+    }
 }
+

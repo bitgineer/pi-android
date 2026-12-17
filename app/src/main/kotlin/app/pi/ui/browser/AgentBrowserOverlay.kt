@@ -20,15 +20,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -84,9 +81,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.pi.bridge.BrowserDisplayMode
 import app.pi.bridge.BrowserTabSummary
 import app.pi.bridge.BrowserUiState
 import app.pi.bridge.BrowserUserRequest
+import app.pi.bridge.DeviceCapabilityStore
 import app.pi.bridge.HeadlessBrowserEngine
 import app.pi.bridge.extractBrowserDisplayHost
 import app.pi.i18n.tr
@@ -98,28 +97,44 @@ import app.pi.ui.components.piCeramicSurface
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piFloatingCapsuleShadow
 import app.pi.ui.components.piInteractiveSurface
-import app.pi.ui.components.piSurface
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 
 /**
  * Decoupled root-level host for Pi's built-in dual-mode browser:
- *  - Renders a compact floating ceramic pill when a background browser session is alive and minimized.
- *  - Renders the full headed interactive browser overlay when expanded by the user or by
- *    `web_browser(action="request_user")` / `headed=true`.
- *
- * Mounted once in `PiRoot` alongside `ExtensionUiHost` — zero coupling with Pi engine or
- * `ChatScreen` transcript state.
+ *  - Tracks whether the Chat screen is in the foreground so AI-initiated auto-opens never
+ *    interrupt Settings, Workbench, Terminal, or Sessions.
+ *  - Shows a minimal floating ceramic pill on Chat when background tabs are alive (or anywhere
+ *    only when AI is actively waiting for user login/CAPTCHA assistance).
+ *  - Renders the full interactive browser overlay when expanded.
  */
 @Composable
-fun AgentBrowserHost(modifier: Modifier = Modifier) {
+fun AgentBrowserHost(
+    isChatForeground: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
     val uiState by HeadlessBrowserEngine.uiState.collectAsStateWithLifecycle()
 
+    LaunchedEffect(Unit) {
+        val mode = runCatching { DeviceCapabilityStore.get(context).getBrowserDisplayMode() }
+            .getOrDefault(BrowserDisplayMode.Auto)
+        HeadlessBrowserEngine.syncDisplayMode(mode)
+    }
+
+    LaunchedEffect(isChatForeground) {
+        HeadlessBrowserEngine.setChatForeground(isChatForeground)
+    }
+
+    val showFloatingPill = !uiState.overlayVisible && (
+        uiState.pendingUserRequest != null || (isChatForeground && uiState.hasActiveSessions)
+        )
+
     Box(modifier = modifier.fillMaxSize()) {
-        // Minimized floating status pill below the top floating bar when any tab is alive.
+        // Compact floating pill below top bar when minimized on Chat (or when assistance is waiting).
         AnimatedVisibility(
-            visible = !uiState.overlayVisible && uiState.hasActiveSessions,
+            visible = showFloatingPill,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -139,8 +154,8 @@ fun AgentBrowserHost(modifier: Modifier = Modifier) {
         AnimatedVisibility(
             visible = uiState.overlayVisible,
             modifier = Modifier.fillMaxSize(),
-            enter = slideInVertically(PiMotion.gentle()) { (it * 0.14f).toInt() } + fadeIn(PiMotion.tweenQuick()),
-            exit = slideOutVertically(PiMotion.quick()) { (it * 0.14f).toInt() } + fadeOut(PiMotion.tweenFast()),
+            enter = slideInVertically(PiMotion.gentle()) { (it * 0.12f).toInt() } + fadeIn(PiMotion.tweenQuick()),
+            exit = slideOutVertically(PiMotion.quick()) { (it * 0.12f).toInt() } + fadeOut(PiMotion.tweenFast()),
             label = "browser-headed-overlay",
         ) {
             HeadedBrowserOverlay(uiState = uiState)
@@ -157,15 +172,16 @@ private fun BrowserFloatingPill(
     val palette = PiTheme.palette
     val isDark = PiTheme.isDark
     val active = uiState.activeTab
+    val needsAssist = uiState.pendingUserRequest != null
     val host = remember(active?.url, active?.title) {
         extractBrowserDisplayHost(active?.url).ifEmpty {
-            active?.title?.take(24).orEmpty()
+            active?.title?.take(22).orEmpty()
         }
     }
-    val isBusy = uiState.agentActionLabel != null || active?.loading == true
+    val isBusy = needsAssist || uiState.agentActionLabel != null || active?.loading == true
     val pulseTransition = rememberInfiniteTransition(label = "browser-pill-pulse")
     val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = if (isBusy) 0.35f else 1f,
+        initialValue = if (isBusy) 0.38f else 1f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 760),
@@ -174,11 +190,13 @@ private fun BrowserFloatingPill(
         label = "browser-pill-dot",
     )
     val dotColor = when {
+        needsAssist -> palette.warning
         isBusy -> palette.accent
         active?.frozen == true -> palette.dim
         else -> palette.success
     }
     val label = when {
+        needsAssist -> tr("需要你在浏览器协助 · 点此打开", "Browser needs your input · Tap to open")
         uiState.agentActionLabel != null -> uiState.agentActionLabel
         host.isNotEmpty() -> host
         else -> tr("内置浏览器", "Built-in Browser")
@@ -206,9 +224,9 @@ private fun BrowserFloatingPill(
                         haptic = PiHaptic.Tick,
                         onClick = onExpand,
                     )
-                    .padding(start = 11.dp, end = 9.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 12.dp, end = if (needsAssist) 12.dp else 9.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -217,21 +235,15 @@ private fun BrowserFloatingPill(
                         .clip(CircleShape)
                         .background(dotColor),
                 )
-                Icon(
-                    imageVector = PiIcons.Language,
-                    contentDescription = null,
-                    modifier = Modifier.size(13.5.dp),
-                    tint = palette.muted,
-                )
                 Text(
                     text = label,
-                    modifier = Modifier.widthIn(max = 176.dp),
+                    modifier = Modifier.widthIn(max = if (needsAssist) 232.dp else 172.dp),
                     style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                    color = palette.text,
+                    color = if (needsAssist) palette.warning else palette.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (uiState.sessions.size > 1) {
+                if (!needsAssist && uiState.sessions.size > 1) {
                     Text(
                         text = "${uiState.sessions.size}",
                         modifier = Modifier
@@ -244,29 +256,31 @@ private fun BrowserFloatingPill(
                     )
                 }
             }
-            Box(
-                modifier = Modifier
-                    .width(PiSpacing.hairlineThin)
-                    .height(14.dp)
-                    .background(palette.borderMuted.copy(alpha = 0.55f)),
-            )
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .piClickable(
-                        pressedScale = PiMotion.pressScaleStrong,
-                        haptic = PiHaptic.Tick,
-                        onClick = onCloseAll,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = PiIcons.Close,
-                    contentDescription = tr("关闭内置浏览器", "Close built-in browser"),
-                    modifier = Modifier.size(13.5.dp),
-                    tint = palette.muted,
+            if (!needsAssist) {
+                Box(
+                    modifier = Modifier
+                        .width(PiSpacing.hairlineThin)
+                        .height(14.dp)
+                        .background(palette.borderMuted.copy(alpha = 0.55f)),
                 )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .piClickable(
+                            pressedScale = PiMotion.pressScaleStrong,
+                            haptic = PiHaptic.Tick,
+                            onClick = onCloseAll,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PiIcons.Close,
+                        contentDescription = tr("关闭内置浏览器", "Close built-in browser"),
+                        modifier = Modifier.size(13.5.dp),
+                        tint = palette.muted,
+                    )
+                }
             }
         }
     }
@@ -277,6 +291,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val palette = PiTheme.palette
+    val isDark = PiTheme.isDark
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val urlFocusRequester = remember { FocusRequester() }
@@ -288,12 +303,17 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
     }
     var urlFocused by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var tabStripExpanded by remember { mutableStateOf(false) }
     var clearedNotice by remember { mutableStateOf(false) }
 
     LaunchedEffect(activeTab?.url, urlFocused) {
         if (!urlFocused) {
             urlDraft = activeTab?.url.orEmpty()
         }
+    }
+
+    LaunchedEffect(uiState.sessions.size) {
+        if (uiState.sessions.isEmpty()) tabStripExpanded = false
     }
 
     LaunchedEffect(clearedNotice) {
@@ -303,11 +323,21 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
         }
     }
 
+    val minimizeOverlay = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        HeadlessBrowserEngine.hideOverlay()
+    }
+
     BackHandler(enabled = uiState.overlayVisible) {
         when {
+            urlFocused -> {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
             activeTab?.canGoBack == true -> HeadlessBrowserEngine.goBack(activeTab.id)
             uiState.blankTabActive && uiState.hasActiveSessions -> HeadlessBrowserEngine.openOverlay()
-            else -> HeadlessBrowserEngine.hideOverlay()
+            else -> minimizeOverlay()
         }
     }
 
@@ -325,7 +355,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
         color = MaterialTheme.colorScheme.background,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // -------------------------------------------------- Top Chrome ----
+            // -------------------------------------------------- Top Omnibox ----
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -335,52 +365,26 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                         .fillMaxWidth()
                         .statusBarsPadding(),
                 ) {
-                    // Compact tab bar when >1 tab or creating a new tab.
-                    if (uiState.sessions.size > 1 || uiState.blankTabActive) {
-                        BrowserTabStrip(
-                            tabs = uiState.sessions,
-                            activeTabId = activeTab?.id,
-                            blankTabActive = uiState.blankTabActive,
-                            onSelect = { HeadlessBrowserEngine.selectOverlaySession(it) },
-                            onClose = { HeadlessBrowserEngine.closeSessionFromUser(it) },
-                            onNewTab = {
-                                HeadlessBrowserEngine.startNewBlankTab()
-                                runCatching { urlFocusRequester.requestFocus() }
-                            },
-                        )
-                    }
-
-                    // Address & primary controls row.
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        BrowserIconButton(
-                            icon = PiIcons.ChevronDown,
-                            contentDescription = tr("收起浏览器", "Minimize browser"),
-                            onClick = {
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                                HeadlessBrowserEngine.hideOverlay()
-                            },
-                        )
-
-                        // Editable URL / search capsule.
                         val isHttps = activeTab?.url?.startsWith("https://", ignoreCase = true) == true
                         val displayHost = remember(activeTab?.url) { extractBrowserDisplayHost(activeTab?.url) }
-                        val barShape = RoundedCornerShape(14.dp)
+                        val barShape = RoundedCornerShape(21.dp)
                         val barBorderColor = if (urlFocused) {
                             palette.accent.copy(alpha = 0.72f)
                         } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (PiTheme.isDark) 0.55f else 0.75f)
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.42f else 0.65f)
                         }
+
                         Row(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(40.dp)
+                                .height(42.dp)
                                 .clip(barShape)
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                 .border(
@@ -388,15 +392,15 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     color = barBorderColor,
                                     shape = barShape,
                                 )
-                                .padding(horizontal = 11.dp),
+                                .padding(start = 13.dp, end = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = if (isHttps) PiIcons.Verified else PiIcons.Language,
+                                imageVector = if (isHttps) PiIcons.Verified else PiIcons.Search,
                                 contentDescription = null,
                                 modifier = Modifier.size(15.dp),
-                                tint = if (isHttps) palette.success else palette.muted,
+                                tint = if (isHttps) palette.success else palette.dim,
                             )
                             Box(
                                 modifier = Modifier.weight(1f),
@@ -432,7 +436,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     decorationBox = { inner ->
                                         if ((if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft }).isEmpty()) {
                                             Text(
-                                                text = tr("输入网址或搜索内容…", "Enter URL or search…"),
+                                                text = tr("搜索或输入网址", "Search or enter URL"),
                                                 style = PiType.body,
                                                 color = palette.dim,
                                                 maxLines = 1,
@@ -446,7 +450,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                             if (urlFocused && urlDraft.isNotEmpty()) {
                                 Box(
                                     modifier = Modifier
-                                        .size(24.dp)
+                                        .size(28.dp)
                                         .clip(CircleShape)
                                         .piClickable(
                                             pressedScale = PiMotion.pressScaleStrong,
@@ -463,30 +467,9 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     )
                                 }
                             } else if (activeTab != null) {
-                                if (activeTab.desktopMode) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(palette.accent.copy(alpha = if (PiTheme.isDark) 0.22f else 0.14f))
-                                            .piClickable(
-                                                pressedScale = PiMotion.pressScaleStrong,
-                                                haptic = PiHaptic.Tick,
-                                                onClick = { HeadlessBrowserEngine.toggleDesktopMode(context, activeTab.id) },
-                                            )
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = tr("桌面", "PC"),
-                                            style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.accent,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
                                 Box(
                                     modifier = Modifier
-                                        .size(26.dp)
+                                        .size(28.dp)
                                         .clip(CircleShape)
                                         .piClickable(
                                             pressedScale = PiMotion.pressScaleStrong,
@@ -497,7 +480,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                 ) {
                                     Icon(
                                         imageVector = if (activeTab.loading) PiIcons.Close else PiIcons.Refresh,
-                                        contentDescription = if (activeTab.loading) tr("停止加载", "Stop loading") else tr("刷新页面", "Reload"),
+                                        contentDescription = if (activeTab.loading) tr("停止加载", "Stop") else tr("刷新", "Reload"),
                                         modifier = Modifier.size(15.dp),
                                         tint = palette.muted,
                                     )
@@ -507,9 +490,9 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
 
                         // Overflow actions menu.
                         Box {
-                            BrowserIconButton(
+                            BrowserTopIconButton(
                                 icon = PiIcons.MoreHorizontal,
-                                contentDescription = tr("浏览器选项", "Browser options"),
+                                contentDescription = tr("更多选项", "More options"),
                                 onClick = { menuExpanded = true },
                             )
                             DropdownMenu(
@@ -518,7 +501,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                             ) {
                                 if (uiState.sessions.size < 3) {
                                     DropdownMenuItem(
-                                        text = { Text(tr("新建空白标签页", "New tab"), style = PiType.body) },
+                                        text = { Text(tr("新建标签页", "New tab"), style = PiType.body) },
                                         leadingIcon = {
                                             Icon(PiIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                         },
@@ -554,7 +537,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     )
                                     if (activeTab.url.startsWith("http://", true) || activeTab.url.startsWith("https://", true)) {
                                         DropdownMenuItem(
-                                            text = { Text(tr("在系统浏览器中打开", "Open in external browser"), style = PiType.body) },
+                                            text = { Text(tr("用系统浏览器打开", "Open in external browser"), style = PiType.body) },
                                             leadingIcon = {
                                                 Icon(PiIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                                             },
@@ -595,7 +578,28 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                         }
                     }
 
-                    // Smooth thin loading bar + hairline divider.
+                    // Collapsible tab strip when >1 tab, blank tab active, or toggled via tab counter.
+                    AnimatedVisibility(
+                        visible = tabStripExpanded || uiState.sessions.size > 1 || uiState.blankTabActive,
+                        enter = expandVertically(PiMotion.quick()) + fadeIn(PiMotion.tweenFast()),
+                        exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
+                    ) {
+                        BrowserTabStrip(
+                            tabs = uiState.sessions,
+                            activeTabId = activeTab?.id,
+                            blankTabActive = uiState.blankTabActive,
+                            onSelect = {
+                                HeadlessBrowserEngine.selectOverlaySession(it)
+                            },
+                            onClose = { HeadlessBrowserEngine.closeSessionFromUser(it) },
+                            onNewTab = {
+                                HeadlessBrowserEngine.startNewBlankTab()
+                                runCatching { urlFocusRequester.requestFocus() }
+                            },
+                        )
+                    }
+
+                    // Thin progress bar / hairline divider.
                     val animatedProgress by animateFloatAsState(
                         targetValue = if (activeTab?.loading == true) (activeTab.progress / 100f).coerceIn(0.08f, 1f) else 0f,
                         animationSpec = tween(durationMillis = 180),
@@ -612,7 +616,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                         } else {
                             HorizontalDivider(
                                 thickness = PiSpacing.hairlineThin,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                             )
                         }
                     }
@@ -634,7 +638,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                 )
             }
 
-            // -------------------------------------------- WebView / Start ----
+            // -------------------------------------------- WebView / Home ----
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -665,7 +669,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                 }
             }
 
-            // ---------------------------------------------- Bottom Action Dock ----
+            // ------------------------------------------ Symmetric Bottom Bar ----
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -678,9 +682,11 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                 ) {
                     HorizontalDivider(
                         thickness = PiSpacing.hairlineThin,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                     )
                     if (pendingReq != null) {
+                        // Equal-width symmetric confirmation bar for human-in-the-loop assistance.
+                        val keepWatching = uiState.displayMode == BrowserDisplayMode.AlwaysShow
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -694,7 +700,7 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     .height(42.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(13.dp),
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         role = Role.Button,
                                         pressedScale = PiMotion.pressScale,
@@ -711,11 +717,11 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                             }
                             Box(
                                 modifier = Modifier
-                                    .weight(1.8f)
+                                    .weight(1f)
                                     .height(42.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Card,
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(13.dp),
                                         containerColor = palette.accent,
                                         borderColor = Color.Transparent,
                                         role = Role.Button,
@@ -736,118 +742,149 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                         tint = Color.White,
                                     )
                                     Text(
-                                        text = tr("已完成，交给 AI 继续", "Done, Hand Back to AI"),
+                                        text = if (keepWatching) {
+                                            tr("已完成", "Done")
+                                        } else {
+                                            tr("完成并返回", "Done")
+                                        },
                                         style = PiType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
                                         color = Color.White,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                         }
                     } else {
+                        // Balanced 5-slot mobile browser bar: Back | Forward | Desktop/Mobile | Tabs | 回会话
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                .height(50.dp)
+                                .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            BrowserIconButton(
-                                icon = PiIcons.ArrowBack,
-                                contentDescription = tr("后退", "Back"),
+                            BrowserDockSlot(
+                                modifier = Modifier.weight(1f),
                                 enabled = activeTab?.canGoBack == true,
                                 onClick = { activeTab?.let { HeadlessBrowserEngine.goBack(it.id) } },
-                            )
-                            BrowserIconButton(
-                                icon = PiIcons.ArrowForward,
-                                contentDescription = tr("前进", "Forward"),
+                            ) {
+                                Icon(
+                                    imageVector = PiIcons.ArrowBack,
+                                    contentDescription = tr("后退", "Back"),
+                                    modifier = Modifier.size(20.dp),
+                                    tint = if (activeTab?.canGoBack == true) palette.text.copy(alpha = 0.86f) else palette.dim.copy(alpha = 0.36f),
+                                )
+                            }
+
+                            BrowserDockSlot(
+                                modifier = Modifier.weight(1f),
                                 enabled = activeTab?.canGoForward == true,
                                 onClick = { activeTab?.let { HeadlessBrowserEngine.goForward(it.id) } },
-                            )
-                            if (activeTab != null) {
-                                val takeoverActive = uiState.userTakeover
-                                Row(
+                            ) {
+                                Icon(
+                                    imageVector = PiIcons.ArrowForward,
+                                    contentDescription = tr("前进", "Forward"),
+                                    modifier = Modifier.size(20.dp),
+                                    tint = if (activeTab?.canGoForward == true) palette.text.copy(alpha = 0.86f) else palette.dim.copy(alpha = 0.36f),
+                                )
+                            }
+
+                            // Instant Desktop <-> Mobile view toggle right at thumb reach.
+                            val isDesktop = activeTab?.desktopMode == true
+                            BrowserDockSlot(
+                                modifier = Modifier.weight(1f),
+                                enabled = activeTab != null,
+                                onClick = { activeTab?.let { HeadlessBrowserEngine.toggleDesktopMode(context, it.id) } },
+                            ) {
+                                Box(
                                     modifier = Modifier
-                                        .height(34.dp)
-                                        .piInteractiveSurface(
-                                            depth = PiDepth.Flat,
-                                            shape = RoundedCornerShape(10.dp),
-                                            containerColor = if (takeoverActive) {
-                                                palette.warning.copy(alpha = if (PiTheme.isDark) 0.20f else 0.12f)
-                                            } else {
-                                                Color.Transparent
-                                            },
-                                            borderColor = if (takeoverActive) {
-                                                palette.warning.copy(alpha = 0.45f)
-                                            } else {
-                                                Color.Transparent
-                                            },
-                                            role = Role.Button,
-                                            pressedScale = PiMotion.pressScale,
-                                            haptic = PiHaptic.Tick,
-                                            onClick = { HeadlessBrowserEngine.setUserTakeover(!takeoverActive) },
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(
+                                            if (isDesktop) palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f)
+                                            else Color.Transparent,
                                         )
-                                        .padding(horizontal = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(
-                                        imageVector = PiIcons.Touch,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp),
-                                        tint = if (takeoverActive) palette.warning else palette.muted,
-                                    )
                                     Text(
-                                        text = if (takeoverActive) tr("接管中", "Paused AI") else tr("接管", "Take Over"),
-                                        style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                                        color = if (takeoverActive) palette.warning else palette.muted,
+                                        text = if (isDesktop) tr("桌面", "PC") else tr("移动", "Mob"),
+                                        style = PiType.label.copy(fontWeight = if (isDesktop) FontWeight.SemiBold else FontWeight.Medium),
+                                        color = when {
+                                            activeTab == null -> palette.dim.copy(alpha = 0.36f)
+                                            isDesktop -> palette.accent
+                                            else -> palette.text.copy(alpha = 0.78f)
+                                        },
+                                        maxLines = 1,
                                     )
                                 }
                             }
-                            Spacer(Modifier.weight(1f))
-                            // Primary handoff pill: minimizes back to chat while keeping the session live for AI.
-                            val hasPage = activeTab != null
-                            Row(
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .piInteractiveSurface(
-                                        depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(999.dp),
-                                        containerColor = if (hasPage) {
-                                            palette.accent.copy(alpha = if (PiTheme.isDark) 0.22f else 0.12f)
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHigh
-                                        },
-                                        borderColor = if (hasPage) {
-                                            palette.accent.copy(alpha = 0.42f)
-                                        } else {
-                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                                        },
-                                        role = Role.Button,
-                                        pressedScale = PiMotion.pressScale,
-                                        haptic = PiHaptic.Click,
-                                        onClick = {
-                                            focusManager.clearFocus(force = true)
-                                            keyboardController?.hide()
-                                            HeadlessBrowserEngine.hideOverlay()
-                                        },
-                                    )
-                                    .padding(horizontal = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+
+                            // Classic mobile browser tab counter badge.
+                            val tabCount = uiState.sessions.size
+                            BrowserDockSlot(
+                                modifier = Modifier.weight(1f),
+                                enabled = true,
+                                onClick = {
+                                    if (tabCount == 0) {
+                                        runCatching { urlFocusRequester.requestFocus() }
+                                    } else {
+                                        tabStripExpanded = !tabStripExpanded
+                                    }
+                                },
                             ) {
-                                Icon(
-                                    imageVector = if (hasPage) PiIcons.Bot else PiIcons.Compress,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp),
-                                    tint = if (hasPage) palette.accent else palette.muted,
-                                )
-                                Text(
-                                    text = if (hasPage) tr("回对话交给 AI", "Hand Off to AI") else tr("返回对话", "Back to Chat"),
-                                    style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (hasPage) palette.accent else palette.text,
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.72f),
+                                            shape = RoundedCornerShape(6.dp),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (tabCount > 0) "$tabCount" else "+",
+                                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.84f),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            // Clean, unambiguous minimize back to chat.
+                            BrowserDockSlot(
+                                modifier = Modifier.weight(1.25f),
+                                enabled = true,
+                                onClick = minimizeOverlay,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                        .border(
+                                            width = PiSpacing.hairlineThin,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.45f else 0.7f),
+                                            shape = RoundedCornerShape(999.dp),
+                                        )
+                                        .padding(horizontal = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = PiIcons.ChevronDown,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = palette.text.copy(alpha = 0.82f),
+                                    )
+                                    Text(
+                                        text = tr("回会话", "Chat"),
+                                        style = PiType.label.copy(fontWeight = FontWeight.Medium),
+                                        color = palette.text,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -871,7 +908,7 @@ private fun BrowserTabStrip(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp),
+            .padding(start = 12.dp, end = 12.dp, bottom = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -890,7 +927,7 @@ private fun BrowserTabStrip(
                     )
                     .border(
                         width = PiSpacing.hairlineThin,
-                        color = if (selected) palette.accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        color = if (selected) palette.accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                         shape = shape,
                     )
                     .piClickable(
@@ -898,7 +935,7 @@ private fun BrowserTabStrip(
                         haptic = PiHaptic.Tick,
                         onClick = { onSelect(tab.id) },
                     )
-                    .padding(start = 9.dp, end = 4.dp),
+                    .padding(start = 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
@@ -972,7 +1009,7 @@ private fun BrowserStatusStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.accent.copy(alpha = if (isDark) 0.16f else 0.09f))
+                    .background(palette.accent.copy(alpha = if (isDark) 0.15f else 0.08f))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -980,12 +1017,12 @@ private fun BrowserStatusStrip(
                 Icon(
                     imageVector = PiIcons.Sparkles,
                     contentDescription = null,
-                    modifier = Modifier.padding(top = 1.dp).size(16.dp),
+                    modifier = Modifier.padding(top = 1.dp).size(15.dp),
                     tint = palette.accent,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = tr("AI 请求你协助完成交互", "AI requested your assistance"),
+                        text = tr("需要你协助完成操作", "Your input is needed"),
                         style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.accent,
                     )
@@ -1015,7 +1052,7 @@ private fun BrowserStatusStrip(
                     tint = palette.success,
                 )
                 Text(
-                    text = tr("已清除内置浏览器的登录态与缓存", "Cleared built-in browser cookies & cache"),
+                    text = tr("已清除登录态与站点数据", "Cleared cookies & site data"),
                     style = PiType.caption,
                     color = palette.success,
                 )
@@ -1025,7 +1062,7 @@ private fun BrowserStatusStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.accent.copy(alpha = if (isDark) 0.14f else 0.08f))
+                    .background(palette.accent.copy(alpha = if (isDark) 0.14f else 0.07f))
                     .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1044,63 +1081,76 @@ private fun BrowserStatusStrip(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = tr("我来接管", "Take Over"),
-                    style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
-                    color = palette.accent,
+                Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
+                        .background(palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f))
                         .piClickable(
                             pressedScale = PiMotion.pressScale,
                             haptic = PiHaptic.Tick,
                             onClick = { onToggleTakeover(true) },
                         )
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                )
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = tr("暂停 AI", "Pause AI"),
+                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.accent,
+                    )
+                }
             }
         }
         userTakeover -> {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.warning.copy(alpha = if (isDark) 0.16f else 0.10f))
+                    .background(palette.warning.copy(alpha = if (isDark) 0.16f else 0.09f))
                     .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = PiIcons.Touch,
+                    imageVector = PiIcons.Pause,
                     contentDescription = null,
                     modifier = Modifier.size(14.dp),
                     tint = palette.warning,
                 )
                 Text(
-                    text = tr("你正在手动操作，AI 写入已暂停", "Manual takeover active · AI actions paused"),
+                    text = tr("已暂停 AI，你可自由操作页面", "AI paused · browse freely"),
                     modifier = Modifier.weight(1f),
                     style = PiType.caption,
                     color = palette.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = tr("交还 AI", "Resume AI"),
-                    style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
-                    color = palette.warning,
+                Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
+                        .background(palette.warning.copy(alpha = if (isDark) 0.22f else 0.14f))
                         .piClickable(
                             pressedScale = PiMotion.pressScale,
                             haptic = PiHaptic.Tick,
                             onClick = { onToggleTakeover(false) },
                         )
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                )
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = tr("恢复 AI", "Resume AI"),
+                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.warning,
+                    )
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private data class BrowserQuickSite(
+    val title: String,
+    val monogram: String,
+    val url: String,
+)
+
 @Composable
 private fun BrowserStartSurface(
     onQuickNavigate: (String) -> Unit,
@@ -1108,126 +1158,185 @@ private fun BrowserStartSurface(
 ) {
     val palette = PiTheme.palette
     val isDark = PiTheme.isDark
-    val quickSites = remember {
-        listOf(
-            "GitHub" to "https://github.com",
-            "Bing" to "https://www.bing.com",
-            "Wikipedia" to "https://en.wikipedia.org",
-        )
-    }
+    val quickSites = listOf(
+        BrowserQuickSite("Bing", "B", "https://www.bing.com"),
+        BrowserQuickSite("GitHub", "GH", "https://github.com"),
+        BrowserQuickSite(tr("知乎", "Wiki"), tr("知", "W"), tr("https://www.zhihu.com", "https://en.wikipedia.org")),
+        BrowserQuickSite(tr("B 站", "HN"), tr("B", "Y"), tr("https://www.bilibili.com", "https://news.ycombinator.com")),
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 28.dp),
+            .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(58.dp)
-                .piSurface(
-                    depth = PiDepth.Card,
-                    shape = CircleShape,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    borderColor = palette.accent.copy(alpha = 0.25f),
-                    borderWidth = 0.85.dp,
+                .size(52.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.accent.copy(alpha = if (isDark) 0.18f else 0.10f))
+                .border(
+                    width = PiSpacing.hairlineThin,
+                    color = palette.accent.copy(alpha = if (isDark) 0.34f else 0.24f),
+                    shape = RoundedCornerShape(16.dp),
                 ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = PiIcons.Language,
                 contentDescription = null,
-                modifier = Modifier.size(26.dp),
+                modifier = Modifier.size(24.dp),
                 tint = palette.accent,
             )
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
             text = tr("内置浏览器", "Built-in Browser"),
             style = PiType.title.copy(fontWeight = FontWeight.SemiBold),
             color = palette.text,
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             text = tr(
-                "输入任意网址打开或提前完成登录，点击底部「回对话交给 AI」即可让助手直接操作当前页面。",
-                "Open any website or sign in first, then tap \"Hand Off to AI\" below so the assistant can continue directly on this page.",
+                "直接访问或登录网站，回到会话即可让 AI 接着操作",
+                "Browse or sign in here, then return to chat to continue with AI",
             ),
             style = PiType.caption,
             color = palette.muted,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(20.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Spacer(Modifier.height(22.dp))
+
+        // Clean tappable search/URL entry card.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .border(
+                    width = PiSpacing.hairlineThin,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.5f else 0.72f),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                .piClickable(
+                    pressedScale = PiMotion.pressScaleSubtle,
+                    haptic = PiHaptic.Tick,
+                    onClick = onFocusUrl,
+                )
+                .padding(horizontal = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            for ((name, url) in quickSites) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(
-                        PiSpacing.hairlineThin,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.6f else 0.78f),
-                    ),
-                    modifier = Modifier.piClickable(
-                        pressedScale = PiMotion.pressScale,
-                        haptic = PiHaptic.Tick,
-                        onClick = { onQuickNavigate(url) },
-                    ),
+            Icon(
+                imageVector = PiIcons.Search,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = palette.dim,
+            )
+            Text(
+                text = tr("搜索或输入网址…", "Search or enter URL…"),
+                style = PiType.body,
+                color = palette.dim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        // Symmetric 4-column quick-access grid.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            for (site in quickSites) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .border(
+                            width = PiSpacing.hairlineThin,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.42f else 0.6f),
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        .piClickable(
+                            pressedScale = PiMotion.pressScale,
+                            haptic = PiHaptic.Tick,
+                            onClick = { onQuickNavigate(site.url) },
+                        )
+                        .padding(vertical = 12.dp, horizontal = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = site.monogram,
+                            style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.text,
+                            maxLines = 1,
+                        )
+                    }
                     Text(
-                        text = name,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                        style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                        color = palette.text,
+                        text = site.title,
+                        style = PiType.label,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = palette.accent.copy(alpha = if (isDark) 0.18f else 0.10f),
-                border = BorderStroke(PiSpacing.hairlineThin, palette.accent.copy(alpha = 0.35f)),
-                modifier = Modifier.piClickable(
-                    pressedScale = PiMotion.pressScale,
-                    haptic = PiHaptic.Tick,
-                    onClick = onFocusUrl,
-                ),
-            ) {
-                Text(
-                    text = tr("输入网址…", "Enter URL…"),
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                    color = palette.accent,
-                )
-            }
         }
-        Spacer(Modifier.height(28.dp))
-        Text(
-            text = tr(
-                "登录态独立保留 · 后台 10 秒自动休眠 · 切会话自动释放内存",
-                "Persistent profile · Auto-sleeps after 10s in background · Clears on chat switch",
-            ),
-            style = PiType.label,
-            color = palette.dim,
-            textAlign = TextAlign.Center,
-        )
     }
 }
 
 @Composable
-private fun BrowserIconButton(
+private fun BrowserTopIconButton(
     icon: ImageVector,
     contentDescription: String,
-    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(38.dp)
             .clip(CircleShape)
+            .piClickable(
+                pressedScale = PiMotion.pressScaleStrong,
+                haptic = PiHaptic.Tick,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(19.dp),
+            tint = palette.text.copy(alpha = 0.84f),
+        )
+    }
+}
+
+@Composable
+private fun BrowserDockSlot(
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(12.dp))
             .then(
                 if (enabled) {
                     Modifier.piClickable(
@@ -1241,12 +1350,7 @@ private fun BrowserIconButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            modifier = Modifier.size(19.dp),
-            tint = if (enabled) palette.text.copy(alpha = 0.84f) else palette.dim.copy(alpha = 0.42f),
-        )
+        content()
     }
 }
 

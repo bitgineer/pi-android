@@ -136,13 +136,30 @@ class DeviceCapabilityStore private constructor(context: Context) {
         _version.value = _version.value + 1
     }
 
-    /** Whether `web_browser(action="open")` opens visibly in headed mode by default. */
+    /**
+     * Controls how the built-in browser presents itself during AI tool runs
+     * (`Auto` / `AlwaysShow` / `Background`), cleanly migrating legacy `browser.default_headed`.
+     */
+    fun getBrowserDisplayMode(): BrowserDisplayMode {
+        val raw = prefs.getString(PREF_BROWSER_DISPLAY_MODE, null)
+        val legacyHeaded = prefs.getBoolean(PREF_BROWSER_DEFAULT_HEADED, false)
+        return BrowserDisplayMode.fromId(raw, legacyDefaultHeaded = legacyHeaded)
+    }
+
+    fun setBrowserDisplayMode(mode: BrowserDisplayMode) {
+        prefs.edit()
+            .putString(PREF_BROWSER_DISPLAY_MODE, mode.id)
+            .putBoolean(PREF_BROWSER_DEFAULT_HEADED, mode == BrowserDisplayMode.AlwaysShow)
+            .apply()
+        _version.value = _version.value + 1
+    }
+
+    /** Backwards-compatible alias for whether `web_browser(action="open")` defaults to live headed mode. */
     fun isBrowserDefaultHeaded(): Boolean =
-        prefs.getBoolean(PREF_BROWSER_DEFAULT_HEADED, false)
+        getBrowserDisplayMode() == BrowserDisplayMode.AlwaysShow
 
     fun setBrowserDefaultHeaded(headed: Boolean) {
-        prefs.edit().putBoolean(PREF_BROWSER_DEFAULT_HEADED, headed).apply()
-        _version.value = _version.value + 1
+        setBrowserDisplayMode(if (headed) BrowserDisplayMode.AlwaysShow else BrowserDisplayMode.Auto)
     }
 
     fun state(capability: DeviceCapability): DeviceCapabilityState {
@@ -285,6 +302,7 @@ class DeviceCapabilityStore private constructor(context: Context) {
         private const val PREFS_NAME = "pi-device-capabilities"
         private const val PREF_EXTENSION_ENABLED = "enabled.extension"
         private const val PREF_BROWSER_DEFAULT_HEADED = "browser.default_headed"
+        private const val PREF_BROWSER_DISPLAY_MODE = "browser.display_mode"
 
         @Volatile
         private var instance: DeviceCapabilityStore? = null

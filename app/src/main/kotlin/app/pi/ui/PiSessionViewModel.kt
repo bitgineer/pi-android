@@ -777,7 +777,10 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshSessions() = loadSessionList(refresh = true)
 
-    fun cancelSessionListLoad() = sessionLibraryRepo.cancelLoading(viewModelScope) { session?.commands }
+    fun cancelSessionListLoad() = sessionLibraryRepo.cancelLoading(
+        scope = viewModelScope,
+        commandsProvider = { session?.commands },
+    )
 
     fun setSessionSort(sort: SessionSort) = sessionLibraryRepo.setSort(
         scope = viewModelScope,

@@ -35,6 +35,64 @@ data class BrowserUserRequest(
 )
 
 /**
+ * Controls when the built-in browser overlay opens automatically during AI tool runs:
+ *  - [Auto] (default): runs quietly in headless background; auto-opens on Chat only when AI
+ *    requests human assistance (`request_user`) or explicitly passes `headed=true`.
+ *  - [AlwaysShow]: auto-opens live on Chat whenever AI opens a webpage so the user can watch.
+ *  - [Background]: never auto-opens full-screen; shows a subtle top banner if AI needs assistance.
+ *
+ * Across all modes, AI never hijacks non-Chat screens (Settings, Workbench, Terminal, Sessions).
+ */
+enum class BrowserDisplayMode(val id: String) {
+    Auto("auto"),
+    AlwaysShow("always_show"),
+    Background("background"),
+    ;
+
+    companion object {
+        fun fromId(raw: String?, legacyDefaultHeaded: Boolean = false): BrowserDisplayMode =
+            when (raw?.trim()?.lowercase()) {
+                "auto" -> Auto
+                "always_show", "headed", "live" -> AlwaysShow
+                "background", "headless", "quiet" -> Background
+                else -> if (legacyDefaultHeaded) AlwaysShow else Auto
+            }
+    }
+}
+
+/**
+ * Pure visibility decision helper for AI-triggered browser overlay presentation.
+ * User-initiated opens (`⋯ -> Built-in Browser`) always open immediately and do not go through this.
+ */
+internal fun shouldAutoOpenBrowserOverlay(
+    mode: BrowserDisplayMode,
+    requestedHeaded: Boolean?,
+    isUserRequest: Boolean,
+    isChatForeground: Boolean,
+): Boolean {
+    if (!isChatForeground) return false
+    return when (mode) {
+        BrowserDisplayMode.Background -> false
+        BrowserDisplayMode.AlwaysShow -> if (isUserRequest) true else requestedHeaded != false
+        BrowserDisplayMode.Auto -> isUserRequest || requestedHeaded == true
+    }
+}
+
+/**
+ * Normalizes an interactive element ref passed by AI (`"e5"`, `"@e5"`, `"[e5]"` -> `"e5"`).
+ */
+internal fun normalizeBrowserRef(raw: String?): String? {
+    val cleaned = raw?.trim().orEmpty()
+        .removePrefix("[")
+        .removeSuffix("]")
+        .removePrefix("@")
+        .trim()
+        .lowercase()
+    if (cleaned.isEmpty()) return null
+    return cleaned.takeIf { Regex("""^e\d+$""").matches(it) }
+}
+
+/**
  * Reactive state exposed by [HeadlessBrowserEngine] to the decoupled UI layer.
  * Zero coupling with Pi engine or `ChatScreen` transcript state.
  */
@@ -47,6 +105,7 @@ data class BrowserUiState(
     val userTakeover: Boolean = false,
     val agentActionLabel: String? = null,
     val pendingUserRequest: BrowserUserRequest? = null,
+    val displayMode: BrowserDisplayMode = BrowserDisplayMode.Auto,
 ) {
     val hasActiveSessions: Boolean get() = sessions.isNotEmpty()
 

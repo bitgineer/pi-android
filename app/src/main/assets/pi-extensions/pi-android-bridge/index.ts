@@ -134,9 +134,13 @@ const WebOutputSchema = Type.Object(
 		url: Type.Optional(Type.String()),
 		title: Type.Optional(Type.String()),
 		headed: Type.Optional(Type.Boolean()),
+		desktopMode: Type.Optional(Type.Boolean()),
 		completed: Type.Optional(Type.Boolean()),
 		cancelled: Type.Optional(Type.Boolean()),
 		timedOut: Type.Optional(Type.Boolean()),
+		matched: Type.Optional(Type.Boolean()),
+		annotated: Type.Optional(Type.Boolean()),
+		elements: Type.Optional(Type.Array(Type.Any())),
 		path: Type.Optional(Type.String()),
 		hostPath: Type.Optional(Type.String()),
 		bytes: Type.Optional(Type.Number()),
@@ -290,28 +294,39 @@ const CookieEntrySpec = Type.Object({ url: Type.String(), cookie: Type.String() 
 const WebBrowserParams = Type.Object({
 	action: StringEnum([
 		"open",
-		"eval",
+		"snapshot",
 		"click",
 		"type",
+		"select",
+		"press_key",
 		"scroll",
+		"wait",
+		"back",
+		"forward",
+		"reload",
+		"eval",
 		"extract",
 		"screenshot",
 		"pdf",
 		"network",
 		"cookies",
 		"request_user",
-		"close",
 		"sessions",
+		"close",
 	] as const),
 	sessionId: Type.Optional(Type.String()),
 	url: Type.Optional(Type.String()),
-	headed: Type.Optional(Type.Boolean({ description: "open: show interactive foreground browser immediately" })),
+	headed: Type.Optional(Type.Boolean({ description: "open: request visible browser when on Chat screen" })),
 	reason: Type.Optional(Type.String({ description: "request_user: concise instruction shown to user (e.g. login / CAPTCHA)" })),
 	html: Type.Optional(Type.String()),
 	htmlPath: Type.Optional(Type.String()),
 	script: Type.Optional(Type.String({ description: "eval: JS (awaits Promises)" })),
-	selector: Type.Optional(Type.String()),
+	ref: Type.Optional(Type.String({ description: "interactive element ref from snapshot (e.g. 'e5')" })),
+	selector: Type.Optional(Type.String({ description: "CSS selector (supports '>>>' for open Shadow DOM)" })),
 	text: Type.Optional(Type.String()),
+	value: Type.Optional(Type.String({ description: "select: option value" })),
+	label: Type.Optional(Type.String({ description: "select: visible option label" })),
+	key: Type.Optional(Type.String({ description: "press_key: e.g. Enter, Escape, Tab, ArrowDown, Backspace, Space" })),
 	submit: Type.Optional(Type.Boolean()),
 	x: Type.Optional(Type.Number()),
 	y: Type.Optional(Type.Number()),
@@ -319,6 +334,8 @@ const WebBrowserParams = Type.Object({
 	deltaY: Type.Optional(Type.Number()),
 	position: Type.Optional(StringEnum(["top", "bottom"] as const)),
 	waitForSelector: Type.Optional(Type.String()),
+	waitForText: Type.Optional(Type.String({ description: "wait: wait until page text contains string" })),
+	waitForUrl: Type.Optional(Type.String({ description: "wait: wait until URL contains string" })),
 	waitMs: Type.Optional(Type.Number()),
 	timeoutMs: Type.Optional(Type.Number()),
 	width: Type.Optional(Type.Number()),
@@ -329,10 +346,14 @@ const WebBrowserParams = Type.Object({
 	blockUrls: Type.Optional(Type.Array(Type.String())),
 	darkMode: Type.Optional(Type.Boolean()),
 	initScript: Type.Optional(Type.String()),
+	annotate: Type.Optional(Type.Boolean({ description: "screenshot: overlay Set-of-Mark [e1] element badges" })),
+	viewportOnly: Type.Optional(Type.Boolean({ description: "snapshot: only list elements inside viewport" })),
+	maxElements: Type.Optional(Type.Number({ description: "snapshot/annotate max interactive elements (def 120)" })),
+	maxChars: Type.Optional(Type.Number({ description: "snapshot max page text chars (def 8000)" })),
 	fullPage: Type.Optional(Type.Boolean()),
 	maxHeight: Type.Optional(Type.Number()),
 	headers: Type.Optional(Type.Record(Type.String(), Type.String())),
-	userAgent: Type.Optional(Type.String({ description: "def desktop; 'mobile' for stock" })),
+	userAgent: Type.Optional(Type.String({ description: "def desktop; 'mobile' for clean Mobile Chrome" })),
 	includeHtml: Type.Optional(Type.Boolean()),
 	maxLinks: Type.Optional(Type.Number()),
 	filter: Type.Optional(Type.String()),
@@ -894,11 +915,11 @@ export default async function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "web_browser",
 		label: "Built-in Browser",
-		description: "Control the built-in dual-mode Chromium WebView browser (headless background or interactive foreground): open URLs, run JS, click/type/scroll, extract DOM, capture screenshots (or fullPage), export PDF, inspect network/cookies, hand off to the user for login/CAPTCHA (request_user), and close.",
-		promptSnippet: "Control the built-in Chromium browser (open, interact, extract DOM, screenshot, PDF, network/cookies, or request_user for login/CAPTCHA)",
+		description: "Control the built-in dual-mode Chromium browser: open URLs, take interactive ref snapshots (e1/e2...), click/type/select/press_key/scroll/wait, navigate back/forward/reload, run JS, capture screenshots (with optional Set-of-Mark annotate=true or fullPage), export PDF, inspect network/cookies, hand off to user for login/CAPTCHA (request_user), and close.",
+		promptSnippet: "Control the built-in Chromium browser (open, ref snapshot, click/type/select/press_key/wait, Set-of-Mark screenshot, PDF, network/cookies, or request_user)",
 		promptGuidelines: [
-			"Start with web_browser(action=\"open\", url=...); if the user already opened a page in the built-in browser, actions with sessionId omitted operate directly on that active page. Call action=\"close\" when finished.",
-			"When a site requires login, 2FA, CAPTCHA, or human confirmation, call web_browser(action=\"request_user\", reason=\"...\") to pop open the live interactive browser for the user and resume automatically once they confirm.",
+			"Use action=\"snapshot\" after open/navigation to get compact interactive element refs (e1, e2...) + text, then target elements via ref in click/type/select/press_key (or screenshot with annotate=true, inlineImage=true for visual grounding); omit sessionId to operate directly on the user's active tab.",
+			"Call action=\"request_user\" with a concise reason whenever login, 2FA, CAPTCHA, or human confirmation is needed; call action=\"close\" when finished.",
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -913,10 +934,12 @@ export default async function (pi: ExtensionAPI) {
 		},
 		renderCall(args, theme) {
 			const action = typeof args?.action === "string" ? args.action : "…";
-			const headedTag = args?.headed === true ? ` ${theme.fg("muted", "[headed]")}` : "";
+			const headedTag = args?.headed === true ? ` ${theme.fg("muted", "[live]")}` : "";
 			const target = action === "request_user"
 				? (args?.reason ?? args?.url ?? "")
-				: (args?.url ?? args?.selector ?? args?.sessionId ?? "");
+				: action === "press_key"
+					? (args?.key ?? "")
+					: (args?.url ?? args?.ref ?? args?.selector ?? args?.waitForText ?? args?.waitForSelector ?? args?.sessionId ?? "");
 			return textComponent([`${theme.bold("web_browser")} ${theme.fg("accent", action)}${headedTag}${target ? ` ${theme.fg("muted", String(target).slice(0, 64))}` : ""}`]);
 		},
 		renderResult(result, opts, theme) {
@@ -931,32 +954,46 @@ export default async function (pi: ExtensionAPI) {
 				const dest = d.title || d.url ? ` · ${String(d.title || d.url).slice(0, 60)}` : "";
 				summary = `${status}${theme.fg("muted", dest)}`;
 			} else if (d.path) {
-				summary = theme.fg("success", `${d.path} ${formatBytesShort(d.bytes)}`.trim());
+				const som = d.annotated === true ? "[SoM] " : "";
+				summary = theme.fg("success", `${som}${d.path} ${formatBytesShort(d.bytes)}`.trim());
+			} else if (Array.isArray(d.elements)) {
+				const titlePart = d.title ? ` · ${String(d.title).slice(0, 48)}` : "";
+				summary = theme.fg("muted", `${d.elements.length} element(s)${titlePart}`);
 			} else if (Array.isArray(d.sessions)) {
 				summary = theme.fg("muted", `${d.sessions.length} active tab(s)`);
 			} else if (typeof d.count === "number" && Array.isArray(d.requests)) {
 				summary = theme.fg("muted", `${d.count} network request(s)`);
+			} else if (typeof d.matched === "boolean") {
+				summary = d.matched
+					? theme.fg("success", `Ready (${d.elapsedMs ?? 0}ms)`)
+					: theme.fg("warning", `Wait timed out (${d.elapsedMs ?? 0}ms)`);
 			} else if (d.title || d.url) {
-				const tag = d.headed === true ? "[headed] " : "";
-				summary = theme.fg("muted", `${tag}${d.title ? `${d.title} — ` : ""}${d.url ?? ""}`.slice(0, 88));
+				summary = theme.fg("muted", `${d.title ? `${d.title} — ` : ""}${d.url ?? ""}`.slice(0, 88));
 			}
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
 		async execute(_toolCallId, params: Static<typeof WebBrowserParams>, signal, _onUpdate, ctx) {
 			const endpointMap: Record<string, string> = {
 				open: "/app/browser/open",
-				eval: "/app/browser/eval",
+				snapshot: "/app/browser/snapshot",
 				click: "/app/browser/click",
 				type: "/app/browser/type",
+				select: "/app/browser/select",
+				press_key: "/app/browser/press_key",
 				scroll: "/app/browser/scroll",
+				wait: "/app/browser/wait",
+				back: "/app/browser/back",
+				forward: "/app/browser/forward",
+				reload: "/app/browser/reload",
+				eval: "/app/browser/eval",
 				extract: "/app/browser/extract",
 				screenshot: "/app/browser/screenshot",
 				pdf: "/app/browser/pdf",
 				network: "/app/browser/network",
 				cookies: "/app/browser/cookies",
 				request_user: "/app/browser/request_user",
-				close: "/app/browser/close",
 				sessions: "/app/browser/sessions",
+				close: "/app/browser/close",
 			};
 			const endpoint = endpointMap[params.action];
 			if (!endpoint) throw new Error(`Unsupported web_browser action: ${String(params.action)}`);

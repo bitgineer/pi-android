@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +58,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.pi.bridge.BrowserDisplayMode
 import app.pi.bridge.DeviceBridgeController
 import app.pi.bridge.DeviceBridgeRouter
 import app.pi.bridge.DeviceCapability
@@ -499,21 +502,21 @@ fun DeviceCapabilityScreen(
             }
 
             item(key = "cap-gpu-renderer", contentType = "cap_card") {
-                var browserDefaultHeaded by remember(revision) { mutableStateOf(store.isBrowserDefaultHeaded()) }
+                var browserMode by remember(revision) { mutableStateOf(store.getBrowserDisplayMode()) }
                 CapabilityGroupCard(
                     modifier = Modifier.piStagger(index = 3, key = "cap-gpu-renderer", played = played),
                     icon = PiIcons.Language,
-                    title = tr("内置浏览器与网页引擎", "Built-in Browser & Web Engine"),
+                    title = tr("内置浏览器与网页引擎", "Built-in Browser"),
                     summary = tr(
-                        "支持无头后台与有头接管的双态 Chromium 浏览器（登录态独立保存、抓包、长截图、PDF 与自动休眠），支持在右上角「⋯」直接打开。",
-                        "Dual-mode headless & interactive Chromium browser (persistent profile, network, full-page, PDF, auto-sleep); open anytime from the top-right menu.",
+                        "支持后台无头浏览、元素快照定位与前台人工接管的双态 Chromium 浏览器，可随时从对话页右上角「⋯」打开。",
+                        "Dual-mode Chromium browser with background browsing, interactive snapshots, and live takeover; open anytime from Chat's \"⋯\" menu.",
                     ),
                     tools = listOf("web_browser"),
                     state = snapshot.gpuRenderer,
                     badge = if (!snapshot.extensionEnabled) {
                         tr("内置扩展已关闭", "Extension off")
                     } else {
-                        tr("WebView 双态引擎 (API ${Build.VERSION.SDK_INT})", "Dual-mode WebView (API ${Build.VERSION.SDK_INT})")
+                        tr("Chromium WebView (API ${Build.VERSION.SDK_INT})", "Chromium WebView (API ${Build.VERSION.SDK_INT})")
                     },
                     badgeOk = snapshot.extensionEnabled,
                     onToggle = { enabled ->
@@ -527,42 +530,87 @@ fun DeviceCapabilityScreen(
                         syncSingleTool("web_browser", !paused, snapshot.extensionEnabled)
                     },
                     extraContent = {
-                        Row(
+                        val modeOptions = listOf(
+                            BrowserDisplayMode.Auto to tr("智能", "Auto"),
+                            BrowserDisplayMode.AlwaysShow to tr("前台跟随", "Live"),
+                            BrowserDisplayMode.Background to tr("纯后台", "Quiet"),
+                        )
+                        val modeDesc = when (browserMode) {
+                            BrowserDisplayMode.Auto -> tr(
+                                "默认后台静默运行；仅在需要登录或验证码时自动弹出（仅对话页，不打断其它页面）。",
+                                "Runs quietly in background; opens on Chat only when login or CAPTCHA needs you.",
+                            )
+                            BrowserDisplayMode.AlwaysShow -> tr(
+                                "AI 打开网页时在对话页自动展开，实时查看每一步操作（切到其它页面时不弹窗）。",
+                                "Opens live on Chat whenever AI browses so you can watch (never interrupts other screens).",
+                            )
+                            BrowserDisplayMode.Background -> tr(
+                                "从不自动弹出全屏浏览器；需要你协助时只在顶部显示轻提示，按需点开。",
+                                "Never auto-opens full-screen; shows a subtle top prompt when assistance is needed.",
+                            )
+                        }
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            Text(
+                                text = tr("AI 运行时的展示方式", "Browser visibility during AI runs"),
+                                style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                                color = palette.text,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f))
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
-                                Text(
-                                    text = tr("AI 打开网页时默认前台弹出", "Open visible browser by default"),
-                                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
-                                    color = palette.text,
-                                )
-                                Text(
-                                    text = if (browserDefaultHeaded) {
-                                        tr("有头前台 · 操作网页时自动弹出实时观察", "Headed · pops up live when AI opens a page")
-                                    } else {
-                                        tr("无头后台 · 仅在需要登录/验证码或你点开时展示", "Headless · stays quiet unless handoff or opened")
-                                    },
-                                    style = PiType.label,
-                                    color = palette.muted,
-                                )
+                                for ((mode, label) in modeOptions) {
+                                    val selected = browserMode == mode
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(
+                                                if (selected) MaterialTheme.colorScheme.surfaceContainerLowest
+                                                else Color.Transparent,
+                                            )
+                                            .piClickable(
+                                                pressedScale = PiMotion.pressScaleSubtle,
+                                                haptic = PiHaptic.Tick,
+                                                onClick = {
+                                                    if (browserMode != mode) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        browserMode = mode
+                                                        store.setBrowserDisplayMode(mode)
+                                                        HeadlessBrowserEngine.syncDisplayMode(mode)
+                                                    }
+                                                },
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = PiType.label.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                            color = if (selected) palette.accent else palette.muted,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             }
-                            PiSwitch(
-                                checked = browserDefaultHeaded,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    browserDefaultHeaded = checked
-                                    store.setBrowserDefaultHeaded(checked)
-                                },
+                            Text(
+                                text = modeDesc,
+                                style = PiType.label,
+                                color = palette.muted,
                             )
                         }
                     },
                     actionLabel = if (snapshot.extensionEnabled && snapshot.gpuRenderer.enabled) {
-                        tr("立即打开内置浏览器", "Open Built-in Browser")
+                        tr("打开内置浏览器", "Open Built-in Browser")
                     } else {
                         null
                     },

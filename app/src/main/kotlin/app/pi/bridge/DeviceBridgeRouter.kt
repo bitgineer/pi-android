@@ -561,6 +561,9 @@ class DeviceBridgeRouter(
                 "/app/browser/open" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.open(context, params)
                 }
+                "/app/browser/snapshot" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.snapshot(params)
+                }
                 "/app/browser/eval" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.eval(params)
                 }
@@ -569,6 +572,24 @@ class DeviceBridgeRouter(
                 }
                 "/app/browser/type" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.type(params)
+                }
+                "/app/browser/select" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.select(params)
+                }
+                "/app/browser/press_key" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.pressKey(params)
+                }
+                "/app/browser/wait" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.wait(params)
+                }
+                "/app/browser/back" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.navigateHistory(params, "back")
+                }
+                "/app/browser/forward" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.navigateHistory(params, "forward")
+                }
+                "/app/browser/reload" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.navigateHistory(params, "reload")
                 }
                 "/app/browser/scroll" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.scroll(params)
@@ -771,17 +792,27 @@ class DeviceBridgeRouter(
             "/app/render/video",
             "/app/video/compose",
             "/app/browser/open",
+            "/app/browser/snapshot",
             "/app/browser/eval",
             "/app/browser/click",
             "/app/browser/type",
+            "/app/browser/select",
+            "/app/browser/press_key",
+            "/app/browser/wait",
+            "/app/browser/back",
+            "/app/browser/forward",
+            "/app/browser/reload",
             "/app/browser/scroll",
             "/app/browser/extract",
             "/app/browser/screenshot",
             "/app/browser/pdf",
             "/app/browser/network",
             "/app/browser/cookies",
+            "/app/browser/request_user",
             "/app/browser/close",
             "/app/browser/sessions",
+            "/app/browser/freeze",
+            "/app/browser/session_switch",
             "/app/browser/close_all",
             "/app/shizuku/status",
             "/app/shizuku/exec",

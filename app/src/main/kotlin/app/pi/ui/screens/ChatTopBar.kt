@@ -649,7 +649,7 @@ private fun ChatCommandCenterSheet(
                         host.isNotEmpty() -> host
                         else -> null
                     }
-                } ?: tr("打开任意网页或先登录，再交给 AI 操作", "Open any page or sign in, then hand off to AI")
+                } ?: tr("打开网页或提前登录，回到会话即可让 AI 接着操作", "Open a page or sign in, then return to chat for AI")
                 ActionGroupCard(title = tr("内置浏览器", "Built-in Browser")) {
                     SheetActionRow(
                         icon = PiIcons.Language,
