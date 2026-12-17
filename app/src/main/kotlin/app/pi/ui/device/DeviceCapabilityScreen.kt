@@ -62,6 +62,7 @@ import app.pi.bridge.DeviceCapability
 import app.pi.bridge.DeviceCapabilityState
 import app.pi.bridge.DeviceCapabilityStore
 import app.pi.bridge.DeviceShizuku
+import app.pi.bridge.HeadlessBrowserEngine
 import app.pi.host.ExtensionsAccess
 import app.pi.host.HostAdvanced
 import app.pi.i18n.tr
@@ -498,20 +499,21 @@ fun DeviceCapabilityScreen(
             }
 
             item(key = "cap-gpu-renderer", contentType = "cap_card") {
+                var browserDefaultHeaded by remember(revision) { mutableStateOf(store.isBrowserDefaultHeaded()) }
                 CapabilityGroupCard(
                     modifier = Modifier.piStagger(index = 3, key = "cap-gpu-renderer", played = played),
-                    icon = PiIcons.Sparkles,
-                    title = tr("无头浏览器与网页引擎", "Headless Browser & Web Engine"),
+                    icon = PiIcons.Language,
+                    title = tr("内置浏览器与网页引擎", "Built-in Browser & Web Engine"),
                     summary = tr(
-                        "持久化硬件 WebView 无头浏览器（支持 Cookie/网络抓包/长截图/PDF），仅控制 web_browser 工具，不牵连 studio。",
-                        "Persistent hardware WebView browser (cookies/network/full-page/PDF); controls web_browser only without enabling studio.",
+                        "支持无头后台与有头接管的双态 Chromium 浏览器（登录态独立保存、抓包、长截图、PDF 与自动休眠），支持在右上角「⋯」直接打开。",
+                        "Dual-mode headless & interactive Chromium browser (persistent profile, network, full-page, PDF, auto-sleep); open anytime from the top-right menu.",
                     ),
-                    tools = listOf("web_browser (deferred)"),
+                    tools = listOf("web_browser"),
                     state = snapshot.gpuRenderer,
                     badge = if (!snapshot.extensionEnabled) {
                         tr("内置扩展已关闭", "Extension off")
                     } else {
-                        tr("WebView 硬件加速 (API ${Build.VERSION.SDK_INT})", "Hardware WebView (API ${Build.VERSION.SDK_INT})")
+                        tr("WebView 双态引擎 (API ${Build.VERSION.SDK_INT})", "Dual-mode WebView (API ${Build.VERSION.SDK_INT})")
                     },
                     badgeOk = snapshot.extensionEnabled,
                     onToggle = { enabled ->
@@ -524,6 +526,47 @@ fun DeviceCapabilityScreen(
                         store.setSessionDisabled(DeviceCapability.GpuRenderer, paused)
                         syncSingleTool("web_browser", !paused, snapshot.extensionEnabled)
                     },
+                    extraContent = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = tr("AI 打开网页时默认前台弹出", "Open visible browser by default"),
+                                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.text,
+                                )
+                                Text(
+                                    text = if (browserDefaultHeaded) {
+                                        tr("有头前台 · 操作网页时自动弹出实时观察", "Headed · pops up live when AI opens a page")
+                                    } else {
+                                        tr("无头后台 · 仅在需要登录/验证码或你点开时展示", "Headless · stays quiet unless handoff or opened")
+                                    },
+                                    style = PiType.label,
+                                    color = palette.muted,
+                                )
+                            }
+                            PiSwitch(
+                                checked = browserDefaultHeaded,
+                                onCheckedChange = { checked ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    browserDefaultHeaded = checked
+                                    store.setBrowserDefaultHeaded(checked)
+                                },
+                            )
+                        }
+                    },
+                    actionLabel = if (snapshot.extensionEnabled && snapshot.gpuRenderer.enabled) {
+                        tr("立即打开内置浏览器", "Open Built-in Browser")
+                    } else {
+                        null
+                    },
+                    onAction = { HeadlessBrowserEngine.openOverlay() },
                 )
             }
 
@@ -708,6 +751,7 @@ private fun CapabilityGroupCard(
     badgeOk: Boolean,
     onToggle: (Boolean) -> Unit,
     onSessionPause: (Boolean) -> Unit,
+    extraContent: (@Composable () -> Unit)? = null,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -786,34 +830,43 @@ private fun CapabilityGroupCard(
                     animationSpec = PiMotion.quick(),
                 ) + fadeOut(PiMotion.tweenFast()),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = if (!state.enabledForSession) {
-                            tr("本会话已暂停", "Paused for this session")
-                        } else {
-                            tr("本会话生效中", "Active in this session")
-                        },
-                        style = PiType.caption,
-                        color = if (!state.enabledForSession) palette.warning else palette.muted,
-                    )
-                    Text(
-                        text = if (!state.enabledForSession) tr("恢复", "Resume") else tr("本会话暂停", "Pause session"),
-                        style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                        color = palette.accent,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .piClickable(
-                                indication = null,
-                                pressedScale = PiMotion.pressScale,
-                                haptic = PiHaptic.Tick,
-                                onClick = { onSessionPause(state.enabledForSession) },
-                            )
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (!state.enabledForSession) {
+                                tr("本会话已暂停", "Paused for this session")
+                            } else {
+                                tr("本会话生效中", "Active in this session")
+                            },
+                            style = PiType.caption,
+                            color = if (!state.enabledForSession) palette.warning else palette.muted,
+                        )
+                        Text(
+                            text = if (!state.enabledForSession) tr("恢复", "Resume") else tr("本会话暂停", "Pause session"),
+                            style = PiType.label.copy(fontWeight = FontWeight.Medium),
+                            color = palette.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .piClickable(
+                                    indication = null,
+                                    pressedScale = PiMotion.pressScale,
+                                    haptic = PiHaptic.Tick,
+                                    onClick = { onSessionPause(state.enabledForSession) },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (extraContent != null) {
+                        HorizontalDivider(
+                            thickness = PiSpacing.hairlineThin,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        )
+                        extraContent()
+                    }
                 }
             }
             if (actionLabel != null && onAction != null) {

@@ -594,6 +594,17 @@ class DeviceBridgeRouter(
                 "/app/browser/sessions" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.listSessions()
                 }
+                "/app/browser/request_user" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.requestUser(context, params)
+                }
+                "/app/browser/freeze" -> {
+                    val frozen = HeadlessBrowserEngine.freezeAllHeadlessSessions()
+                    BridgeHttpResponse.okRaw(JSONObject().put("frozen", frozen))
+                }
+                "/app/browser/session_switch" -> {
+                    val closed = HeadlessBrowserEngine.onChatSessionSwitched()
+                    BridgeHttpResponse.okRaw(JSONObject().put("closed", closed))
+                }
                 "/app/browser/close_all" -> {
                     val closed = HeadlessBrowserEngine.closeAllSessions()
                     BridgeHttpResponse.okRaw(JSONObject().put("closed", closed))

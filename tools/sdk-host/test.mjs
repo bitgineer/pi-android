@@ -2146,7 +2146,7 @@ try {
       expect("bundle ext.bound 成功送达", !!bBound && bBound.data?.ok === true, JSON.stringify(bBound?.data));
       const activeTools = bOpen.data?.state?.tools?.active ?? [];
       expect(
-        "bundle 从 device-bridge.json 快照零 HTTP 激活对应媒体工具（deferred 工具不常驻）",
+        "bundle 从 device-bridge.json 快照零 HTTP 激活对应工具（未启用的能力不激活）",
         activeTools.includes("media_library") &&
           activeTools.includes("studio") &&
           !activeTools.includes("android_shizuku") &&
@@ -2155,6 +2155,13 @@ try {
           !activeTools.includes("web_render") &&
           !activeTools.includes("shader_render"),
         JSON.stringify(activeTools),
+      );
+      const bTools = await b.call("catalog.tools", {}, 15000);
+      const webBrowserMeta = (bTools.data?.all ?? []).find((t) => t?.name === "web_browser");
+      expect(
+        "web_browser 以标准 direct 工具注册（随 gpu_renderer 开关激活，无需 deferred/tool_search）",
+        webBrowserMeta?.exposure === "direct",
+        JSON.stringify(webBrowserMeta ?? null),
       );
       const bLoaded = await b.call("resources.loaded", {}, 15000);
       const loadedPaths = (bLoaded.data?.extensions ?? []).map((e) => e.path);

@@ -47,10 +47,16 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.pi.bridge.DeviceCapability
+import app.pi.bridge.DeviceCapabilityStore
+import app.pi.bridge.HeadlessBrowserEngine
+import app.pi.bridge.extractBrowserDisplayHost
 import app.pi.i18n.tr
 import app.pi.ui.chat.ChatAction
 import app.pi.ui.chat.activity.ActivityDisplayMode
@@ -622,6 +628,47 @@ private fun ChatCommandCenterSheet(
                         label = tr("设置", "Settings"),
                         modifier = Modifier.weight(1f),
                         onClick = { onAction(ChatAction.OpenSettings) },
+                    )
+                }
+            }
+
+            // 内置浏览器入口（仅当用户在「设置 → 设备能力」启用内置浏览器时出现，零耦合）
+            val context = LocalContext.current
+            val capStore = remember(context) { DeviceCapabilityStore.get(context) }
+            val capVersion by capStore.version.collectAsStateWithLifecycle()
+            val browserEnabled = remember(capStore, capVersion) {
+                capStore.isExtensionEnabled() && capStore.isEnabled(DeviceCapability.GpuRenderer)
+            }
+            if (browserEnabled) {
+                val browserState by HeadlessBrowserEngine.uiState.collectAsStateWithLifecycle()
+                val activeBrowserTab = browserState.activeTab
+                val browserSubtitle = remember(activeBrowserTab?.url, activeBrowserTab?.title) {
+                    val host = extractBrowserDisplayHost(activeBrowserTab?.url)
+                    when {
+                        !activeBrowserTab?.title.isNullOrBlank() && host.isNotEmpty() -> "${activeBrowserTab?.title} · $host"
+                        host.isNotEmpty() -> host
+                        else -> null
+                    }
+                } ?: tr("打开任意网页或先登录，再交给 AI 操作", "Open any page or sign in, then hand off to AI")
+                ActionGroupCard(title = tr("内置浏览器", "Built-in Browser")) {
+                    SheetActionRow(
+                        icon = PiIcons.Language,
+                        label = if (browserState.hasActiveSessions) {
+                            tr("返回内置浏览器", "Return to Built-in Browser")
+                        } else {
+                            tr("打开内置浏览器", "Open Built-in Browser")
+                        },
+                        subtitle = browserSubtitle,
+                        trailingBadge = if (browserState.sessions.isNotEmpty()) {
+                            tr("${browserState.sessions.size} 个页面", "${browserState.sessions.size} open")
+                        } else {
+                            null
+                        },
+                        showChevron = browserState.sessions.isEmpty(),
+                        onClick = {
+                            onDismiss()
+                            HeadlessBrowserEngine.openOverlay()
+                        },
                     )
                 }
             }

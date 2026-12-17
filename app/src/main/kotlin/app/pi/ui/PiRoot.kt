@@ -1064,6 +1064,7 @@ fun PiRoot() {
             // `maxOf` 兜住「再也报告不出来」那一下，否则 snackbar 落到手势条下面。
             app.pi.ui.resources.ProjectTrustHost(session)
             CwdMissingHost(session)
+            app.pi.ui.browser.AgentBrowserHost()
             ExtensionUiHost(
                 session = session,
                 snackbarBottomPadding = maxOf(

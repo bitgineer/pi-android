@@ -5,7 +5,7 @@
  *  - `media_library`    [direct]   MediaStore list (with duration/width/date SQL filters)/albums, batch inspect, EXIF/XMP edit/strip, frames (video+image), timeline strip, contact_sheet, scene_cuts, GPU scan, BS.1770-5 analyze_audio, import, save
  *  - `studio`           [direct]   3-Tier Media3 1.11 hardware pipeline + HyperFrames WebView OES (check / still / preview / render / pdf / cache_clear): lossless passthrough, hardware decode/mix/encode, HTML/CSS/SVG/WebGL OES overlay, in-pipeline verifyFrames
  *  - `android_shizuku`  [direct]   Full Android shell via official Shizuku UserService (ADB/root, packages, props)
- *  - `web_browser`      [deferred] Persistent hardware WebView sessions (open, eval, click, type, scroll, extract, screenshot, pdf, network, cookies, close)
+ *  - `web_browser`      [direct]   Dual-mode Chromium WebView browser (headless background + interactive foreground takeover, open, eval, click, type, scroll, extract, screenshot, pdf, network, cookies, request_user, close)
  *
  * Also exposes the 5 bundled media skills via `resources_discover` (zero recursive PRoot crawl)
  * ONLY when at least one media/studio capability is active.
@@ -72,12 +72,11 @@ const Type = {
 
 const MEDIA_NAMESPACE = {
 	name: "android_media",
-	aliases: ["media", "android", "studio"],
-	description: "On-device Android MediaStore gallery, 3-tier Media3/HyperFrames hardware Studio engine, headless browser, and Shizuku tools.",
+	aliases: ["media", "android", "studio", "browser"],
+	description: "On-device Android MediaStore gallery, 3-tier Media3/HyperFrames hardware Studio engine, dual-mode built-in browser, and Shizuku tools.",
 	instructions: [
 		"Paths: workspace-relative (resolved against current cwd), ~/..., absolute guest/phone (/sdcard/..., /system/fonts/...) paths, and MediaStore content:// URIs all work (leading @ stripped).",
 		"For HyperFrames projects, offline scaffolding (`pimedia init`), offline craft docs (`pimedia docs`), offline registry search/install (456 bundled components/blocks/examples via `pimedia catalog` & `pimedia add`), bundled themes (`pimedia themes`), and 19 bundled offline SFX MP3s (`pimedia sfx`), `pimedia` is available directly on PATH in both Ubuntu and Termux.",
-		"Call tool_search first before invoking deferred tool: web_browser.",
 	].join("\n"),
 };
 
@@ -134,6 +133,10 @@ const WebOutputSchema = Type.Object(
 		sessionId: Type.Optional(Type.String()),
 		url: Type.Optional(Type.String()),
 		title: Type.Optional(Type.String()),
+		headed: Type.Optional(Type.Boolean()),
+		completed: Type.Optional(Type.Boolean()),
+		cancelled: Type.Optional(Type.Boolean()),
+		timedOut: Type.Optional(Type.Boolean()),
 		path: Type.Optional(Type.String()),
 		hostPath: Type.Optional(Type.String()),
 		bytes: Type.Optional(Type.Number()),
@@ -296,11 +299,14 @@ const WebBrowserParams = Type.Object({
 		"pdf",
 		"network",
 		"cookies",
+		"request_user",
 		"close",
 		"sessions",
 	] as const),
 	sessionId: Type.Optional(Type.String()),
 	url: Type.Optional(Type.String()),
+	headed: Type.Optional(Type.Boolean({ description: "open: show interactive foreground browser immediately" })),
+	reason: Type.Optional(Type.String({ description: "request_user: concise instruction shown to user (e.g. login / CAPTCHA)" })),
 	html: Type.Optional(Type.String()),
 	htmlPath: Type.Optional(Type.String()),
 	script: Type.Optional(Type.String({ description: "eval: JS (awaits Promises)" })),
@@ -471,21 +477,16 @@ type CapabilityId = "media_library" | "video_engine" | "gpu_renderer" | "shizuku
 interface ManagedTool {
 	name: string;
 	capabilities: CapabilityId[];
-	exposure: "direct" | "deferred";
 }
 
 const DIRECT_TOOLS: ManagedTool[] = [
-	{ name: "media_library", capabilities: ["media_library"], exposure: "direct" },
-	{ name: "studio", capabilities: ["video_engine"], exposure: "direct" },
-	{ name: "android_shizuku", capabilities: ["shizuku_shell"], exposure: "direct" },
-];
-
-const DEFERRED_TOOLS: ManagedTool[] = [
-	{ name: "web_browser", capabilities: ["gpu_renderer"], exposure: "deferred" },
+	{ name: "media_library", capabilities: ["media_library"] },
+	{ name: "studio", capabilities: ["video_engine"] },
+	{ name: "web_browser", capabilities: ["gpu_renderer"] },
+	{ name: "android_shizuku", capabilities: ["shizuku_shell"] },
 ];
 
 const DIRECT_NAMES = new Set(DIRECT_TOOLS.map((t) => t.name));
-const DEFERRED_NAMES = new Set(DEFERRED_TOOLS.map((t) => t.name));
 
 async function usableCapabilitySet(): Promise<Set<string> | null> {
 	const health = await bridgeHealth();
@@ -890,73 +891,93 @@ export default async function (pi: ExtensionAPI) {
 		},
 	});
 
-	const registerDeferredTools = (exposure: "deferred" | "hidden") => {
-		pi.registerTool({
-			name: "web_browser",
-			label: "Headless WebView Browser",
-			description: "Control persistent headless WebView browser sessions (1 CSS px = 1 px viewport): open URLs, run JS, click/type/scroll, extract DOM, capture screenshots (or fullPage), export PDF, inspect network/cookies, and close.",
-			promptSnippet: "Control persistent headless WebView browser sessions",
-			promptGuidelines: [
-				"Start with web_browser(action=\"open\", url=...); subsequent actions default to the most recently active session when sessionId is omitted, and call action=\"close\" when finished.",
-			],
-			namespace: MEDIA_NAMESPACE,
-			exposure,
-			executionMode: "sequential",
-			annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-			parameters: WebBrowserParams,
-			outputSchema: WebOutputSchema,
-			prepareArguments(raw) {
-				if (!raw || typeof raw !== "object") return raw as Static<typeof WebBrowserParams>;
-				return normalizePathFields(raw as Record<string, unknown>, ["outputPath", "htmlPath", "url"]) as Static<typeof WebBrowserParams>;
-			},
-			renderCall(args, theme) {
-				const action = typeof args?.action === "string" ? args.action : "…";
-				const target = args?.url ?? args?.selector ?? args?.sessionId ?? "";
-				return textComponent([`${theme.bold("web_browser")} ${theme.fg("accent", action)}${target ? ` ${theme.fg("muted", String(target).slice(0, 64))}` : ""}`]);
-			},
-			renderResult(result, opts, theme) {
-				const d = (result.details ?? {}) as Record<string, unknown>;
-				let summary = theme.fg("muted", "ok");
-				if (d.path) summary = theme.fg("success", `${d.path} ${formatBytesShort(d.bytes)}`.trim());
-				else if (d.title || d.url) summary = theme.fg("muted", `${d.title ? `${d.title} — ` : ""}${d.url ?? ""}`.slice(0, 88));
-				return renderResultWithExpand(summary, result, opts, theme);
-			},
-			async execute(_toolCallId, params: Static<typeof WebBrowserParams>, signal, _onUpdate, ctx) {
-				const endpointMap: Record<string, string> = {
-					open: "/app/browser/open",
-					eval: "/app/browser/eval",
-					click: "/app/browser/click",
-					type: "/app/browser/type",
-					scroll: "/app/browser/scroll",
-					extract: "/app/browser/extract",
-					screenshot: "/app/browser/screenshot",
-					pdf: "/app/browser/pdf",
-					network: "/app/browser/network",
-					cookies: "/app/browser/cookies",
-					close: "/app/browser/close",
-					sessions: "/app/browser/sessions",
-				};
-				const endpoint = endpointMap[params.action];
-				if (!endpoint) throw new Error(`Unsupported web_browser action: ${String(params.action)}`);
-				let res = await bridgeCall<Record<string, unknown>>(
-					endpoint,
-					withRequestCwd(params as unknown as Record<string, unknown>, ctx),
-					signal,
-					60_000,
-				);
-				const images: InlineImageContent[] = [];
-				if (params.action === "screenshot" && params.inlineImage) {
-					const loaded = await collectInlineImages([typeof res.path === "string" ? res.path : undefined], 1);
-					images.push(...loaded.images);
-					res = withInlineSkipWarnings(res, loaded.skipReasons);
-				}
-				return buildResultWithImages(res, images);
-			},
-		});
-	};
-
-	let deferredVisible = initial.has("gpu_renderer");
-	registerDeferredTools(deferredVisible ? "deferred" : "hidden");
+	pi.registerTool({
+		name: "web_browser",
+		label: "Built-in Browser",
+		description: "Control the built-in dual-mode Chromium WebView browser (headless background or interactive foreground): open URLs, run JS, click/type/scroll, extract DOM, capture screenshots (or fullPage), export PDF, inspect network/cookies, hand off to the user for login/CAPTCHA (request_user), and close.",
+		promptSnippet: "Control the built-in Chromium browser (open, interact, extract DOM, screenshot, PDF, network/cookies, or request_user for login/CAPTCHA)",
+		promptGuidelines: [
+			"Start with web_browser(action=\"open\", url=...); if the user already opened a page in the built-in browser, actions with sessionId omitted operate directly on that active page. Call action=\"close\" when finished.",
+			"When a site requires login, 2FA, CAPTCHA, or human confirmation, call web_browser(action=\"request_user\", reason=\"...\") to pop open the live interactive browser for the user and resume automatically once they confirm.",
+		],
+		namespace: MEDIA_NAMESPACE,
+		exposure: "direct",
+		executionMode: "sequential",
+		defaultActive: initial.has("gpu_renderer"),
+		annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+		parameters: WebBrowserParams,
+		outputSchema: WebOutputSchema,
+		prepareArguments(raw) {
+			if (!raw || typeof raw !== "object") return raw as Static<typeof WebBrowserParams>;
+			return normalizePathFields(raw as Record<string, unknown>, ["outputPath", "htmlPath", "url"]) as Static<typeof WebBrowserParams>;
+		},
+		renderCall(args, theme) {
+			const action = typeof args?.action === "string" ? args.action : "…";
+			const headedTag = args?.headed === true ? ` ${theme.fg("muted", "[headed]")}` : "";
+			const target = action === "request_user"
+				? (args?.reason ?? args?.url ?? "")
+				: (args?.url ?? args?.selector ?? args?.sessionId ?? "");
+			return textComponent([`${theme.bold("web_browser")} ${theme.fg("accent", action)}${headedTag}${target ? ` ${theme.fg("muted", String(target).slice(0, 64))}` : ""}`]);
+		},
+		renderResult(result, opts, theme) {
+			const d = (result.details ?? {}) as Record<string, unknown>;
+			let summary = theme.fg("muted", "ok");
+			if (typeof d.completed === "boolean" || typeof d.cancelled === "boolean" || typeof d.timedOut === "boolean") {
+				const status = d.completed
+					? theme.fg("success", "User completed")
+					: d.cancelled
+						? theme.fg("warning", "User cancelled")
+						: theme.fg("warning", "Timed out");
+				const dest = d.title || d.url ? ` · ${String(d.title || d.url).slice(0, 60)}` : "";
+				summary = `${status}${theme.fg("muted", dest)}`;
+			} else if (d.path) {
+				summary = theme.fg("success", `${d.path} ${formatBytesShort(d.bytes)}`.trim());
+			} else if (Array.isArray(d.sessions)) {
+				summary = theme.fg("muted", `${d.sessions.length} active tab(s)`);
+			} else if (typeof d.count === "number" && Array.isArray(d.requests)) {
+				summary = theme.fg("muted", `${d.count} network request(s)`);
+			} else if (d.title || d.url) {
+				const tag = d.headed === true ? "[headed] " : "";
+				summary = theme.fg("muted", `${tag}${d.title ? `${d.title} — ` : ""}${d.url ?? ""}`.slice(0, 88));
+			}
+			return renderResultWithExpand(summary, result, opts, theme);
+		},
+		async execute(_toolCallId, params: Static<typeof WebBrowserParams>, signal, _onUpdate, ctx) {
+			const endpointMap: Record<string, string> = {
+				open: "/app/browser/open",
+				eval: "/app/browser/eval",
+				click: "/app/browser/click",
+				type: "/app/browser/type",
+				scroll: "/app/browser/scroll",
+				extract: "/app/browser/extract",
+				screenshot: "/app/browser/screenshot",
+				pdf: "/app/browser/pdf",
+				network: "/app/browser/network",
+				cookies: "/app/browser/cookies",
+				request_user: "/app/browser/request_user",
+				close: "/app/browser/close",
+				sessions: "/app/browser/sessions",
+			};
+			const endpoint = endpointMap[params.action];
+			if (!endpoint) throw new Error(`Unsupported web_browser action: ${String(params.action)}`);
+			const timeoutMs = params.action === "request_user"
+				? Math.min(Math.max((typeof params.timeoutMs === "number" ? params.timeoutMs : 180_000) + 15_000, 60_000), 330_000)
+				: 60_000;
+			let res = await bridgeCall<Record<string, unknown>>(
+				endpoint,
+				withRequestCwd(params as unknown as Record<string, unknown>, ctx),
+				signal,
+				timeoutMs,
+			);
+			const images: InlineImageContent[] = [];
+			if (params.action === "screenshot" && params.inlineImage) {
+				const loaded = await collectInlineImages([typeof res.path === "string" ? res.path : undefined], 1);
+				images.push(...loaded.images);
+				res = withInlineSkipWarnings(res, loaded.skipReasons);
+			}
+			return buildResultWithImages(res, images);
+		},
+	});
 
 	pi.registerCommand("android-bridge", {
 		description: "Inspect Android native bridge status, active studio/media jobs, clear cache, or close headless browsers",
@@ -1011,12 +1032,6 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	const syncActiveTools = (usable: Set<string>, newlyUsable: Set<string>): boolean => {
-		const gpuUsable = usable.has("gpu_renderer");
-		if (gpuUsable !== deferredVisible) {
-			deferredVisible = gpuUsable;
-			registerDeferredTools(gpuUsable ? "deferred" : "hidden");
-		}
-
 		const allowedDirect = new Set<string>();
 		const newlyEnabledDirect = new Set<string>();
 		for (const tool of DIRECT_TOOLS) {
@@ -1026,7 +1041,6 @@ export default async function (pi: ExtensionAPI) {
 
 		try {
 			const current = pi.getActiveTools();
-			const allRegistered = new Set(pi.getAllTools().map((t) => t.name));
 			const next: string[] = [];
 			const seen = new Set<string>();
 
@@ -1035,7 +1049,6 @@ export default async function (pi: ExtensionAPI) {
 			// device capability was disabled, and only auto-add tools for capabilities newly turned on.
 			for (const name of current) {
 				if (DIRECT_NAMES.has(name) && !allowedDirect.has(name)) continue;
-				if (DEFERRED_NAMES.has(name) && !gpuUsable) continue;
 				if (!seen.has(name)) {
 					next.push(name);
 					seen.add(name);
@@ -1047,11 +1060,6 @@ export default async function (pi: ExtensionAPI) {
 					next.push(name);
 					seen.add(name);
 				}
-			}
-
-			if (newlyUsable.has("gpu_renderer") && allRegistered.has("tool_search") && !seen.has("tool_search")) {
-				next.push("tool_search");
-				seen.add("tool_search");
 			}
 
 			const unchanged = next.length === current.length && next.every((n, i) => current[i] === n);
@@ -1077,6 +1085,18 @@ export default async function (pi: ExtensionAPI) {
 			.systemPromptOptions?.sections;
 		if (sections && "android_media" in sections) delete sections.android_media;
 		return undefined;
+	});
+
+	pi.on("agent_end", async () => {
+		if (lastKnownUsable.has("gpu_renderer")) {
+			await bridgeCall("/app/browser/freeze", {}, undefined, 2_000).catch(() => {});
+		}
+	});
+
+	pi.on("session_switch", async () => {
+		if (lastKnownUsable.has("gpu_renderer")) {
+			await bridgeCall("/app/browser/session_switch", {}, undefined, 3_000).catch(() => {});
+		}
 	});
 
 	pi.on("session_shutdown", async () => {

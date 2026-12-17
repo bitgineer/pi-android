@@ -68,7 +68,10 @@ class DeviceCapabilityStore private constructor(context: Context) {
 
     fun setExtensionEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(PREF_EXTENSION_ENABLED, enabled).apply()
-        if (!enabled) sessionDisabled.clear()
+        if (!enabled) {
+            sessionDisabled.clear()
+            runCatching { HeadlessBrowserEngine.closeAllSessions() }
+        }
         _version.value = _version.value + 1
     }
 
@@ -93,6 +96,7 @@ class DeviceCapabilityStore private constructor(context: Context) {
         }
         editor.apply()
         sessionDisabled.clear()
+        runCatching { HeadlessBrowserEngine.closeAllSessions() }
         _version.value = _version.value + 1
     }
 
@@ -111,12 +115,33 @@ class DeviceCapabilityStore private constructor(context: Context) {
             editor.putBoolean(PREF_EXTENSION_ENABLED, true)
         }
         editor.apply()
-        if (!enabled) sessionDisabled.remove(capability.id)
+        if (!enabled) {
+            sessionDisabled.remove(capability.id)
+            if (capability == DeviceCapability.GpuRenderer) {
+                runCatching { HeadlessBrowserEngine.closeAllSessions() }
+            }
+        }
         _version.value = _version.value + 1
     }
 
     fun setSessionDisabled(capability: DeviceCapability, disabled: Boolean) {
-        if (disabled) sessionDisabled.add(capability.id) else sessionDisabled.remove(capability.id)
+        if (disabled) {
+            sessionDisabled.add(capability.id)
+            if (capability == DeviceCapability.GpuRenderer) {
+                runCatching { HeadlessBrowserEngine.closeAllSessions() }
+            }
+        } else {
+            sessionDisabled.remove(capability.id)
+        }
+        _version.value = _version.value + 1
+    }
+
+    /** Whether `web_browser(action="open")` opens visibly in headed mode by default. */
+    fun isBrowserDefaultHeaded(): Boolean =
+        prefs.getBoolean(PREF_BROWSER_DEFAULT_HEADED, false)
+
+    fun setBrowserDefaultHeaded(headed: Boolean) {
+        prefs.edit().putBoolean(PREF_BROWSER_DEFAULT_HEADED, headed).apply()
         _version.value = _version.value + 1
     }
 
@@ -259,6 +284,7 @@ class DeviceCapabilityStore private constructor(context: Context) {
     companion object {
         private const val PREFS_NAME = "pi-device-capabilities"
         private const val PREF_EXTENSION_ENABLED = "enabled.extension"
+        private const val PREF_BROWSER_DEFAULT_HEADED = "browser.default_headed"
 
         @Volatile
         private var instance: DeviceCapabilityStore? = null

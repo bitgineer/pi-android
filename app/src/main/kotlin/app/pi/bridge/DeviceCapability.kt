@@ -29,8 +29,8 @@ enum class DeviceCapability(
 
     GpuRenderer(
         id = "gpu_renderer",
-        title = "无头浏览器与网页引擎",
-        summary = "持久化硬件 WebView 无头浏览器（Cookie/网络抓包/长截图/PDF）与 HTML/CSS/SVG/WebGL 硬件合成",
+        title = "内置浏览器与网页引擎",
+        summary = "支持无头后台与有头接管的双态 Chromium 浏览器（Cookie/抓包/长截图/PDF/自动休眠）",
         defaultEnabled = false,
     ),
 
