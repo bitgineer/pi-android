@@ -35,46 +35,58 @@ data class BrowserUserRequest(
 )
 
 /**
- * Controls when the built-in browser overlay opens automatically during AI tool runs:
- *  - [Auto] (default): runs quietly in headless background; auto-opens on Chat only when AI
- *    requests human assistance (`request_user`) or explicitly passes `headed=true`.
- *  - [AlwaysShow]: auto-opens live on Chat whenever AI opens a webpage so the user can watch.
- *  - [Background]: never auto-opens full-screen; shows a subtle top banner if AI needs assistance.
+ * Controls how the built-in browser presents itself during AI tool runs (2 modes):
+ *  - [Background] (default): AI runs quietly in background; opens the draggable Floating window
+ *    on Chat only when AI needs human help (`request_user`) or explicitly passes `headed=true`.
+ *  - [Floating]: Whenever AI browses while you are on Chat, automatically opens the draggable,
+ *    resizable Floating window so you can watch live without blocking Chat.
  *
- * Across all modes, AI never hijacks non-Chat screens (Settings, Workbench, Terminal, Sessions).
+ * Across both modes, AI never forces full-screen and never hijacks non-Chat screens
+ * (Settings, Workbench, Terminal, Sessions). Users can expand to full-screen in one tap anytime.
  */
 enum class BrowserDisplayMode(val id: String) {
-    Auto("auto"),
-    AlwaysShow("always_show"),
     Background("background"),
+    Floating("floating"),
     ;
 
     companion object {
         fun fromId(raw: String?, legacyDefaultHeaded: Boolean = false): BrowserDisplayMode =
             when (raw?.trim()?.lowercase()) {
-                "auto" -> Auto
-                "always_show", "headed", "live" -> AlwaysShow
-                "background", "headless", "quiet" -> Background
-                else -> if (legacyDefaultHeaded) AlwaysShow else Auto
+                "floating", "always_show", "headed", "live" -> Floating
+                "background", "auto", "headless", "quiet" -> Background
+                else -> if (legacyDefaultHeaded) Floating else Background
             }
     }
 }
 
 /**
- * Pure visibility decision helper for AI-triggered browser overlay presentation.
- * User-initiated opens (`⋯ -> Built-in Browser`) always open immediately and do not go through this.
+ * Presentation mode of the built-in browser overlay.
+ * Switching between [Floating] and [FullScreen] moves the live WebView in-place with zero reload.
  */
-internal fun shouldAutoOpenBrowserOverlay(
+enum class BrowserOverlayMode {
+    Hidden,
+    Floating,
+    FullScreen,
+}
+
+/**
+ * Pure visibility decision helper for AI-triggered browser presentation.
+ * All AI-initiated headed opens reuse the draggable/resizable [BrowserOverlayMode.Floating] window
+ * by default so Chat is never rudely hijacked by a forced full-screen takeover.
+ */
+internal fun resolveAutoBrowserOverlayMode(
     mode: BrowserDisplayMode,
     requestedHeaded: Boolean?,
     isUserRequest: Boolean,
     isChatForeground: Boolean,
-): Boolean {
-    if (!isChatForeground) return false
+): BrowserOverlayMode {
+    if (!isChatForeground) return BrowserOverlayMode.Hidden
+    if (isUserRequest) return BrowserOverlayMode.Floating
     return when (mode) {
-        BrowserDisplayMode.Background -> false
-        BrowserDisplayMode.AlwaysShow -> if (isUserRequest) true else requestedHeaded != false
-        BrowserDisplayMode.Auto -> isUserRequest || requestedHeaded == true
+        BrowserDisplayMode.Floating ->
+            if (requestedHeaded == false) BrowserOverlayMode.Hidden else BrowserOverlayMode.Floating
+        BrowserDisplayMode.Background ->
+            if (requestedHeaded == true) BrowserOverlayMode.Floating else BrowserOverlayMode.Hidden
     }
 }
 
@@ -126,12 +138,14 @@ data class BrowserUiState(
     val sessions: List<BrowserTabSummary> = emptyList(),
     val activeSessionId: String? = null,
     val blankTabActive: Boolean = false,
-    val overlayVisible: Boolean = false,
+    val overlayMode: BrowserOverlayMode = BrowserOverlayMode.Hidden,
     val userTakeover: Boolean = false,
     val agentActionLabel: String? = null,
     val pendingUserRequest: BrowserUserRequest? = null,
-    val displayMode: BrowserDisplayMode = BrowserDisplayMode.Auto,
+    val displayMode: BrowserDisplayMode = BrowserDisplayMode.Background,
 ) {
+    val overlayVisible: Boolean get() = overlayMode != BrowserOverlayMode.Hidden
+
     val hasActiveSessions: Boolean get() = sessions.isNotEmpty()
 
     val activeTab: BrowserTabSummary?

@@ -167,8 +167,8 @@ Beyond core coding, dual-system Linux, and Pi ecosystem support, the app also sh
 
 - **OKLab Theme Studio & Offline Rich Reading**: Built-in OKHSL/OKLab synthesizer for all 59 portable Pi Theme JSON tokens (`Carbon`, `Warm Ink`, `Tokyo Night`, `Rosé Pine`, `Flexoki`, `Catppuccin`, `OLED`), plus offline Markdown, **MathJax 4**, **Mermaid 12**, **Copy Studio**, and Android System Share Target (`ACTION_SEND`).
 - **Optional On-Device Extensions** *(Settings → Device Capabilities — off by default, 0 prompt tokens until enabled)*:
+  - `web_browser` — Dual-mode GPU Chromium Agent Browser: runs quietly in the background or follows live in a **draggable, resizable Floating Window** (with one-tap full-screen expansion & zero page reload). Supports interactive element `snapshot` refs (`e1`, `e2`…) across Shadow DOM and same-origin `<iframe>`s, Set-of-Mark `annotate` screenshots, WebGL GPU capture (`PixelCopy` + `VirtualDisplay`), `request_user` human login/CAPTCHA handoff with persistent profile, Desktop/Mobile view switching, JS `eval`, and vector PDF. Also openable anytime from Chat's `⋯` menu.
   - `android_shizuku` — Official Shizuku AIDL `UserService` for ADB/Root shell commands.
-  - `web_browser` — Persistent GPU-accelerated Chromium WebView sessions (JS `eval`, DOM extract, screenshots, PDF).
   - `media_library` & `studio` — Optional MediaStore inspection, Media3 hardware video/audio pipeline, HyperFrames OES rendering, and `pimedia` CLI (auto-linking built-in media skills only when enabled).
 
 ---

@@ -23,6 +23,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -96,16 +97,19 @@ object HeadlessBrowserEngine {
     @Volatile private var lastActiveSessionId: String? = null
     @Volatile private var activeOverlaySessionId: String? = null
     @Volatile private var blankTabActive: Boolean = false
-    @Volatile private var overlayVisible: Boolean = false
+    @Volatile private var overlayMode: BrowserOverlayMode = BrowserOverlayMode.Hidden
+    @Volatile private var restoreFloatingOnChatReturn: Boolean = false
     @Volatile private var userTakeover: Boolean = false
     @Volatile private var agentActionLabel: String? = null
     @Volatile private var pendingUserRequestHolder: PendingUserRequestHolder? = null
     @Volatile private var chatForeground: Boolean = true
-    @Volatile private var currentDisplayMode: BrowserDisplayMode = BrowserDisplayMode.Auto
+    @Volatile private var currentDisplayMode: BrowserDisplayMode = BrowserDisplayMode.Background
     private val destroyHookRegistered = AtomicBoolean(false)
     private val idleReaperScheduled = AtomicBoolean(false)
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    private val isOverlayVisible: Boolean get() = overlayMode != BrowserOverlayMode.Hidden
 
     private const val MAX_SESSIONS = 3
     private const val IDLE_TTL_MS = 3 * 60 * 1000L
@@ -297,14 +301,14 @@ object HeadlessBrowserEngine {
         val hasBlockUrls = spec.has("blockUrls")
         val blockUrls = parseStringList(spec.optJSONArray("blockUrls"))
         val displayMode = runCatching { DeviceCapabilityStore.get(context).getBrowserDisplayMode() }
-            .getOrDefault(BrowserDisplayMode.Auto)
+            .getOrDefault(BrowserDisplayMode.Background)
         currentDisplayMode = displayMode
         val requestedHeaded: Boolean? = if (spec.has("headed") && !spec.isNull("headed")) {
             spec.optBoolean("headed", false)
         } else {
             null
         }
-        val autoShowHeaded = shouldAutoOpenBrowserOverlay(
+        val autoOverlayMode = resolveAutoBrowserOverlayMode(
             mode = displayMode,
             requestedHeaded = requestedHeaded,
             isUserRequest = false,
@@ -316,10 +320,13 @@ object HeadlessBrowserEngine {
             ?: if (openTarget == null) resolveActiveSessionOrNull() else null)
             ?.takeUnless { it.destroyed || it.renderProcessGone }
         val session = if (existing != null) {
-            if (autoShowHeaded) {
+            if (autoOverlayMode != BrowserOverlayMode.Hidden) {
                 activeOverlaySessionId = existing.id
                 blankTabActive = false
-                overlayVisible = true
+                if (overlayMode == BrowserOverlayMode.Hidden) {
+                    overlayMode = autoOverlayMode
+                }
+                restoreFloatingOnChatReturn = false
                 lastActiveSessionId = existing.id
                 publishUiState()
             }
@@ -368,10 +375,13 @@ object HeadlessBrowserEngine {
             }
             scheduleIdleReaper()
             lastActiveSessionId = created.id
-            if (autoShowHeaded) {
+            if (autoOverlayMode != BrowserOverlayMode.Hidden) {
                 activeOverlaySessionId = created.id
                 blankTabActive = false
-                overlayVisible = true
+                if (overlayMode == BrowserOverlayMode.Hidden) {
+                    overlayMode = autoOverlayMode
+                }
+                restoreFloatingOnChatReturn = false
                 publishUiState()
             } else if (activeOverlaySessionId == null || !sessions.containsKey(activeOverlaySessionId)) {
                 activeOverlaySessionId = created.id
@@ -387,7 +397,7 @@ object HeadlessBrowserEngine {
         }
 
         lastActiveSessionId = session.id
-        if (!autoShowHeaded && (activeOverlaySessionId == null || !sessions.containsKey(activeOverlaySessionId))) {
+        if (autoOverlayMode == BrowserOverlayMode.Hidden && (activeOverlaySessionId == null || !sessions.containsKey(activeOverlaySessionId))) {
             activeOverlaySessionId = session.id
         }
         publishUiState()
@@ -403,7 +413,8 @@ object HeadlessBrowserEngine {
         return JSONObject().apply {
             put("sessionId", session.id)
             put("hardware", session.hardware && session.virtualDisplay != null)
-            put("headed", overlayVisible && activeOverlaySessionId == session.id)
+            put("headed", isOverlayVisible && activeOverlaySessionId == session.id)
+            put("overlayMode", overlayMode.name.lowercase())
             put("desktopMode", session.desktopMode)
             put("isolatedProfile", session.isolatedProfile)
             put("darkMode", session.darkMode)
@@ -1166,6 +1177,7 @@ object HeadlessBrowserEngine {
         var annotatedElements: JSONArray? = null
         var viewportW = session.width
         var viewportH = session.height
+        var captureMethod = "software_canvas"
         val bmp = withSessionLock(session, actionLabel = if (annotate) "正在标注并截取网页…" else "正在截取网页…") {
             val vpMeta = parseJson(
                 evalJsSync(
@@ -1193,9 +1205,12 @@ object HeadlessBrowserEngine {
                     val res = captureFullPageBitmap(session, maxHeight)
                     truncated = res.truncated
                     fullScrollHeightPx = res.scrollHeightPx
+                    captureMethod = res.captureMethod
                     res.bitmap
                 } else {
-                    captureSessionBitmap(session)
+                    val res = captureSessionBitmap(session)
+                    captureMethod = res.method
+                    res.bitmap
                 }
             } finally {
                 if (annotate && !fullPage) {
@@ -1223,7 +1238,8 @@ object HeadlessBrowserEngine {
         session.touch()
         return JSONObject().apply {
             put("sessionId", session.id)
-            put("hardware", session.hardware && session.virtualDisplay != null)
+            put("hardware", captureMethod == "pixel_copy" || captureMethod == "virtual_display")
+            put("captureMethod", captureMethod)
             put("format", ext)
             put("fullPage", fullPage)
             if (annotate && !fullPage) {
@@ -1305,7 +1321,7 @@ object HeadlessBrowserEngine {
         val requestedSessionId = spec.optString("sessionId").trim()
 
         val displayMode = runCatching { DeviceCapabilityStore.get(context).getBrowserDisplayMode() }
-            .getOrDefault(BrowserDisplayMode.Auto)
+            .getOrDefault(BrowserDisplayMode.Background)
         currentDisplayMode = displayMode
 
         val session = if (rawUrl.isNotEmpty() || htmlPath.isNotEmpty() || inlineHtml.isNotEmpty()) {
@@ -1346,7 +1362,7 @@ object HeadlessBrowserEngine {
             it.cancelled.set(true)
             it.latch.countDown()
         }
-        val autoOpenNow = shouldAutoOpenBrowserOverlay(
+        val autoOverlayMode = resolveAutoBrowserOverlayMode(
             mode = displayMode,
             requestedHeaded = true,
             isUserRequest = true,
@@ -1354,9 +1370,10 @@ object HeadlessBrowserEngine {
         )
         activeOverlaySessionId = session.id
         blankTabActive = false
-        if (autoOpenNow) {
-            overlayVisible = true
+        if (autoOverlayMode != BrowserOverlayMode.Hidden && overlayMode == BrowserOverlayMode.Hidden) {
+            overlayMode = autoOverlayMode
         }
+        restoreFloatingOnChatReturn = false
         userTakeover = true
         lastActiveSessionId = session.id
         publishUiState()
@@ -1368,13 +1385,16 @@ object HeadlessBrowserEngine {
                 pendingUserRequestHolder = null
             }
             userTakeover = false
-            val keepOpenInLiveMode = displayMode == BrowserDisplayMode.AlwaysShow &&
+            val keepFloatingInFollowMode = displayMode == BrowserDisplayMode.Floating &&
                 !holder.cancelled.get() &&
                 chatForeground &&
-                overlayVisible
-            if (!keepOpenInLiveMode) {
-                overlayVisible = false
+                isOverlayVisible
+            overlayMode = if (keepFloatingInFollowMode) {
+                BrowserOverlayMode.Floating
+            } else {
+                BrowserOverlayMode.Hidden
             }
+            restoreFloatingOnChatReturn = false
             publishUiState()
         }
 
@@ -1440,7 +1460,8 @@ object HeadlessBrowserEngine {
      */
     fun onChatSessionSwitched(): Int {
         cancelPendingUserRequest()
-        overlayVisible = false
+        overlayMode = BrowserOverlayMode.Hidden
+        restoreFloatingOnChatReturn = false
         userTakeover = false
         blankTabActive = false
         return closeAllSessions()
@@ -1451,18 +1472,35 @@ object HeadlessBrowserEngine {
     /**
      * Tracks whether the user is currently on the main Chat screen (no Settings/Workbench/Terminal/
      * Sessions overlay covering it). AI-triggered auto-opening is strictly gated on this flag so
-     * background agent browsing never hijacks non-Chat screens.
+     * floating windows never linger over non-Chat screens, and cleanly restore when returning.
      */
     fun setChatForeground(inChat: Boolean) {
         val changed = chatForeground != inChat
         chatForeground = inChat
-        if (inChat && changed && !overlayVisible && pendingUserRequestHolder != null && currentDisplayMode != BrowserDisplayMode.Background) {
+        if (!changed) return
+        if (!inChat) {
+            if (overlayMode == BrowserOverlayMode.Floating) {
+                restoreFloatingOnChatReturn = true
+                overlayMode = BrowserOverlayMode.Hidden
+                publishUiState()
+            }
+            return
+        }
+        if (overlayMode == BrowserOverlayMode.Hidden) {
             val req = pendingUserRequestHolder?.info
             if (req != null && sessions.containsKey(req.sessionId)) {
                 activeOverlaySessionId = req.sessionId
                 blankTabActive = false
-                overlayVisible = true
+                overlayMode = BrowserOverlayMode.Floating
+                restoreFloatingOnChatReturn = false
                 publishUiState()
+            } else if (restoreFloatingOnChatReturn) {
+                restoreFloatingOnChatReturn = false
+                val hasAlive = sessions.values.any { !it.destroyed && !it.renderProcessGone }
+                if (hasAlive) {
+                    overlayMode = BrowserOverlayMode.Floating
+                    publishUiState()
+                }
             }
         }
     }
@@ -1474,15 +1512,37 @@ object HeadlessBrowserEngine {
         }
     }
 
-    fun openOverlay(sessionId: String? = null) {
+    /**
+     * Opens the unified interactive browser overlay. Defaults to the draggable/resizable
+     * [BrowserOverlayMode.Floating] window so headed sessions never force full-screen unless
+     * the user explicitly expands (or [fullScreen] is requested).
+     */
+    fun openOverlay(sessionId: String? = null, fullScreen: Boolean = false) {
         val targetId = sessionId?.takeIf { sessions.containsKey(it) }
             ?: activeOverlaySessionId?.takeIf { sessions.containsKey(it) }
             ?: lastActiveSessionId?.takeIf { sessions.containsKey(it) }
             ?: sessions.values.filter { !it.destroyed && !it.renderProcessGone }.maxByOrNull { it.lastUsedMs }?.id
         activeOverlaySessionId = targetId
         blankTabActive = false
-        overlayVisible = true
+        restoreFloatingOnChatReturn = false
+        overlayMode = if (fullScreen || overlayMode == BrowserOverlayMode.FullScreen) {
+            BrowserOverlayMode.FullScreen
+        } else {
+            BrowserOverlayMode.Floating
+        }
         publishUiState()
+    }
+
+    fun setOverlayMode(mode: BrowserOverlayMode) {
+        if (mode == BrowserOverlayMode.Hidden) {
+            hideOverlay()
+            return
+        }
+        restoreFloatingOnChatReturn = false
+        if (overlayMode != mode) {
+            overlayMode = mode
+            publishUiState()
+        }
     }
 
     fun hideOverlay() {
@@ -1491,7 +1551,8 @@ object HeadlessBrowserEngine {
             pending.cancelled.set(true)
             pending.latch.countDown()
         }
-        overlayVisible = false
+        overlayMode = BrowserOverlayMode.Hidden
+        restoreFloatingOnChatReturn = false
         userTakeover = false
         blankTabActive = false
         publishUiState()
@@ -1515,7 +1576,9 @@ object HeadlessBrowserEngine {
 
     fun startNewBlankTab() {
         blankTabActive = true
-        overlayVisible = true
+        if (overlayMode == BrowserOverlayMode.Hidden) {
+            overlayMode = BrowserOverlayMode.Floating
+        }
         publishUiState()
     }
 
@@ -1579,7 +1642,9 @@ object HeadlessBrowserEngine {
             lastActiveSessionId = created.id
             activeOverlaySessionId = created.id
             blankTabActive = false
-            overlayVisible = true
+            if (overlayMode == BrowserOverlayMode.Hidden) {
+                overlayMode = BrowserOverlayMode.Floating
+            }
             scheduleIdleReaper()
             created.webView.loadUrl(normalized)
             publishUiState()
@@ -1669,7 +1734,8 @@ object HeadlessBrowserEngine {
     fun closeSessionFromUser(sessionId: String) {
         destroySession(sessionId)
         if (sessions.isEmpty()) {
-            overlayVisible = false
+            overlayMode = BrowserOverlayMode.Hidden
+            restoreFloatingOnChatReturn = false
             userTakeover = false
             blankTabActive = false
             publishUiState()
@@ -1811,9 +1877,19 @@ object HeadlessBrowserEngine {
         }
         val headlessBox = s.headlessContainer
         if (s.hardware && headlessBox != null && s.presentation != null) {
+            synchronized(s.readerLock) {
+                s.lastHardwareFrame.getAndSet(null)?.let { old ->
+                    runCatching { if (!old.isRecycled) old.recycle() }
+                }
+            }
             headlessBox.removeAllViews()
             headlessBox.addView(wv, FrameLayout.LayoutParams(s.width, s.height))
             runCatching { s.presentation.show() }
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+                wv.invalidate()
+            }
         } else {
             wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             layoutOffscreenWebView(wv, s.width, s.height)
@@ -1843,7 +1919,8 @@ object HeadlessBrowserEngine {
         }
         lastActiveSessionId = null
         activeOverlaySessionId = null
-        overlayVisible = false
+        overlayMode = BrowserOverlayMode.Hidden
+        restoreFloatingOnChatReturn = false
         userTakeover = false
         blankTabActive = false
         publishUiState()
@@ -1854,7 +1931,7 @@ object HeadlessBrowserEngine {
     fun trimMemory(aggressive: Boolean) {
         if (aggressive) {
             // Preserve a currently headed tab if user is actively interacting; otherwise release everything.
-            val activeHeaded = activeOverlaySessionId?.takeIf { overlayVisible }
+            val activeHeaded = activeOverlaySessionId?.takeIf { isOverlayVisible }
             if (activeHeaded == null) {
                 closeAllSessions()
             } else {
@@ -2102,7 +2179,7 @@ object HeadlessBrowserEngine {
             sessions = tabs,
             activeSessionId = resolvedActiveId,
             blankTabActive = blankTabActive && tabs.isNotEmpty(),
-            overlayVisible = overlayVisible,
+            overlayMode = overlayMode,
             userTakeover = userTakeover,
             agentActionLabel = agentActionLabel,
             pendingUserRequest = pendingUserRequestHolder?.info,
@@ -3550,10 +3627,16 @@ object HeadlessBrowserEngine {
         return parseJson(raw)
     }
 
+    private data class CaptureBitmapResult(
+        val bitmap: Bitmap,
+        val method: String,
+    )
+
     private data class FullPageCapture(
         val bitmap: Bitmap,
         val truncated: Boolean,
         val scrollHeightPx: Int,
+        val captureMethod: String,
     )
 
     private fun captureFullPageBitmap(session: BrowserSession, maxHeightPx: Int): FullPageCapture {
@@ -3578,32 +3661,38 @@ object HeadlessBrowserEngine {
         val scrollH = metrics.optDouble("scrollH", 0.0)
         val viewH = metrics.optDouble("viewH", 0.0).coerceAtLeast(1.0)
         val origScrollY = metrics.optInt("scrollY", 0)
-        val scale = session.height.toDouble() / viewH
-        val fullScrollHeightPx = Math.round(scrollH * scale).toInt().coerceAtLeast(session.height)
-        val targetHeightPx = fullScrollHeightPx.coerceIn(session.height, maxHeightPx)
-        val truncated = fullScrollHeightPx > maxHeightPx
-        if (targetHeightPx <= session.height) {
-            return FullPageCapture(captureSessionBitmap(session), truncated = false, scrollHeightPx = fullScrollHeightPx)
+        val tileW = if (session.isHeaded) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
+        val tileH = if (session.isHeaded) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
+        val scale = tileH.toDouble() / viewH
+        val fullScrollHeightPx = Math.round(scrollH * scale).toInt().coerceAtLeast(tileH)
+        val targetHeightPx = fullScrollHeightPx.coerceIn(tileH, maxHeightPx.coerceAtLeast(tileH))
+        val truncated = fullScrollHeightPx > targetHeightPx
+        if (targetHeightPx <= tileH) {
+            val single = captureSessionBitmap(session)
+            return FullPageCapture(single.bitmap, truncated = false, scrollHeightPx = fullScrollHeightPx, captureMethod = single.method)
         }
 
-        val fullBmp = Bitmap.createBitmap(session.width, targetHeightPx, Bitmap.Config.ARGB_8888)
+        val fullBmp = Bitmap.createBitmap(tileW, targetHeightPx, Bitmap.Config.ARGB_8888)
         val fullCanvas = Canvas(fullBmp)
         fullBmp.eraseColor(if (session.darkMode) Color.BLACK else Color.WHITE)
         var succeeded = false
+        var lastMethod = "software_canvas"
         try {
             var yPx = 0
             var tiles = 0
-            val maxTiles = (maxHeightPx / session.height.coerceAtLeast(1)) + 3
+            val maxTiles = (targetHeightPx / tileH.coerceAtLeast(1)) + 3
             while (yPx < targetHeightPx && tiles < maxTiles && !session.destroyed && !session.renderProcessGone) {
                 val targetCssY = Math.round(yPx / scale).toInt()
                 val actualRaw = evalJsSync(session, "window.scrollTo({left:0,top:$targetCssY,behavior:'instant'}); window.scrollY", 3_000L)
                 val actualCssY = (decodeJsValue(actualRaw) as? Number)?.toDouble() ?: targetCssY.toDouble()
                 val actualYPx = Math.round(actualCssY * scale).toInt().coerceIn(0, (targetHeightPx - 1).coerceAtLeast(0))
                 waitRafSettle(session)
-                val tile = captureSessionBitmap(session, softwareScrollOffsetY = actualYPx)
+                val tileRes = captureSessionBitmap(session, softwareScrollOffsetY = actualYPx)
+                lastMethod = tileRes.method
+                val tile = tileRes.bitmap
                 try {
                     val remainingPx = targetHeightPx - yPx
-                    val drawW = minOf(tile.width, session.width)
+                    val drawW = minOf(tile.width, tileW)
                     // If browser clamped scrollY near bottom, slice only the uncaptured lower strip of the tile.
                     val srcTop = (yPx - actualYPx).coerceIn(0, tile.height)
                     val drawH = minOf(remainingPx, tile.height - srcTop).coerceAtLeast(0)
@@ -3613,11 +3702,11 @@ object HeadlessBrowserEngine {
                 } finally {
                     tile.recycle()
                 }
-                yPx += session.height
+                yPx += tileH
                 tiles++
             }
             succeeded = true
-            return FullPageCapture(fullBmp, truncated = truncated, scrollHeightPx = fullScrollHeightPx)
+            return FullPageCapture(fullBmp, truncated = truncated, scrollHeightPx = fullScrollHeightPx, captureMethod = lastMethod)
         } finally {
             runCatching { evalJsSync(session, "window.scrollTo({left:0,top:$origScrollY,behavior:'instant'})", 2_000L) }
             if (!succeeded) fullBmp.recycle()
@@ -3688,23 +3777,117 @@ object HeadlessBrowserEngine {
         latch.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
-    private fun captureSessionBitmap(session: BrowserSession, softwareScrollOffsetY: Int? = null): Bitmap {
-        awaitVisualStateCommit(session)
+    /**
+     * Captures a headed (on-screen Floating or FullScreen) [WebView] directly from SurfaceFlinger
+     * via Android API 26+ [PixelCopy] so GPU-composited WebGL, `<video>`, and CSS 3D layers are
+     * captured accurately instead of turning black as happens with software `View.draw(Canvas)`.
+     */
+    private fun captureHeadedPixelCopy(session: BrowserSession): Bitmap? {
+        if (isMainThread() || session.destroyed || session.renderProcessGone) return null
+        val rectRef = AtomicReference<Rect?>(null)
+        val windowRef = AtomicReference<android.view.Window?>(null)
+        val prepLatch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                if (session.isHeaded && !session.destroyed && !session.renderProcessGone) {
+                    val wv = session.webView
+                    val activity = (session.contextWrapper.baseContext as? Activity)
+                        ?: PiActivityTracker.currentActivity()
+                    val win = activity?.window
+                    if (win != null && wv.isAttachedToWindow && wv.visibility == View.VISIBLE && wv.width > 0 && wv.height > 0) {
+                        val loc = IntArray(2)
+                        wv.getLocationInWindow(loc)
+                        val decor = win.decorView
+                        val decorW = decor.width
+                        val decorH = decor.height
+                        val left = loc[0].coerceIn(0, decorW)
+                        val top = loc[1].coerceIn(0, decorH)
+                        val right = (loc[0] + wv.width).coerceIn(left, decorW)
+                        val bottom = (loc[1] + wv.height).coerceIn(top, decorH)
+                        if (right - left > 4 && bottom - top > 4) {
+                            rectRef.set(Rect(left, top, right, bottom))
+                            windowRef.set(win)
+                        }
+                    }
+                }
+            } finally {
+                prepLatch.countDown()
+            }
+        }
+        if (!prepLatch.await(1_500L, TimeUnit.MILLISECONDS)) return null
+        val rect = rectRef.get() ?: return null
+        val win = windowRef.get() ?: return null
+
+        val bmp = Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.ARGB_8888)
+        val copyLatch = CountDownLatch(1)
+        val copySuccess = AtomicBoolean(false)
+        try {
+            PixelCopy.request(
+                win,
+                rect,
+                bmp,
+                { result ->
+                    copySuccess.set(result == PixelCopy.SUCCESS)
+                    copyLatch.countDown()
+                },
+                mainHandler,
+            )
+        } catch (_: Throwable) {
+            bmp.recycle()
+            return null
+        }
+        val completed = copyLatch.await(2_000L, TimeUnit.MILLISECONDS)
+        if (completed && copySuccess.get()) {
+            return bmp
+        }
+        runCatching { bmp.recycle() }
+        return null
+    }
+
+    private fun captureSessionBitmap(session: BrowserSession, softwareScrollOffsetY: Int? = null): CaptureBitmapResult {
+        // Path 1: Headed (Floating or FullScreen) -> GPU PixelCopy captures WebGL & video layers accurately.
+        if (session.isHeaded && !isMainThread()) {
+            waitRafSettle(session)
+            awaitVisualStateCommit(session, 1_000L)
+            captureHeadedPixelCopy(session)?.let { gpuBmp ->
+                return CaptureBitmapResult(gpuBmp, "pixel_copy")
+            }
+        }
+
+        // Path 2: Headless GPU VirtualDisplay + ImageReader.
+        // Arm captureRequested & frameWaitLatch *before* committing rAF + visualState so the
+        // resulting GPU-composited WebGL frame is never dropped by OnImageAvailableListener.
         if (!session.isHeaded && session.hardware && session.virtualDisplay != null && session.imageReader != null) {
             requireBackgroundThread("captureSessionBitmap")
             val frameLatch = CountDownLatch(1)
             session.captureRequested.set(true)
             session.frameWaitLatch.set(frameLatch)
             try {
-                val redrawLatch = CountDownLatch(1)
+                val prepLatch = CountDownLatch(1)
+                mainHandler.post {
+                    try {
+                        if (!session.destroyed && !session.renderProcessGone) {
+                            resumeSessionOnMain(session)
+                            runCatching {
+                                if (session.presentation?.isShowing == false) {
+                                    session.presentation.show()
+                                }
+                            }
+                            session.webView.invalidate()
+                        }
+                    } finally {
+                        prepLatch.countDown()
+                    }
+                }
+                prepLatch.await(2, TimeUnit.SECONDS)
+                waitRafSettle(session)
+                awaitVisualStateCommit(session, 1_000L)
                 mainHandler.post {
                     if (!session.destroyed && !session.renderProcessGone) {
                         session.webView.invalidate()
                     }
-                    redrawLatch.countDown()
                 }
-                redrawLatch.await(2, TimeUnit.SECONDS)
-                frameLatch.await(160L, TimeUnit.MILLISECONDS)
+                frameLatch.await(700L, TimeUnit.MILLISECONDS)
             } finally {
                 session.frameWaitLatch.set(null)
                 session.captureRequested.set(false)
@@ -3715,10 +3898,13 @@ object HeadlessBrowserEngine {
                     val copy = Bitmap.createBitmap(session.width, session.height, Bitmap.Config.ARGB_8888)
                     val c = Canvas(copy)
                     c.drawBitmap(cached, Rect(0, 0, cached.width, cached.height), Rect(0, 0, session.width, session.height), null)
-                    return copy
+                    return CaptureBitmapResult(copy, "virtual_display")
                 }
             }
         }
+
+        // Path 3: Software Canvas fallback (used only when hardware VirtualDisplay & PixelCopy are unavailable).
+        awaitVisualStateCommit(session)
         val targetW = if (session.isHeaded) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
         val targetH = if (session.isHeaded) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
         val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
@@ -3738,7 +3924,7 @@ object HeadlessBrowserEngine {
         }
         if (isMainThread()) {
             drawOnMain()
-            return bmp
+            return CaptureBitmapResult(bmp, "software_canvas")
         }
         val latch = CountDownLatch(1)
         val drawLock = Any()
@@ -3760,7 +3946,7 @@ object HeadlessBrowserEngine {
                 timedOut.set(true)
             }
         }
-        return bmp
+        return CaptureBitmapResult(bmp, "software_canvas")
     }
 
     private fun imageToBitmap(img: Image): Bitmap {

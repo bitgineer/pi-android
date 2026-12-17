@@ -531,22 +531,17 @@ fun DeviceCapabilityScreen(
                     },
                     extraContent = {
                         val modeOptions = listOf(
-                            BrowserDisplayMode.Auto to tr("智能", "Auto"),
-                            BrowserDisplayMode.AlwaysShow to tr("前台跟随", "Live"),
-                            BrowserDisplayMode.Background to tr("纯后台", "Quiet"),
+                            BrowserDisplayMode.Background to tr("静默后台", "Background"),
+                            BrowserDisplayMode.Floating to tr("悬浮跟随", "Floating"),
                         )
                         val modeDesc = when (browserMode) {
-                            BrowserDisplayMode.Auto -> tr(
-                                "默认后台静默运行；仅在需要登录或验证码时自动弹出（仅对话页，不打断其它页面）。",
-                                "Runs quietly in background; opens on Chat only when login or CAPTCHA needs you.",
-                            )
-                            BrowserDisplayMode.AlwaysShow -> tr(
-                                "AI 打开网页时在对话页自动展开，实时查看每一步操作（切到其它页面时不弹窗）。",
-                                "Opens live on Chat whenever AI browses so you can watch (never interrupts other screens).",
-                            )
                             BrowserDisplayMode.Background -> tr(
-                                "从不自动弹出全屏浏览器；需要你协助时只在顶部显示轻提示，按需点开。",
-                                "Never auto-opens full-screen; shows a subtle top prompt when assistance is needed.",
+                                "AI 默认在后台无头运行；仅在需要登录、验证码或确认时在对话页弹出悬浮窗（不强制全屏，不打断其它页面）。",
+                                "AI runs quietly in background; opens a draggable floating window on Chat only when login or CAPTCHA needs you.",
+                            )
+                            BrowserDisplayMode.Floating -> tr(
+                                "AI 在对话页操作网页时自动弹出可拖动、可调大小的悬浮窗实时跟随，随时一键全屏；切到其它页面自动收起。",
+                                "Auto-opens a draggable, resizable floating window on Chat while AI browses, with one-tap full-screen; auto-hides off Chat.",
                             )
                         }
                         Column(
@@ -571,7 +566,7 @@ fun DeviceCapabilityScreen(
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(32.dp)
+                                            .height(34.dp)
                                             .clip(RoundedCornerShape(8.dp))
                                             .background(
                                                 if (selected) MaterialTheme.colorScheme.surfaceContainerLowest

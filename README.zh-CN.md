@@ -186,8 +186,8 @@ Pi for Android 是基于官方始祖项目 **[`earendil-works/pi`](https://githu
 
 - **OKLab 主题工坊与离线富文本阅读**：内置 OKLab/OKHSL 59 项标准 Pi Theme Token 合成器（含 `Carbon`、`Warm Ink`、`Tokyo Night`、`Rosé Pine`、`Flexoki`、`Catppuccin`、`OLED` 等双模式预设），以及离线 Markdown、**MathJax 4**、**Mermaid 12**、**Copy Studio** 划选复制工作台与 Android 系统分享接收（`ACTION_SEND`）。
 - **按需开启的本机设备扩展** *（位于「设置 → 设备能力」，默认全关，未开启时零启动开销、零提示词注入）*：
+  - `web_browser`：双态硬件加速 Chromium Agent 浏览器——支持**静默后台**与**可拖动、可调大小的悬浮窗跟随**（一键无缝全屏/缩回，零重载不丢页面与登录态）；支持穿透 Shadow DOM 与同源 `<iframe>` 的交互元素 `snapshot` 编号定位（`e1`/`e2`…）、Set-of-Mark 视觉标号截图、WebGL GPU 硬件截屏（`PixelCopy` + `VirtualDisplay`）、`request_user` 人工登录/验证码协作、桌面/移动视图实时切换、JS `eval` 与矢量 PDF，也可随时从对话页右上角 `⋯` 直接打开使用。
   - `android_shizuku`：接入官方 Shizuku AIDL `UserService`，按需执行 ADB / Root Shell 命令。
-  - `web_browser`：持久化硬件加速 Chromium WebView（支持 JS `eval`、正文提取、整页截图与矢量 PDF）。
   - `media_library` & `studio`：可选的相册素材检索、Media3 硬件音视频管线、HyperFrames OES 渲染与 `pimedia` CLI（仅在开启对应能力时自动联动挂载内置媒体技能）。
 
 ---

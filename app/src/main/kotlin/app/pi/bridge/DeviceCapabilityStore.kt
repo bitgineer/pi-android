@@ -138,7 +138,7 @@ class DeviceCapabilityStore private constructor(context: Context) {
 
     /**
      * Controls how the built-in browser presents itself during AI tool runs
-     * (`Auto` / `AlwaysShow` / `Background`), cleanly migrating legacy `browser.default_headed`.
+     * (`Background` / `Floating`), cleanly migrating legacy `browser.default_headed` & `auto`/`always_show`.
      */
     fun getBrowserDisplayMode(): BrowserDisplayMode {
         val raw = prefs.getString(PREF_BROWSER_DISPLAY_MODE, null)
@@ -149,17 +149,17 @@ class DeviceCapabilityStore private constructor(context: Context) {
     fun setBrowserDisplayMode(mode: BrowserDisplayMode) {
         prefs.edit()
             .putString(PREF_BROWSER_DISPLAY_MODE, mode.id)
-            .putBoolean(PREF_BROWSER_DEFAULT_HEADED, mode == BrowserDisplayMode.AlwaysShow)
+            .putBoolean(PREF_BROWSER_DEFAULT_HEADED, mode == BrowserDisplayMode.Floating)
             .apply()
         _version.value = _version.value + 1
     }
 
-    /** Backwards-compatible alias for whether `web_browser(action="open")` defaults to live headed mode. */
+    /** Backwards-compatible alias for whether `web_browser(action="open")` defaults to floating live mode. */
     fun isBrowserDefaultHeaded(): Boolean =
-        getBrowserDisplayMode() == BrowserDisplayMode.AlwaysShow
+        getBrowserDisplayMode() == BrowserDisplayMode.Floating
 
     fun setBrowserDefaultHeaded(headed: Boolean) {
-        setBrowserDisplayMode(if (headed) BrowserDisplayMode.AlwaysShow else BrowserDisplayMode.Auto)
+        setBrowserDisplayMode(if (headed) BrowserDisplayMode.Floating else BrowserDisplayMode.Background)
     }
 
     fun state(capability: DeviceCapability): DeviceCapabilityState {
