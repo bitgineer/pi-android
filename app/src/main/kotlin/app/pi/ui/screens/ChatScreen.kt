@@ -120,10 +120,9 @@ import app.pi.ui.chat.PiSlashCommand
 import app.pi.ui.chat.TailFollow
 import app.pi.ui.chat.activity.ActivityDisplayMode
 import app.pi.ui.chat.activity.ActivityGroupBlock
-import app.pi.ui.chat.activity.ActivityGroupProjector
 import app.pi.ui.chat.activity.ChatRow
+import app.pi.ui.chat.activity.IncrementalChatProjection
 import app.pi.ui.chat.activity.chatRowGap
-import app.pi.ui.chat.activity.pairEditDiffs
 import app.pi.ui.chat.TailSnapshot
 import app.pi.ui.chat.TailViewport
 import app.pi.ui.chat.countRowsAfterTailKey
@@ -287,20 +286,6 @@ internal fun ChatBody(
         draft = text
         draftSelection = TextRange(clamped)
         selectionRev += 1
-    }
-
-    val recentPrompts = remember(state.transcript) {
-        val seen = LinkedHashSet<String>()
-        val out = ArrayList<String>(20)
-        for (i in state.transcript.lastIndex downTo 0) {
-            val msg = state.transcript[i] as? UserMessage ?: continue
-            val text = msg.text.trim()
-            if (text.isNotEmpty() && seen.add(text)) {
-                out += text
-                if (out.size >= 20) break
-            }
-        }
-        out
     }
 
     // 悬浮底部工作台与软键盘感知：
@@ -734,39 +719,20 @@ internal fun ChatBody(
 
     // 扩展的 `custom` 条目只在扩展注册了 `registerEntryRenderer` 时可见（pi：没渲染器就不添加任何子组件）。
     val entryRenderable by session.entryRenderable.collectAsStateWithLifecycle()
-    val pairedDiffByCallId = remember(state.transcript) {
-        pairEditDiffs(state.transcript)
-    }
-    val visibleItems = remember(
-        state.transcript,
-        pairedDiffByCallId,
-        prefs.showTimestamps,
-        prefs.hideThinkingBlock,
-        entryRenderable,
-    ) {
-        state.transcript.filter { item ->
-            when (item) {
-                is ModelChange -> false
-                is ThinkingBlock -> !prefs.hideThinkingBlock
-                is DateSeparator -> prefs.showTimestamps
-                is app.pi.protocol.ExtensionEntry -> item.customType in entryRenderable
-                // Pair edit ToolDiff into its EditBlock so edit renders as one official-parity card.
-                is app.pi.protocol.ToolDiff -> item.toolCallId == null || item.toolCallId !in pairedDiffByCallId
-                else -> true
-            }
-        }
-    }
-    val displayRows = remember(visibleItems, pairedDiffByCallId, prefs.toolDisplayMode, prefs.hideThinkingBlock) {
-        if (prefs.toolDisplayMode == ActivityDisplayMode.COMPACT) {
-            ActivityGroupProjector.project(
-                items = visibleItems,
-                pairedDiffByCallId = pairedDiffByCallId,
-                hideThinking = prefs.hideThinkingBlock,
-            )
-        } else {
-            visibleItems.map { ChatRow.Single(it) }
-        }
-    }
+    val sessionKey = state.meta.sessionFile ?: state.meta.sessionId
+    val chatProjection = remember(sessionKey) { IncrementalChatProjection() }
+    val projected = chatProjection.update(
+        transcript = state.transcript,
+        showTimestamps = prefs.showTimestamps,
+        hideThinking = prefs.hideThinkingBlock,
+        toolDisplayMode = prefs.toolDisplayMode,
+        entryRenderable = entryRenderable,
+    )
+    val pairedDiffByCallId = projected.pairedDiffs
+    val visibleItems = projected.visibleItems
+    val displayRows = projected.displayRows
+    val rowKeys = projected.rowKeys
+    val recentPrompts = projected.recentPrompts
     // The ViewModel's coarse tool clock (`UiState.nowMs`): what every 「已运行 N 秒」 in the
     // transcript is measured against, ticking once a second **only** while a tool card is
     // pending (predicate: `UiState.hasPendingToolClock`). Read as a plain value beside the
@@ -777,8 +743,6 @@ internal fun ChatBody(
     // while a command runs, and its absence of change at rest is why it costs nothing then:
     // the value is null and never moves.
     val nowMs = state.nowMs
-    val sessionKey = state.meta.sessionFile ?: state.meta.sessionId
-    val rowKeys = remember(displayRows) { displayRows.map { it.key } }
     val searchMatches = remember { mutableStateOf(SearchHits.None) }
     // Published-scan counter: the reveal effect below is keyed on it rather than on the
     // result object, so it re-runs when a scan *lands* (not while one is running) and
@@ -865,32 +829,54 @@ internal fun ChatBody(
     }
 
     // 触底跟随核心信号：通过长生命周期 snapshotFlow + conflate() 连续观测真实布局与流式更新。
+    val latestFollowingForTail by rememberUpdatedState(following)
     val latestRevision by rememberUpdatedState(state.revision)
     val latestDisplayCount by rememberUpdatedState(displayRows.size)
     LaunchedEffect(listState, sessionKey) {
         snapshotFlow {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
             val scrollingNow = listState.isScrollInProgress
             val atBottomNow = !listState.canScrollForward
-            // 仅在用户手指真正拖动（scrollingNow）时订阅首行坐标：
-            // `requestScrollToItem` 会同步写入 `firstVisibleItemScrollOffset`（未等 layoutInfo 重测），
-            // 若在非拖动期订阅该字段，会在同一帧内反复唤醒 snapshotFlow 造成主线程死循环 ANR！
-            TailObservation(
-                revision = latestRevision,
-                renderedCount = latestDisplayCount,
-                poke = tailPoke,
-                totalItems = info.totalItemsCount,
-                firstVisibleIndex = if (scrollingNow) listState.firstVisibleItemIndex else -1,
-                firstVisibleOffsetPx = if (scrollingNow) listState.firstVisibleItemScrollOffset else 0,
-                lastVisibleIndex = last?.index ?: -1,
-                lastVisibleOffsetPx = last?.offset ?: 0,
-                lastVisibleSizePx = last?.size ?: 0,
-                viewportEndOffsetPx = info.viewportEndOffset,
-                afterContentPaddingPx = info.afterContentPadding,
-                isScrollInProgress = scrollingNow,
-                atBottom = atBottomNow,
-            )
+            val followingNow = latestFollowingForTail
+            // 读者在历史消息中自由滚动且未触底时，不订阅 layoutInfo / firstVisibleItemScrollOffset，
+            // 彻底消除 60/120Hz 逐像素唤醒与列表布局对象分配；一旦回到最底端或点击回底即刻恢复。
+            if (!followingNow && !atBottomNow) {
+                TailObservation(
+                    revision = latestRevision,
+                    renderedCount = latestDisplayCount,
+                    poke = tailPoke,
+                    totalItems = -1,
+                    firstVisibleIndex = -1,
+                    firstVisibleOffsetPx = 0,
+                    lastVisibleIndex = -1,
+                    lastVisibleOffsetPx = 0,
+                    lastVisibleSizePx = 0,
+                    viewportEndOffsetPx = 0,
+                    afterContentPaddingPx = 0,
+                    isScrollInProgress = scrollingNow,
+                    atBottom = false,
+                )
+            } else {
+                val info = listState.layoutInfo
+                val last = info.visibleItemsInfo.lastOrNull()
+                // 仅在用户手指真正拖动（scrollingNow）时订阅首行坐标：
+                // `requestScrollToItem` 会同步写入 `firstVisibleItemScrollOffset`（未等 layoutInfo 重测），
+                // 若在非拖动期订阅该字段，会在同一帧内反复唤醒 snapshotFlow 造成主线程死循环 ANR！
+                TailObservation(
+                    revision = latestRevision,
+                    renderedCount = latestDisplayCount,
+                    poke = tailPoke,
+                    totalItems = info.totalItemsCount,
+                    firstVisibleIndex = if (scrollingNow) listState.firstVisibleItemIndex else -1,
+                    firstVisibleOffsetPx = if (scrollingNow) listState.firstVisibleItemScrollOffset else 0,
+                    lastVisibleIndex = last?.index ?: -1,
+                    lastVisibleOffsetPx = last?.offset ?: 0,
+                    lastVisibleSizePx = last?.size ?: 0,
+                    viewportEndOffsetPx = info.viewportEndOffset,
+                    afterContentPaddingPx = info.afterContentPadding,
+                    isScrollInProgress = scrollingNow,
+                    atBottom = atBottomNow,
+                )
+            }
         }.conflate().collect { obs ->
             val wasFollowing = following
             val info = listState.layoutInfo
@@ -918,10 +904,9 @@ internal fun ChatBody(
             if (wasFollowing && !decision.following) markSeenTail()
             val pin = decision.pin
             if (pin != null && !listState.isScrollInProgress) {
+                // 不再额外挂起 withFrameNanos：非拖动期未订阅 firstVisibleItemScrollOffset 且
+                // TailFollow.PinGuardKey 会去重相同几何签名，直接贴底可消除 1–2 帧跟底滞后与底部溢出闪烁。
                 listState.requestScrollToItem(pin.index, pin.offsetPx)
-                // 在触发滚动请求之后让出一帧，确保 Compose 完成真实测量与输入事件派发，
-                // 既保持触底零滞后，又从结构上彻底杜绝同帧自激死循环与 ANR。
-                withFrameNanos { }
             }
         }
     }
@@ -945,9 +930,19 @@ internal fun ChatBody(
     var anchorKey by rememberSaveable(sessionKey) { mutableStateOf<String?>(null) }
     var anchorFallbackKey by rememberSaveable(sessionKey) { mutableStateOf<String?>(null) }
     var anchorOffset by rememberSaveable(sessionKey) { mutableIntStateOf(0) }
+    // Plain non-snapshot holder updated without triggering per-pixel recomposition while scrolling;
+    // persisted to rememberSaveable only when scrolling settles or when leaving the screen.
+    val liveAnchor = remember(sessionKey) {
+        LiveScrollAnchor(
+            key = anchorKey,
+            fallbackKey = anchorFallbackKey,
+            offset = anchorOffset,
+        )
+    }
     // 分支跳转（/tree navigate）或会话替换后，清空旧分支阅读锚点并重新触底到新分支末尾。
     LaunchedEffect(state.transcriptResetSeq) {
         if (state.transcriptResetSeq > 0L) {
+            liveAnchor.clear()
             anchorKey = null
             anchorFallbackKey = null
             anchorOffset = 0
@@ -957,8 +952,11 @@ internal fun ChatBody(
     }
     fun reveal(row: Int) {
         if (row in displayRows.indices) {
-            anchorKey = displayRows[row].key
-            anchorFallbackKey = displayRows.getOrNull(row + 1)?.key
+            val k = displayRows[row].key
+            val fb = displayRows.getOrNull(row + 1)?.key
+            liveAnchor.set(k, fb, 0)
+            anchorKey = k
+            anchorFallbackKey = fb
             anchorOffset = 0
             listState.requestScrollToItem(row, 0)
         }
@@ -980,20 +978,21 @@ internal fun ChatBody(
             anchorSettled.value = true
             return@LaunchedEffect
         }
-        val key = anchorKey
+        val key = liveAnchor.key ?: anchorKey
         if (key != null) {
             val exactIndex = displayRows.indexOfFirst { it.key == key }
             if (exactIndex >= 0) {
                 if (exactIndex != listState.firstVisibleItemIndex) {
-                    listState.requestScrollToItem(exactIndex, anchorOffset)
+                    listState.requestScrollToItem(exactIndex, liveAnchor.offset)
                 }
             } else {
                 // If index 0 was a same-day DateSeparator merged during head prepend, anchor to
                 // the adjacent message row so the viewport stays put instead of jumping to index 0.
-                val fallback = anchorFallbackKey
+                val fallback = liveAnchor.fallbackKey ?: anchorFallbackKey
                 val fallbackIndex = if (fallback != null) displayRows.indexOfFirst { it.key == fallback } else -1
                 if (fallbackIndex >= 0 && fallbackIndex != listState.firstVisibleItemIndex) {
                     listState.requestScrollToItem(fallbackIndex, 0)
+                    liveAnchor.set(fallback, displayRows.getOrNull(fallbackIndex + 1)?.key, 0)
                     anchorKey = fallback
                     anchorOffset = 0
                 }
@@ -1002,24 +1001,56 @@ internal fun ChatBody(
         anchorSettled.value = true
     }
     val latestFollowingForAnchor by rememberUpdatedState(following)
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, sessionKey) {
         var firstEmission = true
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .conflate()
-            .collect { (index, offset) ->
-                if (firstEmission) {
-                    firstEmission = false
-                    return@collect
-                }
-                if (!anchorSettled.value || latestFollowingForAnchor) return@collect
-                val rows = anchorRows
-                val key = rows.getOrNull(index)?.key
-                if (key != null && key != anchorKey) {
-                    anchorKey = key
-                    anchorFallbackKey = rows.getOrNull(index + 1)?.key
-                }
-                if (offset != anchorOffset) anchorOffset = offset
+        snapshotFlow {
+            val followingNow = latestFollowingForAnchor
+            if (followingNow) {
+                Triple(true, false, -1)
+            } else {
+                Triple(false, listState.isScrollInProgress, listState.firstVisibleItemIndex)
             }
+        }.distinctUntilChanged().collect { (followingNow, inProgress, index) ->
+            if (firstEmission) {
+                firstEmission = false
+                return@collect
+            }
+            if (followingNow || !anchorSettled.value || index < 0) return@collect
+            val offset = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+                listState.firstVisibleItemScrollOffset
+            }
+            val rows = anchorRows
+            val key = rows.getOrNull(index)?.key
+            if (key != null) {
+                liveAnchor.key = key
+                liveAnchor.fallbackKey = rows.getOrNull(index + 1)?.key
+            }
+            liveAnchor.offset = offset
+            if (!inProgress) {
+                if (liveAnchor.key != anchorKey) anchorKey = liveAnchor.key
+                if (liveAnchor.fallbackKey != anchorFallbackKey) anchorFallbackKey = liveAnchor.fallbackKey
+                if (liveAnchor.offset != anchorOffset) anchorOffset = liveAnchor.offset
+            }
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(listState, sessionKey) {
+        onDispose {
+            if (!latestFollowingForAnchor && anchorSettled.value) {
+                val idx = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+                    listState.firstVisibleItemIndex
+                }
+                val off = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+                    listState.firstVisibleItemScrollOffset
+                }
+                val rows = anchorRows
+                val key = rows.getOrNull(idx)?.key ?: liveAnchor.key
+                if (key != null) {
+                    anchorKey = key
+                    anchorFallbackKey = rows.getOrNull(idx + 1)?.key ?: liveAnchor.fallbackKey
+                    anchorOffset = off
+                }
+            }
+        }
     }
 
     // Track rows freshly prepended at the head of the transcript so their first layout
@@ -1708,25 +1739,29 @@ internal fun ChatBody(
                 snapshotFlow {
                     val canBack = listState.canScrollBackward
                     val first = listState.firstVisibleItemIndex
-                    val offset = if (first <= 2) listState.firstVisibleItemScrollOffset else 0
-                    Triple(canBack, first, offset)
-                }.distinctUntilChanged().collect { (canBack, first, offset) ->
+                    val offsetBucket = if (first <= 2) listState.firstVisibleItemScrollOffset shr 6 else 0
+                    Triple(canBack, first, offsetBucket)
+                }.distinctUntilChanged().collect { (canBack, first, offsetBucket) ->
                     showUp = shouldShowScrollToTop(
                         currentlyShown = showUp,
                         canScrollBackward = canBack,
                         firstVisibleIndex = first,
-                        firstVisibleOffsetPx = offset,
+                        firstVisibleOffsetPx = offsetBucket shl 6,
                         viewportHeightPx = latestViewportHeightPx.takeIf { it > 0 } ?: fallbackViewportPx,
                     )
                 }
             }
 
-            // 底部零模糊 120Hz 丝滑渐变遮罩：单次 GPU 渐变绘制，消息在输入框后方柔和隐没，零离屏录屏开销。
-            val edgeFeather = 32.dp
+            // 底部零模糊 120Hz 丝滑渐变遮罩：
+            // 柔和渐隐严格落在输入框正上方 14dp 呼吸带内，输入框整个区域保持 100% 纯实底色，
+            // 从几何上彻底消除流式触底生长瞬间文字或卡片边缘刷出 resting 底线/输入框背后的视觉溢出。
+            val edgeFeather = 14.dp
             val bottomScrimHeight = dockHeightDp + edgeFeather
+            val bottomSolidFraction = (edgeFeather / bottomScrimHeight).coerceIn(0.08f, 0.45f)
             PiEdgeScrim(
                 isTop = false,
                 color = pageBackground,
+                solidAtFraction = bottomSolidFraction,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -2663,3 +2698,22 @@ private fun PromptHistorySheet(
         }
     }
 }
+
+private class LiveScrollAnchor(
+    var key: String? = null,
+    var fallbackKey: String? = null,
+    var offset: Int = 0,
+) {
+    fun set(key: String?, fallbackKey: String?, offset: Int) {
+        this.key = key
+        this.fallbackKey = fallbackKey
+        this.offset = offset
+    }
+
+    fun clear() {
+        key = null
+        fallbackKey = null
+        offset = 0
+    }
+}
+

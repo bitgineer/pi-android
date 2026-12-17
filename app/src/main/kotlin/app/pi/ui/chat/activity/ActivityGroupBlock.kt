@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -97,7 +99,7 @@ private const val MAX_TRAIL_DOTS = 12
 @Composable
 fun ActivityGroupBlock(
     group: ChatRow.ActivityGroup,
-    pairedDiffByCallId: Map<String, ToolDiff>,
+    pairedDiffByCallId: StableToolDiffMap,
     modifier: Modifier = Modifier,
     hideThinking: Boolean = false,
     defaultExpanded: Boolean = false,
@@ -305,95 +307,29 @@ fun ActivityGroupBlock(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clipToBounds()
                                 .padding(horizontal = 10.dp, vertical = 9.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             group.items.forEachIndexed { idx, child ->
-                                val nodeColor = stepNodeColor(child)
                                 val isLiveNode = (child is ThinkingBlock && child.streaming) ||
                                     (child is ToolCall && child.status == ToolStatus.Pending)
-                                val isErrorNode = child is ToolCall && child.status == ToolStatus.Error && !toolBlocked(child.output)
-                                val dotTopDp = if (child is ThinkingBlock) 9.dp else 13.dp
-                                val hasAbove = idx > 0
-                                val hasBelow = idx < lastIdx
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .drawBehind {
-                                            if (!hasAbove && !hasBelow) return@drawBehind
-                                            val x = SPINE_RAIL_X.toPx()
-                                            val stroke = 1.dp.toPx()
-                                            val dotTop = dotTopDp.toPx()
-                                            val dotBottom = (dotTopDp + 6.dp).toPx()
-                                            val halo = 2.5.dp.toPx()
-                                            if (hasAbove) {
-                                                drawLine(
-                                                    color = railColor,
-                                                    start = Offset(x, -5.dp.toPx()),
-                                                    end = Offset(x, (dotTop - halo).coerceAtLeast(0f)),
-                                                    strokeWidth = stroke,
-                                                )
-                                            }
-                                            if (hasBelow) {
-                                                val startY = dotBottom + halo
-                                                if (size.height > startY) {
-                                                    drawLine(
-                                                        color = railColor,
-                                                        start = Offset(x, startY),
-                                                        end = Offset(x, size.height),
-                                                        strokeWidth = stroke,
-                                                    )
-                                                }
-                                            }
-                                        },
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(start = 1.dp, top = dotTopDp - 3.dp)
-                                            .size(12.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        if (isLiveNode || isErrorNode) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(12.dp)
-                                                    .graphicsLayer {
-                                                        alpha = if (isLiveNode) {
-                                                            0.16f + (pulse?.value ?: 0.5f) * 0.22f
-                                                        } else {
-                                                            0.18f
-                                                        }
-                                                    }
-                                                    .clip(CircleShape)
-                                                    .background(nodeColor),
-                                            )
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(nodeColor),
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = SPINE_CONTENT_INDENT),
-                                    ) {
-                                        BlockRenderer(
-                                            item = child,
-                                            hideThinking = hideThinking,
-                                            thinkingDefaultExpanded = false,
-                                            toolsDefaultExpanded = false,
-                                            showBilledCost = showBilledCost,
-                                            showTimestamps = showTimestamps,
-                                            onBranchClick = onBranchClick,
-                                            onForkFromMessage = onForkFromMessage,
-                                            onImageClick = onImageClick,
-                                            nowMs = if (child is ToolCall && child.status == ToolStatus.Pending) nowMs else null,
-                                            pairedDiff = (child as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
-                                        )
-                                    }
+                                key(child.key) {
+                                    ActivitySpineStep(
+                                        child = child,
+                                        hasAbove = idx > 0,
+                                        hasBelow = idx < lastIdx,
+                                        railColor = railColor,
+                                        pulse = if (isLiveNode) pulse else null,
+                                        hideThinking = hideThinking,
+                                        showBilledCost = showBilledCost,
+                                        showTimestamps = showTimestamps,
+                                        onBranchClick = onBranchClick,
+                                        onForkFromMessage = onForkFromMessage,
+                                        onImageClick = onImageClick,
+                                        nowMs = if (child is ToolCall && child.status == ToolStatus.Pending) nowMs else null,
+                                        pairedDiff = (child as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
+                                    )
                                 }
                             }
                         }
@@ -412,6 +348,108 @@ fun ActivityGroupBlock(
                     onImageClick = onImageClick,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ActivitySpineStep(
+    child: TranscriptItem,
+    hasAbove: Boolean,
+    hasBelow: Boolean,
+    railColor: Color,
+    pulse: State<Float>?,
+    hideThinking: Boolean,
+    showBilledCost: Boolean,
+    showTimestamps: Boolean,
+    onBranchClick: ((BranchSummary) -> Unit)?,
+    onForkFromMessage: ((String) -> Unit)?,
+    onImageClick: ((List<PiImage>, Int) -> Unit)?,
+    nowMs: Long?,
+    pairedDiff: ToolDiff?,
+) {
+    val nodeColor = stepNodeColor(child)
+    val isLiveNode = (child is ThinkingBlock && child.streaming) ||
+        (child is ToolCall && child.status == ToolStatus.Pending)
+    val isErrorNode = child is ToolCall && child.status == ToolStatus.Error && !toolBlocked(child.output)
+    val dotTopDp = if (child is ThinkingBlock) 9.dp else 13.dp
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                if (!hasAbove && !hasBelow) return@drawBehind
+                val x = SPINE_RAIL_X.toPx()
+                val stroke = 1.dp.toPx()
+                val dotTop = dotTopDp.toPx()
+                val dotBottom = (dotTopDp + 6.dp).toPx()
+                val halo = 2.5.dp.toPx()
+                if (hasAbove) {
+                    drawLine(
+                        color = railColor,
+                        start = Offset(x, -5.dp.toPx()),
+                        end = Offset(x, (dotTop - halo).coerceAtLeast(0f)),
+                        strokeWidth = stroke,
+                    )
+                }
+                if (hasBelow) {
+                    val startY = dotBottom + halo
+                    if (size.height > startY) {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(x, startY),
+                            end = Offset(x, size.height),
+                            strokeWidth = stroke,
+                        )
+                    }
+                }
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(start = 1.dp, top = dotTopDp - 3.dp)
+                .size(12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isLiveNode || isErrorNode) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .graphicsLayer {
+                            alpha = if (isLiveNode) {
+                                0.16f + (pulse?.value ?: 0.5f) * 0.22f
+                            } else {
+                                0.18f
+                            }
+                        }
+                        .clip(CircleShape)
+                        .background(nodeColor),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(nodeColor),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = SPINE_CONTENT_INDENT),
+        ) {
+            BlockRenderer(
+                item = child,
+                hideThinking = hideThinking,
+                thinkingDefaultExpanded = false,
+                toolsDefaultExpanded = false,
+                showBilledCost = showBilledCost,
+                showTimestamps = showTimestamps,
+                onBranchClick = onBranchClick,
+                onForkFromMessage = onForkFromMessage,
+                onImageClick = onImageClick,
+                nowMs = nowMs,
+                pairedDiff = pairedDiff,
+            )
         }
     }
 }

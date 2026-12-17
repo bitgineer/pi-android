@@ -33,6 +33,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -425,6 +426,7 @@ private fun ThinkingExpandedBody(
                 textColor = bodyColor,
                 streaming = item.streaming,
                 modifier = modifier
+                    .clipToBounds()
                     .drawBehind {
                         val w = THINK_STRIPE_WIDTH.toPx()
                         drawRoundRect(

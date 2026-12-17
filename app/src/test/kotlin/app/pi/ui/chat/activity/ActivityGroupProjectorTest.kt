@@ -14,6 +14,7 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -197,4 +198,125 @@ class ActivityGroupProjectorTest {
         val summary = app.pi.ui.blocks.toolParamSummary(args)
         assertEquals("agent=worker task=Inspect build errors extra=ignored-tail", summary)
     }
+
+    @Test
+    fun `projectIncremental reuses settled prefix rows and ActivitySummary during streaming thinking deltas`() {
+        val u1 = UserMessage(key = "u1", ts = 1L, text = "Fix lag")
+        val a1 = AssistantText(key = "a1", ts = 2L, text = "Sure", streaming = false)
+        val readCall = ToolCall(
+            key = "tc1",
+            ts = 3L,
+            toolCallId = "tc1",
+            toolName = "read",
+            args = buildJsonObject { put("path", "PiMarkdown.kt") },
+            status = ToolStatus.Success,
+            durationMs = 40L,
+        )
+        val thDelta1 = ThinkingBlock(key = "th2", ts = 4L, text = "Step 1", streaming = true)
+        val items1 = listOf(u1, a1, readCall, thDelta1)
+        val rows1 = ActivityGroupProjector.project(items1)
+
+        val thDelta2 = thDelta1.copy(text = "Step 1 -> Step 2 -> Step 3")
+        val items2 = listOf(u1, a1, readCall, thDelta2)
+        val rows2 = ActivityGroupProjector.projectIncremental(
+            items = items2,
+            previousItems = items1,
+            previousRows = rows1,
+            samePairedDiffs = true,
+        )
+
+        val expectedFull = ActivityGroupProjector.project(items2)
+        assertEquals(expectedFull, rows2)
+        assertSame(rows1[0], rows2[0])
+        assertSame(rows1[1], rows2[1])
+        val g1 = rows1[2] as ChatRow.ActivityGroup
+        val g2 = rows2[2] as ChatRow.ActivityGroup
+        assertSame("Thinking text delta should reuse ActivitySummary by reference", g1.summary, g2.summary)
+        assertSame("Settled sibling ToolCall must stay identical by reference", g1.items[0], g2.items[0])
+    }
+
+    @Test
+    fun `IncrementalChatProjection stays O(1) on streaming deltas and refreshes on edit diffs or user prompts`() {
+        val projection = IncrementalChatProjection()
+        val u1 = UserMessage(key = "u1", ts = 1L, text = "First question")
+        val readCall = ToolCall(
+            key = "tc1",
+            ts = 2L,
+            toolCallId = "tc1",
+            toolName = "read",
+            status = ToolStatus.Success,
+        )
+        val th1 = ThinkingBlock(key = "th1", ts = 3L, text = "Thinking...", streaming = true)
+
+        val snap1 = projection.update(
+            transcript = listOf(u1, readCall, th1),
+            showTimestamps = false,
+            hideThinking = false,
+            toolDisplayMode = ActivityDisplayMode.COMPACT,
+            entryRenderable = emptySet(),
+        )
+        assertEquals(listOf("First question"), snap1.recentPrompts)
+        assertEquals(2, snap1.displayRows.size)
+
+        // Streaming thinking delta: must reuse pairedDiffs, rowKeys, recentPrompts, and settled prefix rows.
+        val th2 = th1.copy(text = "Thinking... more tokens arriving smoothly")
+        val snap2 = projection.update(
+            transcript = listOf(u1, readCall, th2),
+            showTimestamps = false,
+            hideThinking = false,
+            toolDisplayMode = ActivityDisplayMode.COMPACT,
+            entryRenderable = emptySet(),
+        )
+        assertSame(snap1.pairedDiffs, snap2.pairedDiffs)
+        assertSame(snap1.rowKeys, snap2.rowKeys)
+        assertSame(snap1.recentPrompts, snap2.recentPrompts)
+        assertSame(snap1.displayRows[0], snap2.displayRows[0])
+        val group1 = snap1.displayRows[1] as ChatRow.ActivityGroup
+        val group2 = snap2.displayRows[1] as ChatRow.ActivityGroup
+        assertSame(group1.summary, group2.summary)
+
+        // Appending an edit ToolCall + ToolDiff refreshes pairedDiffs and hides the paired diff row.
+        val editCall = ToolCall(
+            key = "tc2",
+            ts = 4L,
+            toolCallId = "tc2",
+            toolName = "edit",
+            status = ToolStatus.Success,
+        )
+        val editDiff = ToolDiff(
+            key = "tc2-diff",
+            ts = 5L,
+            path = "ChatScreen.kt",
+            diffText = "@@ -1 +1 @@\n-old\n+new",
+            added = 1,
+            removed = 1,
+            toolCallId = "tc2",
+            toolName = "edit",
+        )
+        val snap3 = projection.update(
+            transcript = listOf(u1, readCall, th2.copy(streaming = false), editCall, editDiff),
+            showTimestamps = false,
+            hideThinking = false,
+            toolDisplayMode = ActivityDisplayMode.COMPACT,
+            entryRenderable = emptySet(),
+        )
+        assertEquals(editDiff, snap3.pairedDiffs["tc2"])
+        assertFalse(snap3.visibleItems.any { it is ToolDiff })
+        val group3 = snap3.displayRows[1] as ChatRow.ActivityGroup
+        assertEquals(1, group3.summary.totalAdded)
+        assertEquals(1, group3.summary.totalRemoved)
+
+        // Appending a new UserMessage updates recentPrompts with newest first.
+        val u2 = UserMessage(key = "u2", ts = 6L, text = "Second question")
+        val snap4 = projection.update(
+            transcript = listOf(u1, readCall, th2.copy(streaming = false), editCall, editDiff, u2),
+            showTimestamps = false,
+            hideThinking = false,
+            toolDisplayMode = ActivityDisplayMode.COMPACT,
+            entryRenderable = emptySet(),
+        )
+        assertEquals(listOf("Second question", "First question"), snap4.recentPrompts)
+        assertEquals(3, snap4.displayRows.size)
+    }
 }
+

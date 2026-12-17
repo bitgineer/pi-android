@@ -114,11 +114,16 @@ fun BlockRenderer(
     when (item) {
         is UserMessage -> UserMessageBlock(item, modifier, onForkFromMessage, onImageClick, showTimestamps)
 
-        is AssistantText -> AssistantTextBlock(
-            item = item,
-            modifier = modifier,
-            onImageClick = onImageClick?.let { open -> { img -> open(listOf(img), 0) } },
-        )
+        is AssistantText -> {
+            val singleImageClick = androidx.compose.runtime.remember(onImageClick) {
+                onImageClick?.let { open -> { img: PiImage -> open(listOf(img), 0) } }
+            }
+            AssistantTextBlock(
+                item = item,
+                modifier = modifier,
+                onImageClick = singleImageClick,
+            )
+        }
 
         is ThinkingBlock -> if (!hideThinking) {
             ThinkingBlockBlock(item, modifier, thinkingDefaultExpanded)

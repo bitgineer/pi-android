@@ -173,30 +173,39 @@ fun Modifier.piSurface(
     }
     val bloomTint = (shadowColor ?: shadowBase).copy(alpha = resolvedShadowAlpha)
 
-    val surfaceBrush = remember(containerColor, catchlightTint, spec.lift, resolvedAlpha) {
-        val base = containerColor.copy(alpha = 1f)
-        val top = PiContrast.mixOklab(base, catchlightTint, spec.lift)
-        Brush.verticalGradient(
-            colors = listOf(
-                top.copy(alpha = resolvedAlpha),
-                base.copy(alpha = resolvedAlpha),
-            ),
-        )
+    val useFlatSolid = depth == PiDepth.Flat && elevation == null && shadowAlpha == null
+    val flatFillColor = remember(containerColor, resolvedAlpha) {
+        containerColor.copy(alpha = resolvedAlpha)
+    }
+    val surfaceBrush = remember(useFlatSolid, containerColor, catchlightTint, spec.lift, resolvedAlpha) {
+        if (useFlatSolid) {
+            null
+        } else {
+            val base = containerColor.copy(alpha = 1f)
+            val top = PiContrast.mixOklab(base, catchlightTint, spec.lift)
+            Brush.verticalGradient(
+                colors = listOf(
+                    top.copy(alpha = resolvedAlpha),
+                    base.copy(alpha = resolvedAlpha),
+                ),
+            )
+        }
     }
 
-    val rimBrush = remember(palette.borderMuted, borderColor, catchlightTint, isDark, spec.rimBottomAlpha) {
-        if (borderColor != null) {
-            // Explicit semantic borders (accent, error, warning) stay crisp and
-            // uniform around the entire perimeter instead of fading to white.
-            Brush.verticalGradient(colors = listOf(borderColor, borderColor))
+    val solidBorderColor: Color? = remember(palette.borderMuted, borderColor, isDark, spec.rimBottomAlpha, useFlatSolid) {
+        when {
+            borderColor != null -> borderColor
+            !isDark || useFlatSolid -> palette.borderMuted.copy(alpha = spec.rimBottomAlpha)
+            else -> null
+        }
+    }
+    val rimBrush = remember(palette.borderMuted, solidBorderColor, catchlightTint, isDark, spec.rimBottomAlpha) {
+        if (solidBorderColor != null) {
+            null
         } else {
             val baseBorder = palette.borderMuted.copy(alpha = spec.rimBottomAlpha)
-            if (isDark) {
-                val topEdge = PiContrast.mixOklab(baseBorder, catchlightTint, 0.16f)
-                Brush.verticalGradient(colors = listOf(topEdge, baseBorder))
-            } else {
-                Brush.verticalGradient(colors = listOf(baseBorder, baseBorder))
-            }
+            val topEdge = PiContrast.mixOklab(baseBorder, catchlightTint, 0.16f)
+            Brush.verticalGradient(colors = listOf(topEdge, baseBorder))
         }
     }
 
@@ -232,9 +241,13 @@ fun Modifier.piSurface(
             },
         )
         .clip(shape)
-        .background(surfaceBrush)
         .then(
-            if (resolvedAlpha >= 0.82f && resolvedInnerHighlight > 0f) {
+            if (surfaceBrush != null) Modifier.background(surfaceBrush) else Modifier.background(flatFillColor),
+        )
+        .then(
+            // Skip per-size-change drawWithCache specular rim on Flat in-list cards (Thinking/ActivityGroup/Tool)
+            // so rapid streaming height growth never reallocates Brush shaders on every line wrap.
+            if (!useFlatSolid && resolvedAlpha >= 0.82f && resolvedInnerHighlight > 0f) {
                 val highlightColor = catchlightTint.copy(alpha = resolvedInnerHighlight)
                 Modifier.drawWithCache {
                     val bandPx = (if (isDark) 2.dp else 2.5.dp).toPx().coerceAtMost(size.height)
@@ -253,7 +266,12 @@ fun Modifier.piSurface(
             },
         )
         .then(
-            if (borderWidth > 0.dp) Modifier.border(borderWidth, rimBrush, shape) else Modifier,
+            when {
+                borderWidth <= 0.dp -> Modifier
+                solidBorderColor != null -> Modifier.border(borderWidth, solidBorderColor, shape)
+                rimBrush != null -> Modifier.border(borderWidth, rimBrush, shape)
+                else -> Modifier
+            },
         )
 }
 
@@ -611,8 +629,16 @@ fun PiEdgeScrim(
     isTop: Boolean,
     color: Color,
     modifier: Modifier = Modifier,
+    /**
+     * For bottom scrims, fraction from the top of the scrim where the gradient becomes 100% solid
+     * [color]. Setting this to `feather / totalScrimHeight` keeps the smooth fade strictly inside
+     * the breathing gap above the floating composer dock and makes the entire dock area 100% solid
+     * so streaming text can never visually bleed past the resting bottom line or behind the dock.
+     */
+    solidAtFraction: Float = 0.76f,
 ) {
-    val brush = remember(isTop, color) {
+    val clampedSolid = solidAtFraction.coerceIn(0.05f, 0.95f)
+    val brush = remember(isTop, color, clampedSolid) {
         if (isTop) {
             Brush.verticalGradient(
                 0.00f to color,
@@ -626,15 +652,15 @@ fun PiEdgeScrim(
                 1.00f to color.copy(alpha = 0.00f),
             )
         } else {
+            val s = clampedSolid
             Brush.verticalGradient(
                 0.00f to color.copy(alpha = 0.00f),
-                0.05f to color.copy(alpha = 0.06f),
-                0.13f to color.copy(alpha = 0.21f),
-                0.23f to color.copy(alpha = 0.44f),
-                0.35f to color.copy(alpha = 0.69f),
-                0.48f to color.copy(alpha = 0.87f),
-                0.62f to color.copy(alpha = 0.965f),
-                0.76f to color,
+                (s * 0.14f) to color.copy(alpha = 0.08f),
+                (s * 0.30f) to color.copy(alpha = 0.28f),
+                (s * 0.48f) to color.copy(alpha = 0.56f),
+                (s * 0.66f) to color.copy(alpha = 0.82f),
+                (s * 0.84f) to color.copy(alpha = 0.96f),
+                s to color,
                 1.00f to color,
             )
         }

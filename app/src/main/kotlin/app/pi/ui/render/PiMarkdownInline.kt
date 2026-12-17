@@ -13,7 +13,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -460,7 +459,10 @@ internal fun PiInlineMarkdownText(
             modifier = modifier,
         )
     } else {
-        var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+        // Plain holder (not snapshot state): BasicText invokes onTextLayout synchronously during
+        // layout BEFORE drawBehind runs in the same frame's draw phase, eliminating the extra
+        // recomposition + second draw pass per streaming token and preventing stale-index pills.
+        val layoutRef = remember { InlineTextLayoutRef() }
         val pillBg = colors.inlineCodeBackground
         val codeBorder = palette.borderMuted.copy(alpha = if (colors.darkTheme) 0.34f else 0.45f)
         val kbdBorder = palette.borderMuted.copy(alpha = if (colors.darkTheme) 0.72f else 0.78f)
@@ -473,9 +475,10 @@ internal fun PiInlineMarkdownText(
             inlineContent = inlineContent,
             maxLines = maxLines,
             overflow = overflow,
-            onTextLayout = { textLayout = it },
+            onTextLayout = { layoutRef.value = it },
             modifier = modifier.drawBehind {
-                val layout = textLayout ?: return@drawBehind
+                val layout = layoutRef.value ?: return@drawBehind
+                if (layout.layoutInput.text != annotated) return@drawBehind
                 val textLen = layout.layoutInput.text.length
 
                 // 1) Optical inline code & <kbd> pills: height hugs glyph metrics instead of bloating with loose lineHeight.
@@ -583,6 +586,10 @@ internal fun PiInlineMarkdownText(
         )
     }
 }
+
+private class InlineTextLayoutRef(
+    var value: TextLayoutResult? = null,
+)
 
 // ------------------------------------------------------------------ Inline AST builder
 
