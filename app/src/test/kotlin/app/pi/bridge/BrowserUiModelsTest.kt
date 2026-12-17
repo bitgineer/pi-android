@@ -151,5 +151,47 @@ class BrowserUiModelsTest {
         assertNull(normalizeBrowserRef("button#submit"))
         assertNull(normalizeBrowserRef("e12x"))
     }
+
+    @Test
+    fun mapBrowserClickCoords_scalesImageSpaceToViewportAccurately() {
+        // Default viewport mode leaves coordinates unchanged
+        val (vx, vy) = mapBrowserClickCoords(
+            x = 640.0,
+            y = 400.0,
+            coordSpace = null,
+            lastImageWidth = 1080,
+            lastImageHeight = 1920,
+            viewportWidth = 1280,
+            viewportHeight = 2275,
+        )
+        assertEquals(640.0, vx, 0.01)
+        assertEquals(400.0, vy, 0.01)
+
+        // Image mode scales screenshot pixels (e.g. 1080px headed phone) to 1280px CSS viewport (~1.185x)
+        val (ix, iy) = mapBrowserClickCoords(
+            x = 540.0,
+            y = 960.0,
+            coordSpace = "image",
+            lastImageWidth = 1080,
+            lastImageHeight = 1920,
+            viewportWidth = 1280,
+            viewportHeight = 2280,
+        )
+        assertEquals(640.0, ix, 0.01)
+        assertEquals(1140.0, iy, 0.01)
+
+        // Missing last-screenshot dimensions safely falls back to identity
+        val (fx, fy) = mapBrowserClickCoords(
+            x = 300.0,
+            y = 200.0,
+            coordSpace = "image",
+            lastImageWidth = 0,
+            lastImageHeight = 0,
+            viewportWidth = 1280,
+            viewportHeight = 800,
+        )
+        assertEquals(300.0, fx, 0.01)
+        assertEquals(200.0, fy, 0.01)
+    }
 }
 

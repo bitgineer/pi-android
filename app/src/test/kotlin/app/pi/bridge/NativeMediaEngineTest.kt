@@ -193,7 +193,11 @@ class NativeMediaEngineTest {
         assertFalse(desktop.contains("; wv"))
 
         assertEquals(desktop, HeadlessBrowserEngine.resolveUserAgent("desktop", stockAndroidUa))
-        assertNull(HeadlessBrowserEngine.resolveUserAgent("mobile", stockAndroidUa))
+        val mobile = HeadlessBrowserEngine.resolveUserAgent("mobile", stockAndroidUa)
+        assertNotNull(mobile)
+        assertFalse(mobile!!.contains("; wv"))
+        assertTrue(mobile.contains("Chrome/133.0.6943.49 Mobile Safari/537.36"))
+        assertNull(HeadlessBrowserEngine.resolveUserAgent("default", stockAndroidUa))
         assertEquals("CustomAgent/1.0", HeadlessBrowserEngine.resolveUserAgent("CustomAgent/1.0", stockAndroidUa))
     }
 

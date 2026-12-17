@@ -646,11 +646,31 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                     .background(MaterialTheme.colorScheme.background),
             ) {
                 if (activeTab != null) {
+                    LaunchedEffect(activeTab.id, pendingReq?.requestId) {
+                        focusManager.clearFocus(force = true)
+                    }
                     key(activeTab.id) {
-                        val container = remember(activeTab.id) { FrameLayout(context) }
+                        val container = remember(activeTab.id) {
+                            FrameLayout(context).apply {
+                                isFocusable = true
+                                isFocusableInTouchMode = false
+                                descendantFocusability = android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS
+                            }
+                        }
                         DisposableEffect(activeTab.id, activity) {
                             if (activity != null) {
-                                HeadlessBrowserEngine.attachSessionToHeadedHost(activeTab.id, container, activity)
+                                HeadlessBrowserEngine.attachSessionToHeadedHost(
+                                    sessionId = activeTab.id,
+                                    host = container,
+                                    activity = activity,
+                                    onUserTouch = {
+                                        if (urlFocused) {
+                                            focusManager.clearFocus(force = true)
+                                        } else {
+                                            focusManager.clearFocus(force = false)
+                                        }
+                                    },
+                                )
                             }
                             onDispose {
                                 HeadlessBrowserEngine.detachSessionFromHeadedHost(activeTab.id, container)

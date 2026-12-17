@@ -80,6 +80,7 @@ internal fun shouldAutoOpenBrowserOverlay(
 
 /**
  * Normalizes an interactive element ref passed by AI (`"e5"`, `"@e5"`, `"[e5]"` -> `"e5"`).
+ * Refs are 1-indexed (`e1`, `e2`, ...), so `"e0"` is rejected.
  */
 internal fun normalizeBrowserRef(raw: String?): String? {
     val cleaned = raw?.trim().orEmpty()
@@ -89,7 +90,31 @@ internal fun normalizeBrowserRef(raw: String?): String? {
         .trim()
         .lowercase()
     if (cleaned.isEmpty()) return null
-    return cleaned.takeIf { Regex("""^e\d+$""").matches(it) }
+    return cleaned.takeIf { Regex("""^e[1-9]\d*$""").matches(it) }
+}
+
+/**
+ * Converts AI click coordinates into CSS viewport coordinates.
+ * When [coordSpace] is `"image"` (pixel coordinates measured on the last screenshot), scales
+ * accurately using the recorded screenshot-to-viewport dimensions so there is zero scaling drift.
+ */
+internal fun mapBrowserClickCoords(
+    x: Double,
+    y: Double,
+    coordSpace: String?,
+    lastImageWidth: Int,
+    lastImageHeight: Int,
+    viewportWidth: Int,
+    viewportHeight: Int,
+): Pair<Double, Double> {
+    if (coordSpace?.trim()?.equals("image", ignoreCase = true) == true &&
+        lastImageWidth > 0 && lastImageHeight > 0 &&
+        viewportWidth > 0 && viewportHeight > 0
+    ) {
+        return (x * viewportWidth.toDouble() / lastImageWidth.toDouble()) to
+            (y * viewportHeight.toDouble() / lastImageHeight.toDouble())
+    }
+    return x to y
 }
 
 /**
