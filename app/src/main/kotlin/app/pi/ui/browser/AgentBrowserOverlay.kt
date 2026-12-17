@@ -463,6 +463,27 @@ private fun HeadedBrowserOverlay(uiState: BrowserUiState) {
                                     )
                                 }
                             } else if (activeTab != null) {
+                                if (activeTab.desktopMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(palette.accent.copy(alpha = if (PiTheme.isDark) 0.22f else 0.14f))
+                                            .piClickable(
+                                                pressedScale = PiMotion.pressScaleStrong,
+                                                haptic = PiHaptic.Tick,
+                                                onClick = { HeadlessBrowserEngine.toggleDesktopMode(context, activeTab.id) },
+                                            )
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = tr("桌面", "PC"),
+                                            style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                                            color = palette.accent,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(26.dp)

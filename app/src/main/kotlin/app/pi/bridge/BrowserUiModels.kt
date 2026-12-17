@@ -120,3 +120,79 @@ internal fun extractBrowserDisplayHost(url: String?): String {
     }
     return trimmed.take(32)
 }
+
+/**
+ * Derives a clean Desktop Chrome User-Agent matching this device's real Chromium WebView
+ * version so sites serve full desktop pages instead of mobile H5 views.
+ */
+internal fun buildDesktopBrowserUserAgent(defaultAndroidUa: String?): String {
+    val chromeVer = defaultAndroidUa?.let {
+        Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""").find(it)?.groupValues?.getOrNull(1)
+    } ?: "131.0.0.0"
+    return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+}
+
+/**
+ * Derives a clean Mobile Chrome User-Agent from Android WebView's default UA by stripping
+ * the `; wv` in-app WebView token and legacy `Version/x.y` marker so websites serve their
+ * standard Mobile Chrome layout instead of crippled embedded-WebView banners.
+ */
+internal fun buildMobileBrowserUserAgent(defaultAndroidUa: String?): String? {
+    val raw = defaultAndroidUa?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return raw
+        .replace(Regex(""";\s*wv\)"""), ")")
+        .replace(Regex("""\s+Version/\d+(?:\.\d+)*"""), "")
+}
+
+/**
+ * Resolves the effective User-Agent string:
+ * - blank / `"desktop"` -> Desktop Chrome UA
+ * - `"mobile"` -> Clean Mobile Chrome UA (strips `; wv`)
+ * - `"default"` -> `null` (keeps stock Android WebView UA)
+ * - any other string -> exact custom UA
+ */
+internal fun resolveBrowserUserAgent(requested: String?, defaultAndroidUa: String?): String? {
+    val trimmed = requested?.trim().orEmpty()
+    return when {
+        trimmed.isEmpty() || trimmed.equals("desktop", ignoreCase = true) ->
+            buildDesktopBrowserUserAgent(defaultAndroidUa)
+        trimmed.equals("mobile", ignoreCase = true) ->
+            buildMobileBrowserUserAgent(defaultAndroidUa)
+        trimmed.equals("default", ignoreCase = true) ->
+            null
+        else -> trimmed
+    }
+}
+
+/**
+ * Upgrades well-known mobile subdomains whose desktop counterparts preserve URL paths cleanly
+ * when the user explicitly toggles Mobile -> Desktop view. Leaves unknown domains intact so
+ * toggling never causes spurious 404s.
+ */
+internal fun normalizeBrowserUrlForViewMode(rawUrl: String, toDesktop: Boolean): String {
+    if (!toDesktop) return rawUrl
+    val trimmed = rawUrl.trim()
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+    val scheme = uri.scheme?.lowercase() ?: return trimmed
+    if (scheme != "http" && scheme != "https") return trimmed
+    val host = uri.host?.lowercase() ?: return trimmed
+    val nextHost = when {
+        host == "m.youtube.com" -> "www.youtube.com"
+        host == "m.bilibili.com" -> "www.bilibili.com"
+        host == "m.zhihu.com" -> "www.zhihu.com"
+        host == "m.baidu.com" -> "www.baidu.com"
+        host.endsWith(".m.wikipedia.org") -> host.replace(".m.wikipedia.org", ".wikipedia.org")
+        else -> null
+    } ?: return trimmed
+    return runCatching {
+        URI(
+            uri.scheme,
+            uri.rawUserInfo,
+            nextHost,
+            uri.port,
+            uri.rawPath,
+            uri.rawQuery,
+            uri.rawFragment,
+        ).toASCIIString()
+    }.getOrDefault(trimmed)
+}

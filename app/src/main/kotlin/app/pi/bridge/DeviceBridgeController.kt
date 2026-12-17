@@ -119,7 +119,7 @@ object DeviceBridgeController {
         val router = DeviceBridgeRouter(
             context = appContext,
             port = DeviceBridgeRouter.DEFAULT_PORT,
-            tokenFileLabel = paths.layout().guestBridgeFile,
+            tokenFileLabelProvider = { paths.layout().guestBridgeFile },
             auditLog = log,
         )
         val http = DeviceBridgeHttpServer(

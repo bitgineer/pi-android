@@ -62,6 +62,7 @@ class SessionLibraryRepository(
         generation += 1
         loadJob?.cancel()
         loadJob = null
+        lastRequestedQuery = null
         queryJob?.cancel()
         queryJob = null
         _sessionList.value = PiSessionViewModel.SessionListState()
@@ -74,10 +75,12 @@ class SessionLibraryRepository(
     ) {
         if (primed) return
         primed = true
+        val targetGen = generation
         scope.launch {
             val cached = withContext(Dispatchers.IO) {
                 library(commandsProvider).readCache(_sessionList.value.query)
             } ?: return@launch
+            if (generation != targetGen) return@launch
             if (!loadedOnce && !_sessionList.value.streamingPartial) {
                 _sessionList.value = _sessionList.value.copy(
                     rows = cached.rows,
@@ -152,10 +155,13 @@ class SessionLibraryRepository(
         commandsProvider: () -> HostCommands?,
         onLoaded: () -> Unit,
     ) {
-        val gen = ++generation
         val requested = _sessionList.value.query
+        // 若同条件扫描已在途且未强制刷新，直接复用在途请求，避免三路竞态互相 cancel 导致 PRoot 重复扫盘。
+        if (!refresh && loadJob?.isActive == true && lastRequestedQuery == requested) return
+        val gen = ++generation
+        lastRequestedQuery = requested
         loadJob?.cancel()
-        _sessionList.value = _sessionList.value.copy(loading = true, loaded = 0, loadTotal = 0)
+        _sessionList.value = _sessionList.value.copy(loading = true, loaded = 0, loadTotal = 0, failed = false)
         loadJob = scope.launch {
             val lib = library(commandsProvider)
             val read = runCatching { lib.list(requested, refresh) }
@@ -168,6 +174,7 @@ class SessionLibraryRepository(
                         rows = page.rows,
                         total = page.total,
                         loading = false,
+                        loadedOnce = true,
                         fromCache = false,
                         streamingPartial = false,
                         failed = false,
@@ -187,17 +194,29 @@ class SessionLibraryRepository(
         }
     }
 
+    private var lastRequestedQuery: SessionListQuery? = null
+
+    /**
+     * 抽屉关闭时调用：只取消全文搜索防抖/在途搜索查询，**不再粗暴杀死默认列表扫描**。
+     * 这样在 PRoot (Ubuntu) 首次扫描稍慢时，用户关闭空抽屉后扫描仍会在后台自然完成并写入缓存，
+     * 下次点开即刻可见。系统切换或重置则由 [reset] 强制取消全部任务。
+     */
     fun cancelLoading(
         scope: CoroutineScope,
         commandsProvider: () -> HostCommands?,
+        cancelDefaultList: Boolean = false,
     ) {
-        val active = loadJob?.isActive == true
         queryJob?.cancel()
         queryJob = null
+        val active = loadJob?.isActive == true
         if (!active) return
+        val isSearchScan = _sessionList.value.query.query.isNotBlank() ||
+            (lastRequestedQuery?.query?.isNotBlank() == true)
+        if (!cancelDefaultList && !isSearchScan) return
         generation += 1
         loadJob?.cancel()
         loadJob = null
+        lastRequestedQuery = null
         _sessionList.value = _sessionList.value.copy(
             loading = false,
             streamingPartial = false,

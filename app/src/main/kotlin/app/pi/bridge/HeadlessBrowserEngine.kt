@@ -37,6 +37,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -1064,19 +1065,34 @@ object HeadlessBrowserEngine {
         val appContext = context.applicationContext
         mainHandler.post {
             if (s.destroyed || s.renderProcessGone) return@post
+            cancelIdleFreeze(s)
+            resumeSessionOnMain(s)
             val nextDesktop = !s.desktopMode
             s.desktopMode = nextDesktop
             val defaultUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }.getOrNull()
-            s.webView.settings.userAgentString = if (nextDesktop) {
-                buildDesktopUserAgent(defaultUa)
-            } else {
-                defaultUa ?: s.webView.settings.userAgentString
+            s.webView.settings.apply {
+                userAgentString = if (nextDesktop) {
+                    buildDesktopUserAgent(defaultUa)
+                } else {
+                    buildMobileUserAgent(defaultUa) ?: defaultUa ?: userAgentString
+                }
+                applyClientHints(this, nextDesktop)
+                // Both mobile (`width=device-width`) and desktop (`width=1280`) require wide viewport
+                // + overview mode on Android WebView so `<meta name="viewport">` scales accurately.
+                useWideViewPort = true
+                loadWithOverviewMode = true
             }
-            s.webView.settings.useWideViewPort = nextDesktop
-            s.webView.settings.loadWithOverviewMode = nextDesktop
+            s.webView.setInitialScale(0)
             s.loading = true
             s.progress = 15
-            s.webView.reload()
+            val liveUrl = runCatching { s.webView.url }.getOrNull()?.takeIf { it.isNotBlank() } ?: s.currentUrl
+            val targetUrl = normalizeUrlForViewMode(liveUrl, toDesktop = nextDesktop)
+            if (targetUrl.startsWith("http://", ignoreCase = true) || targetUrl.startsWith("https://", ignoreCase = true)) {
+                s.currentUrl = targetUrl
+                s.webView.loadUrl(targetUrl, mapOf("Cache-Control" to "no-cache"))
+            } else {
+                s.webView.reload()
+            }
             s.touch()
             publishUiState()
         }
@@ -1136,9 +1152,11 @@ object HeadlessBrowserEngine {
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
-            useWideViewPort = s.desktopMode
-            loadWithOverviewMode = s.desktopMode
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            applyClientHints(this, s.desktopMode)
         }
+        wv.setInitialScale(0)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
             runCatching { WebViewCompat.setAudioMuted(wv, false) }
         }
@@ -1154,6 +1172,9 @@ object HeadlessBrowserEngine {
         wv.isFocusable = true
         wv.isFocusableInTouchMode = true
         wv.requestFocus()
+        if (s.desktopMode) {
+            applyHeadedViewportOverrideOnMain(s)
+        }
         syncNavFlagsOnMain(s)
     }
 
@@ -1269,31 +1290,76 @@ object HeadlessBrowserEngine {
 
     /**
      * Derives a clean Desktop Chrome User-Agent matching this device's real Chromium WebView
-     * version so sites serve full desktop pages (matching the 1280x800 viewport) instead of
-     * crippled mobile H5 views with "Open in App" overlays.
+     * version so sites serve full desktop pages instead of mobile H5 views.
      */
-    internal fun buildDesktopUserAgent(defaultAndroidUa: String?): String {
-        val chromeVer = defaultAndroidUa?.let {
-            Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""").find(it)?.groupValues?.getOrNull(1)
-        } ?: "131.0.0.0"
-        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+    internal fun buildDesktopUserAgent(defaultAndroidUa: String?): String =
+        buildDesktopBrowserUserAgent(defaultAndroidUa)
+
+    internal fun buildMobileUserAgent(defaultAndroidUa: String?): String? =
+        buildMobileBrowserUserAgent(defaultAndroidUa)
+
+    internal fun resolveUserAgent(requested: String?, defaultAndroidUa: String?): String? =
+        resolveBrowserUserAgent(requested, defaultAndroidUa)
+
+    internal fun normalizeUrlForViewMode(rawUrl: String, toDesktop: Boolean): String =
+        normalizeBrowserUrlForViewMode(rawUrl, toDesktop)
+
+    /**
+     * Synchronizes Chromium User-Agent Client Hints (`Sec-CH-UA-Mobile` / `Sec-CH-UA-Platform`)
+     * with the active Desktop/Mobile mode so modern sites that check Client Hints instead of
+     * `User-Agent` serve the requested site variant.
+     */
+    private fun applyClientHints(settings: WebSettings, desktop: Boolean) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return
+        runCatching {
+            val base = WebSettingsCompat.getUserAgentMetadata(settings)
+            val updated = UserAgentMetadata.Builder(base)
+                .setMobile(!desktop)
+                .setPlatform(if (desktop) "Linux" else "Android")
+                .apply {
+                    if (desktop) {
+                        setArchitecture("x86")
+                        setBitness(64)
+                    }
+                }
+                .build()
+            WebSettingsCompat.setUserAgentMetadata(settings, updated)
+        }
     }
 
     /**
-     * Resolves the effective User-Agent string:
-     * - blank / `"desktop"` -> Desktop Chrome UA (default)
-     * - `"mobile"` / `"default"` -> `null` (keeps stock Android WebView mobile UA)
-     * - any other string -> exact custom UA
+     * Enforces a real 1280px desktop layout viewport when a Desktop-mode tab is displayed inside
+     * the headed phone overlay so responsive `@media (min-width: 1024px)` sites genuinely switch
+     * to desktop layout instead of staying stuck at phone `device-width`.
      */
-    internal fun resolveUserAgent(requested: String?, defaultAndroidUa: String?): String? {
-        val trimmed = requested?.trim().orEmpty()
-        return when {
-            trimmed.isEmpty() || trimmed.equals("desktop", ignoreCase = true) ->
-                buildDesktopUserAgent(defaultAndroidUa)
-            trimmed.equals("mobile", ignoreCase = true) || trimmed.equals("default", ignoreCase = true) ->
-                null
-            else -> trimmed
-        }
+    private fun applyHeadedViewportOverrideOnMain(session: BrowserSession) {
+        if (session.destroyed || session.renderProcessGone || !session.isHeaded || !session.desktopMode) return
+        val wv = session.webView
+        val density = wv.resources.displayMetrics.density.coerceAtLeast(1f)
+        val screenDp = ((wv.width.takeIf { it > 0 } ?: wv.resources.displayMetrics.widthPixels) / density)
+            .coerceIn(320f, 1280f)
+        val scale = (screenDp / 1280f).coerceIn(0.25f, 1.0f)
+        val scaleStr = String.format(java.util.Locale.US, "%.3f", scale)
+        val js = """
+            (function(){
+              try {
+                var head = document.head || document.documentElement;
+                if (!head) return;
+                var content = 'width=1280, initial-scale=$scaleStr, minimum-scale=0.2, maximum-scale=5.0, user-scalable=yes';
+                var metas = document.querySelectorAll('meta[name="viewport"]');
+                if (metas.length > 0) {
+                  metas[0].setAttribute('content', content);
+                  for (var i = 1; i < metas.length; i++) metas[i].remove();
+                } else {
+                  var m = document.createElement('meta');
+                  m.setAttribute('name', 'viewport');
+                  m.setAttribute('content', content);
+                  head.appendChild(m);
+                }
+              } catch(e) {}
+            })();
+        """.trimIndent()
+        runCatching { wv.evaluateJavascript(js, null) }
     }
 
     /**
@@ -1632,8 +1698,10 @@ object HeadlessBrowserEngine {
                 if (darkMode != null) session.darkMode = applyDarkModeSetting(session.webView, darkMode)
                 if (userAgent != null) {
                     val defaultUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }.getOrNull()
+                    val isDesktop = !userAgent.equals("mobile", ignoreCase = true) && !userAgent.equals("default", ignoreCase = true)
                     session.webView.settings.userAgentString = resolveUserAgent(userAgent, defaultUa) ?: defaultUa
-                    session.desktopMode = !userAgent.equals("mobile", ignoreCase = true) && !userAgent.equals("default", ignoreCase = true)
+                    applyClientHints(session.webView.settings, isDesktop)
+                    session.desktopMode = isDesktop
                 }
                 if (initScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching { session.initScriptHandler?.remove() }
@@ -1916,6 +1984,10 @@ object HeadlessBrowserEngine {
                         builtInZoomControls = false
                         val resolvedUa = resolveUserAgent(userAgent, userAgentString)
                         if (resolvedUa != null) userAgentString = resolvedUa
+                        val initialDesktop = userAgent.isNullOrBlank() ||
+                            userAgent.equals("desktop", ignoreCase = true) ||
+                            (!userAgent.equals("mobile", ignoreCase = true) && !userAgent.equals("default", ignoreCase = true))
+                        applyClientHints(this, initialDesktop)
                     }
                     val appliedDark = if (darkMode != null) applyDarkModeSetting(target, darkMode) else false
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
@@ -2055,11 +2127,22 @@ object HeadlessBrowserEngine {
                             publishUiState()
                         }
 
+                        override fun onPageCommitVisible(view: WebView, url: String?) {
+                            sessionHolder.get()?.let { s ->
+                                if (s.isHeaded && s.desktopMode) {
+                                    applyHeadedViewportOverrideOnMain(s)
+                                }
+                            }
+                        }
+
                         override fun onPageFinished(view: WebView, finishedUrl: String?) {
                             sessionHolder.get()?.let { s ->
                                 if (!finishedUrl.isNullOrEmpty()) s.currentUrl = finishedUrl
                                 val t = runCatching { view.title }.getOrNull()
                                 if (!t.isNullOrBlank()) s.title = t
+                                if (s.isHeaded && s.desktopMode) {
+                                    applyHeadedViewportOverrideOnMain(s)
+                                }
                                 s.loading = false
                                 s.progress = 100
                                 s.canGoBack = runCatching { view.canGoBack() }.getOrDefault(false)

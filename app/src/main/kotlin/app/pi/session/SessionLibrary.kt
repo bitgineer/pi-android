@@ -137,20 +137,30 @@ class SessionLibrary(
 
     fun readCache(q: SessionListQuery): SessionListPage? {
         val f = cacheFile ?: return null
+        if (q.query.isNotBlank() || q.namedOnly) return null
         return runCatching {
             val root = Json.parseToJsonElement(f.readText()) as JsonObject
-            if (str(root, "key") != q.cacheKey || str(root, "root") != hostRoot) return null
+            if (str(root, "root") != hostRoot) return null
+            val storedKey = str(root, "key")
             val dirCache = HashMap<String, String?>()
-            SessionListPage(rows(root["rows"]).mapNotNull { summaryOf(it, dirCache) }, (root["total"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0, null)
+            val parsedRows = rows(root["rows"]).mapNotNull { summaryOf(it, dirCache) }
+            val adaptedRows = if (storedKey == q.cacheKey) {
+                parsedRows
+            } else if (q.sort == SessionSort.Recent) {
+                parsedRows.sortedByDescending { it.lastActivityAt }
+            } else {
+                parsedRows
+            }
+            SessionListPage(adaptedRows, (root["total"] as? JsonPrimitive)?.content?.toIntOrNull() ?: adaptedRows.size, null)
         }.getOrNull()
     }
 
-    /** 只在**完整读完**、**无查询**时写；原样存宿主给的行（所以读回来走同一个解析）。 */
+    /** 只在**完整读完**、**无搜索词且未开仅命名过滤**时写；原样存宿主给的行（所以读回来走同一个解析）。 */
     @Synchronized
     fun writeCache(q: SessionListQuery, rawRows: JsonArray?, total: Int) {
         val f = cacheFile ?: return
-        // 只存默认视图：用户切过排序 / 命名过滤后重启，缓存键对不上就会白屏，所以别用「当时的视图」当键。
-        if (q.query.isNotBlank() || rawRows == null || q != SessionListQuery()) return
+        if (q.query.isNotBlank() || q.namedOnly || rawRows == null) return
+        if (q.scope != SessionScope.All) return
         runCatching {
             f.parentFile?.mkdirs()
             val tmp = File(f.parentFile, "${f.name}.tmp-${System.nanoTime()}")

@@ -64,4 +64,41 @@ class BrowserUiModelsTest {
         val blank = withTabs.copy(blankTabActive = true)
         assertNull(blank.activeTab)
     }
+
+    @Test
+    fun browserUserAgentAndViewModeUrlNormalization_workCleanly() {
+        val stockWebViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.135 Mobile Safari/537.36"
+
+        val mobileUa = buildMobileBrowserUserAgent(stockWebViewUa)!!
+        assertFalse(mobileUa.contains("; wv"))
+        assertFalse(mobileUa.contains("Version/4.0"))
+        assertTrue(mobileUa.contains("Chrome/131.0.6778.135 Mobile Safari/537.36"))
+
+        val desktopUa = buildDesktopBrowserUserAgent(stockWebViewUa)
+        assertTrue(desktopUa.contains("X11; Linux x86_64"))
+        assertTrue(desktopUa.contains("Chrome/131.0.6778.135"))
+        assertFalse(desktopUa.contains("Mobile"))
+
+        assertEquals(mobileUa, resolveBrowserUserAgent("mobile", stockWebViewUa))
+        assertEquals(desktopUa, resolveBrowserUserAgent("desktop", stockWebViewUa))
+        assertNull(resolveBrowserUserAgent("default", stockWebViewUa))
+
+        assertEquals(
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+            normalizeBrowserUrlForViewMode("https://m.bilibili.com/video/BV1xx411c7mD?p=2", toDesktop = true),
+        )
+        assertEquals(
+            "https://zh.wikipedia.org/wiki/Android",
+            normalizeBrowserUrlForViewMode("https://zh.m.wikipedia.org/wiki/Android", toDesktop = true),
+        )
+        assertEquals(
+            "https://m.bilibili.com/video/BV1xx411c7mD",
+            normalizeBrowserUrlForViewMode("https://m.bilibili.com/video/BV1xx411c7mD", toDesktop = false),
+        )
+        assertEquals(
+            "https://m.unknown-custom.example/path",
+            normalizeBrowserUrlForViewMode("https://m.unknown-custom.example/path", toDesktop = true),
+        )
+    }
 }

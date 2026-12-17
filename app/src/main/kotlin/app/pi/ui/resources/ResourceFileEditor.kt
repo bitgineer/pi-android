@@ -72,6 +72,7 @@ internal fun ResourceFileEditor(
     onDeleted: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val palette = PiTheme.palette
     val keyboard = LocalSoftwareKeyboardController.current
     val editorFocus = remember(path) { FocusRequester() }
@@ -103,7 +104,11 @@ internal fun ResourceFileEditor(
                     else -> null
                 }
                 if (virtualKind != null) {
-                    val agentDir = model.loaded.agentDir?.trimEnd('/') ?: "/root/.pi/agent"
+                    val agentDir = model.loaded.agentDir?.trimEnd('/')
+                        ?: app.pi.runtime.PiPaths(
+                            filesDir = context.filesDir,
+                            nativeLibDir = java.io.File(context.applicationInfo.nativeLibraryDir),
+                        ).layout().guestAgentDir.trimEnd('/')
                     val isUserScope = path.startsWith("$agentDir/") || path.contains("/.pi/agent/")
                     val scopeKind = if (isUserScope) PiLoadedResources.Scope.User else PiLoadedResources.Scope.Project
                     doc = PiResourceFile.Doc(

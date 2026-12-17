@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -117,9 +118,11 @@ import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.piStagger
 import app.pi.ui.tree.SessionTreeView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import app.pi.engine.PiEngineSession
 import app.pi.ui.components.PiChip
 import app.pi.ui.components.PiTextField
 
@@ -131,6 +134,7 @@ private data class SessionsOverlaySlice(
     val treeError: String?,
     val busy: String?,
     val streaming: Boolean,
+    val engineReady: Boolean,
 )
 
 private fun PiSessionViewModel.UiState.toSessionsOverlaySlice(): SessionsOverlaySlice = SessionsOverlaySlice(
@@ -141,6 +145,7 @@ private fun PiSessionViewModel.UiState.toSessionsOverlaySlice(): SessionsOverlay
     treeError = treeError,
     busy = busy,
     streaming = streaming,
+    engineReady = engine == PiEngineSession.EngineState.Ready || engine == PiEngineSession.EngineState.Busy,
 )
 
 /** 覆盖层里的两个视图，嵌入顶栏分段控件直接切换。 */
@@ -201,11 +206,22 @@ fun SessionsScreen(
 
     // 读一次、之后秒开：依赖 VM 后台常驻列表与静默刷新。
     LaunchedEffect(Unit) { session.ensureSessionList() }
+    LaunchedEffect(sessionSlice.engineReady) {
+        if (sessionSlice.engineReady && !list.loadedOnce && !list.loading) {
+            session.ensureSessionList()
+        }
+    }
     androidx.compose.runtime.DisposableEffect(session) {
         onDispose { session.cancelSessionListLoad() }
     }
     LaunchedEffect(view, sessionSlice.sessionFile) {
         if (view == SessionsView.Tree) session.refreshTree()
+    }
+    val clockNowMs by produceState(initialValue = System.currentTimeMillis()) {
+        while (true) {
+            delay(60_000L)
+            value = System.currentTimeMillis()
+        }
     }
 
     val activeFile = sessionSlice.sessionFile?.substringAfterLast('/')
@@ -511,8 +527,9 @@ fun SessionsScreen(
                             else uniqueRows.filter { it.cwd.trimEnd('/') in currentCwds }
                         }
                         val noQuery = list.query.query.isBlank()
+                        val awaitingInitialSync = !list.loadedOnce && !list.failed && (list.loading || !sessionSlice.engineReady)
                         when {
-                            uniqueRows.isEmpty() && list.loading -> SessionsLoading(list.loaded, list.loadTotal)
+                            uniqueRows.isEmpty() && (list.loading || awaitingInitialSync) -> SessionsLoading(list.loaded, list.loadTotal)
                             uniqueRows.isEmpty() && list.failed -> SessionsEmpty(
                                 illustration = PiIllustrationScene.Network,
                                 title = tr("读不到会话列表", "Failed to load sessions"),
@@ -596,6 +613,7 @@ fun SessionsScreen(
                                             showPath = list.showPath,
                                             forkedFrom = forkParentNames[summary.file.absolutePath],
                                             workspaceTag = wsLabel,
+                                            nowMs = clockNowMs,
                                             onOpen = {
                                                 PiTactile.click(hostView)
                                                 if (!isActive) session.switchSession(summary)
@@ -669,6 +687,7 @@ fun SessionsScreen(
                                                 tree = tree,
                                                 showPath = list.showPath,
                                                 forkedFrom = if (tree) null else forkParentNames[summary.file.absolutePath],
+                                                nowMs = clockNowMs,
                                                 onOpen = {
                                                     PiTactile.click(hostView)
                                                     if (!isActive) session.switchSession(summary)
@@ -685,6 +704,28 @@ fun SessionsScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (uniqueRows.isNotEmpty() && list.loading) {
+                            if (list.loadTotal > 0) {
+                                LinearProgressIndicator(
+                                    progress = { (list.loaded.toFloat() / list.loadTotal.toFloat()).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .fillMaxWidth()
+                                        .height(2.dp),
+                                    color = PiTheme.palette.accent,
+                                    trackColor = PiTheme.palette.accent.copy(alpha = 0.14f),
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .fillMaxWidth()
+                                        .height(2.dp),
+                                    color = PiTheme.palette.accent,
+                                    trackColor = PiTheme.palette.accent.copy(alpha = 0.14f),
+                                )
                             }
                         }
                     }
@@ -733,7 +774,7 @@ fun SessionsScreen(
                 }
                 Text(
                     buildString {
-                        append(sessionAgeLabel(System.currentTimeMillis() - acting.lastActivityAt, zh))
+                        append(sessionAgeLabel(clockNowMs - acting.lastActivityAt, zh))
                         append(" · ").append(acting.messageCount).append(tr(" 条", if (acting.messageCount == 1) " msg" else " msgs"))
                         if (acting.cwdShort.isNotEmpty()) append(" · ").append(acting.cwdShort)
                     },
@@ -875,8 +916,8 @@ private fun sessionCountText(
 ): String = when {
     list.loading && list.query.query.isNotBlank() && list.loadTotal > 0 -> tr("搜索 ${list.loaded}/${list.loadTotal}", "${list.loaded}/${list.loadTotal}")
     list.loading && list.query.query.isNotBlank() -> tr("搜索中…", "Searching…")
-    list.rows.isEmpty() && list.loading && list.loadTotal > 0 -> tr("读取 ${list.loaded}/${list.loadTotal}", "${list.loaded}/${list.loadTotal}")
-    list.rows.isEmpty() && list.loading -> tr("读取中…", "Loading…")
+    list.loading && list.loadTotal > 0 -> tr("读取 ${list.loaded}/${list.loadTotal}", "${list.loaded}/${list.loadTotal}")
+    list.loading && (!list.loadedOnce || list.rows.isEmpty()) -> tr("同步中…", "Syncing…")
     list.total > visibleCount -> tr("$visibleCount/${list.total} 条", "$visibleCount/${list.total}")
     else -> tr("$visibleCount 条", "$visibleCount")
 }
@@ -1026,6 +1067,7 @@ private fun SessionCardItem(
     showPath: Boolean,
     forkedFrom: String?,
     workspaceTag: String? = null,
+    nowMs: Long = System.currentTimeMillis(),
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1038,7 +1080,7 @@ private fun SessionCardItem(
     val named = !summary.name.isNullOrBlank()
     val zh = PiLocale.isZh
     val title = sessionTitleOf(summary)
-    val ageText = sessionAgeLabel(System.currentTimeMillis() - summary.lastActivityAt, zh)
+    val ageText = sessionAgeLabel(nowMs - summary.lastActivityAt, zh)
     val baseSurface = MaterialTheme.colorScheme.surfaceContainerLow
     val cardBg = if (active) {
         lerp(baseSurface, accent, if (isDark) 0.11f else 0.065f)

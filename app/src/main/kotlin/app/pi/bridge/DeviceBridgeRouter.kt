@@ -18,7 +18,7 @@ class DeviceActionException(val denial: DeviceDenial) : RuntimeException(denial.
 class DeviceBridgeRouter(
     private val context: Context,
     private val port: Int = DEFAULT_PORT,
-    private val tokenFileLabel: String = DeviceBridgeController.GUEST_TOKEN_FILE,
+    private val tokenFileLabelProvider: () -> String = { DeviceBridgeController.GUEST_TOKEN_FILE },
     private val auditLog: DeviceAuditLog? = null,
 ) {
     private val store: DeviceCapabilityStore = DeviceCapabilityStore.get(context)
@@ -696,7 +696,7 @@ class DeviceBridgeRouter(
                 filesDir = context.filesDir,
                 nativeLibDir = java.io.File(context.applicationInfo.nativeLibraryDir),
             ).layout().guestBridgeFile
-        }.getOrDefault(tokenFileLabel)
+        }.getOrDefault(tokenFileLabelProvider())
         val liveWorkspace = MediaPathResolver.currentRequestCwd()
             ?.let { MediaPathResolver.toGuestPath(context, java.io.File(it)) }
             ?: runCatching { DeviceWorkspace.resolveGuestPath(context) }.getOrDefault(DeviceWorkspace.guestPath())

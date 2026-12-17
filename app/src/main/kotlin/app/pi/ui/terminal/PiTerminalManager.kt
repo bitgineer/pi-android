@@ -127,6 +127,10 @@ object PiTerminalManager {
         }
     }
 
+    fun resetFontCache() {
+        fontLoaded = false
+    }
+
     fun ensureFontLoaded(context: Context) {
         val app = context.applicationContext ?: context
         appContext = app

@@ -29,14 +29,14 @@ import { createReadStream, existsSync } from "node:fs";
 import { readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { homedir } from "node:os";
 import { ERR, HostError, bad, bool, optStr } from "../protocol.mjs";
 
 const SORT_MODES = new Set(["threaded", "recent", "relevance"]);
 const NAME_FILTERS = new Set(["all", "named"]);
 const SCOPES = new Set(["current", "all"]);
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 const MAX_INCREMENTAL_DIRTY = 16;
 const STAT_CONCURRENCY = 32;
 
@@ -420,9 +420,61 @@ export function register(reg, { controller }) {
     }
   }
 
+  const normalizeIndexKey = (dir, filePath) => {
+    const rel = relative(dir, filePath);
+    if (!rel || rel.startsWith("..")) return basename(filePath);
+    return rel.replace(/\\/g, "/");
+  };
+
   /**
-   * 尝试走增量索引快速加载平铺会话目录（仅当不需要全文搜索 `allMessagesText` 时）：
-   *  - 0 文件变更 → 直接返回缓存元数据（~5 ms，0 次 JSONL 读取）；
+   * 收集会话目录内的所有 `.jsonl` 文件（支持平铺目录 + 官方 pi CLI 生成的一级 `--cwd--/` 子目录）。
+   * 遇到更深层嵌套子目录时返回 null，交回官方 `SessionManager.listAll` 确保 100% 完整。
+   */
+  async function collectSessionJsonlFiles(dir, signal) {
+    const dirEntries = await readdir(dir, { withFileTypes: true });
+    if (signal?.aborted) return null;
+    const targets = [];
+    const subdirs = [];
+    for (const d of dirEntries) {
+      if (d.isFile() && d.name.endsWith(".jsonl")) {
+        targets.push({ key: d.name, path: join(dir, d.name) });
+      } else if (d.isDirectory() && !d.name.startsWith(".")) {
+        subdirs.push(d.name);
+      }
+    }
+    if (subdirs.length > 0) {
+      const subResults = await mapWithConcurrency(
+        subdirs,
+        16,
+        async (sub) => {
+          const subPath = join(dir, sub);
+          try {
+            const children = await readdir(subPath, { withFileTypes: true });
+            const found = [];
+            for (const c of children) {
+              if (c.isDirectory()) return null;
+              if (c.isFile() && c.name.endsWith(".jsonl")) {
+                found.push({ key: `${sub}/${c.name}`, path: join(subPath, c.name) });
+              }
+            }
+            return found;
+          } catch {
+            return [];
+          }
+        },
+        signal,
+      );
+      for (const group of subResults) {
+        if (group === null) return null;
+        for (const item of group) targets.push(item);
+      }
+    }
+    return targets;
+  }
+
+  /**
+   * 尝试走增量索引快速加载会话目录（支持平铺与一级子目录，仅当不需要全文搜索 `allMessagesText` 时）：
+   *  - 0 文件变更 → 直接返回缓存元数据（~5–20 ms，0 次 JSONL 读取）；
    *  - 1..16 文件变更 → 仅流式解析变更文件，其余复用索引；
    *  - 无索引或 >16 文件变更 → 返回 null，回落官方 `SessionManager.list`/`listAll` 并在完成后保存索引。
    */
@@ -430,17 +482,14 @@ export function register(reg, { controller }) {
     if (!dir || !existsSync(dir)) return null;
     const existing = await readDiskIndex(dir);
     if (!existing) return null;
-    const dirEntries = await readdir(dir, { withFileTypes: true });
-    // 若存在子目录（例如内置终端运行官方 pi CLI 生成的 --cwd--/ 目录），回落官方 SessionManager.listAll 确保 100% 不漏会话。
-    if (dirEntries.some((d) => d.isDirectory())) return null;
-    const jsonlNames = dirEntries.filter((d) => d.isFile() && d.name.endsWith(".jsonl")).map((d) => d.name);
+    const targets = await collectSessionJsonlFiles(dir, signal);
+    if (!targets) return null;
     const statList = await mapWithConcurrency(
-      jsonlNames,
+      targets,
       STAT_CONCURRENCY,
-      async (name) => {
-        const path = join(dir, name);
+      async (item) => {
         try {
-          return { name, path, stats: await stat(path) };
+          return { key: item.key, path: item.path, stats: await stat(item.path) };
         } catch {
           return null;
         }
@@ -452,10 +501,10 @@ export function register(reg, { controller }) {
     const dirty = [];
     const nextEntries = {};
     for (const f of files) {
-      const prev = existing[f.name];
+      const prev = existing[f.key];
       if (prev && prev.size === f.stats.size && prev.mtimeMs === f.stats.mtimeMs) {
         hits.push(hydrateIndexEntry(f.path, prev));
-        nextEntries[f.name] = prev;
+        nextEntries[f.key] = prev;
       } else {
         dirty.push(f);
       }
@@ -471,7 +520,7 @@ export function register(reg, { controller }) {
       for (const { f, info } of parsed) {
         if (info) {
           hits.push(info);
-          nextEntries[f.name] = serializeIndexEntry(info, f.stats);
+          nextEntries[f.key] = serializeIndexEntry(info, f.stats);
         }
       }
     }
@@ -495,7 +544,7 @@ export function register(reg, { controller }) {
         if (!s?.path) return;
         try {
           const st = await stat(s.path);
-          nextEntries[basename(s.path)] = serializeIndexEntry(s, st);
+          nextEntries[normalizeIndexKey(dir, s.path)] = serializeIndexEntry(s, st);
         } catch {
           // ignore disappeared file
         }

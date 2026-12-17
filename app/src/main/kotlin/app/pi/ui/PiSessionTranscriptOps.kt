@@ -627,8 +627,12 @@ internal fun PiSessionViewModel.loadAllEarlierHistoryImpl() {
             lastTotalCount = page.totalCount
             if (page.entries.isNotEmpty()) {
                 collectedPagesNewestFirst += page.entries
-                for (entry in page.entries) {
-                    totalCharsLoaded += entry.toString().length
+                totalCharsLoaded += withContext(Dispatchers.Default) {
+                    var sum = 0
+                    for (entry in page.entries) {
+                        sum += entry.toString().length
+                    }
+                    sum
                 }
             }
             if (!page.hasMore || page.entries.isEmpty() || page.nextBeforeId.isNullOrEmpty()) {

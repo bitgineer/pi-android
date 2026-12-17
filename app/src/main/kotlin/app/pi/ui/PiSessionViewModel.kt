@@ -403,7 +403,17 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
          * 都要跑的那次判据是同一条（`:2659`），而且它跑在时钟自己的节拍上，不是每帧。
          */
         val hasPendingToolClock: Boolean
-            get() = transcript.any { it is ToolCall && it.status == ToolStatus.Pending }
+            get() {
+                var seenUsers = 0
+                for (i in transcript.lastIndex downTo 0) {
+                    when (val item = transcript[i]) {
+                        is ToolCall -> if (item.status == ToolStatus.Pending) return true
+                        is UserMessage -> if (++seenUsers >= 2) return false
+                        else -> Unit
+                    }
+                }
+                return false
+            }
     }
 
     internal val container: PiAppContainer =
@@ -612,6 +622,8 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
         /** 当前范围内、过滤前的会话总数（空态要区分「一个都没有」与「被过滤光了」）。 */
         val total: Int = 0,
         val loading: Boolean = false,
+        /** 本系统至少完整从宿主读取过一次真实列表（区分「首次等待加载」与「真的 0 条会话」）。 */
+        val loadedOnce: Boolean = false,
         val loaded: Int = 0,
         val loadTotal: Int = 0,
         /** [rows] 是上次存下来的（宿主还没读完），读完会换掉。 */
@@ -636,6 +648,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      * 并在引擎就绪时走增量索引静默刷新一次（~10ms，有缓存时不转圈、不清行），保证列表永远与现状同步。
      */
     fun ensureSessionList() {
+        primeSessionList()
         applyActiveRow()
         val up = session?.state?.value.let { it == PiEngineSession.EngineState.Ready || it == PiEngineSession.EngineState.Busy }
         if (up && !_sessionList.value.loading) loadSessionList(refresh = sessionListLoadedOnce)
@@ -756,7 +769,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      * 冷启动：宿主要几秒才起得来、SDK 还要逐个解析会话文件，这段时间先画**上次的列表**
      * （`SessionLibrary.writeCache`）。只在手上还没有行时用；宿主读完会换成新的。
      */
-    private fun primeSessionList() = sessionLibraryRepo.primeCache(
+    internal fun primeSessionList() = sessionLibraryRepo.primeCache(
         scope = viewModelScope,
         commandsProvider = { session?.commands },
         onPrimed = { applyActiveRow() },
@@ -1750,8 +1763,10 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      * built the same way.
      */
     init {
-        val resolved = WorkspaceStore.reconcile(getApplication())
-        publishWorkspaceState(resolved.name, resolved.note, bumped = resolved.note != null)
+        viewModelScope.launch {
+            val resolved = withContext(Dispatchers.IO) { WorkspaceStore.reconcile(getApplication()) }
+            publishWorkspaceState(resolved.name, resolved.note, bumped = resolved.note != null)
+        }
         primeSessionList()
         watchSessionListChanges()
     }

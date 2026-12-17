@@ -148,6 +148,9 @@ internal suspend fun PiSessionViewModel.resetStateForSystemChange(application: A
     app.pi.runtime.WorkspaceStore.invalidateCache()
     rebuildWorkspaceScopedCaches()
     sessionLibraryRepo.reset()
+    app.pi.ui.terminal.PiTerminalManager.resetFontCache()
+    PiSessionViewModel.SessionHints.file = null
+    _cwdMissing.value = null
     historyLoadJob?.cancel()
     historyLoadJob = null
     _trustPrompt.value = null
@@ -164,7 +167,17 @@ internal suspend fun PiSessionViewModel.resetStateForSystemChange(application: A
             stats = null,
             tree = null,
             treeError = null,
+            entries = emptyList(),
+            forkMessages = emptyList(),
+            exported = null,
+            windowTitle = null,
             commands = emptyList(),
+            commandsLoaded = false,
+            overriddenNativeTools = emptySet(),
+            extensionShortcuts = emptyList(),
+            mentions = null,
+            argCompletions = null,
+            extCompletions = null,
             transcript = emptyList(),
             history = null,
             revision = 0,
@@ -185,6 +198,8 @@ internal suspend fun PiSessionViewModel.resetStateForSystemChange(application: A
         ws
     }
     publishWorkspaceState(nextWorkspace, note = null, bumped = true)
+    // 立刻从目标系统的本地磁盘缓存预热会话列表（~2ms），消除切系统后打开左上角短暂空白。
+    primeSessionList()
 }
 
 internal fun PiSessionViewModel.ensureDualSystemState(): app.pi.runtime.DualSystemSwitchState {
@@ -441,9 +456,10 @@ internal fun PiSessionViewModel.reportWakeLockNeed() {
 internal fun PiSessionViewModel.launchOptions(
     continueSessionId: String? = null,
     resumeSessionPath: String? = null,
+    store: PiSettingsStore = settingsStore,
 ): PiLaunchOptions = PiLaunchOptions.fromSettingValues(
     offline = null,
-    cacheRetention = settingsStore.readString("app.runtime.cacheRetention")?.takeIf { it.isNotBlank() },
+    cacheRetention = store.readString("app.runtime.cacheRetention")?.takeIf { it.isNotBlank() },
     noContextFiles = null,
     noExtensions = null,
     noSkills = null,
@@ -452,7 +468,7 @@ internal fun PiSessionViewModel.launchOptions(
     extensionArgs = extensionArgsStore.read(),
     continueSessionId = continueSessionId,
     resumeSessionPath = resumeSessionPath,
-    continueMostRecent = resumeLastEnabled(),
+    continueMostRecent = resumeLastEnabled(store),
 )
 
 /**
@@ -466,10 +482,10 @@ internal fun PiSessionViewModel.launchOptions(
  * 它只在**冷启动**这条路上说话：进程内重启由 [launchOptions] 的 `continueSessionId` 精确
  * 钉住，与这个开关无关（id 优先于 `-c`）。
  */
-internal fun PiSessionViewModel.resumeLastEnabled(): Boolean = runCatching {
+internal fun PiSessionViewModel.resumeLastEnabled(store: PiSettingsStore = settingsStore): Boolean = runCatching {
     PiSettingsCatalog.settings
         .firstOrNull { it.key == PiSessionViewModel.RESUME_LAST_SETTING_KEY }
-        ?.boolIn(settingsStore)
+        ?.boolIn(store)
 }.getOrNull() ?: false
 
 /**
@@ -615,15 +631,26 @@ internal fun PiSessionViewModel.bootImpl(
                 return@launch
             }
         }
+        val application = getApplication<Application>()
+        val targetStore = withContext(Dispatchers.IO) {
+            val currentSys = app.pi.runtime.RuntimePreferences.get(application).selectedSystem
+            if (targetSystem == currentSys) {
+                settingsStore
+            } else {
+                app.pi.settings.PiSettingsFileStore.forWorkspace(
+                    agentDir = host.paths().layoutFor(targetSystem).hostAgentDir,
+                    workspace = app.pi.runtime.WorkspaceStore.currentHostForSystem(application, targetSystem),
+                )
+            }
+        }
         val prefs = withContext(Dispatchers.IO) { readPrefs() }
         _state.update { s -> s.copy(prefs = prefs) }
         startEngineService()
         engineTransition = true
-        val launchOptions = launchOptions()
+        val launchOptions = withContext(Dispatchers.IO) { launchOptions(store = targetStore) }
         reportExtensionArgsRefusal(launchOptions)
         val verifyHandshake = awaitHandshake || switchSnapshot.isSwitching
         val boot = try {
-            val application = getApplication<Application>()
             host.boot(
                 workspaceProvider = {
                     app.pi.runtime.WorkspaceStore.currentHostForSystem(application, targetSystem)
@@ -930,13 +957,7 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
             onExtensionHostRequest(req)
         }
     }
-    // 事件可能在界面订阅之前就发过了：引擎就绪后延迟问一次信任状态，避免与 replayHistory 争抢单线程 Node。
-    viewModelScope.launch {
-        engine.state.first { it == PiEngineSession.EngineState.Ready || it == PiEngineSession.EngineState.Busy }
-        if (session === engine) {
-            if (overlay.value?.slot == OverlaySlot.SessionList) refreshSessions()
-        }
-    }
+    // 会话列表与信任状态统一在下方 attach 协程中于 replayHistory 后拉取，避免与 ensureSessionList 三路竞态互相 cancel。
     // A fresh engine is exactly the moment the settings documents may have
     // changed on disk, so the cache is dropped here rather than left showing
     // pre-write values. See [invalidateSettingsCache].
@@ -1250,10 +1271,10 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
         // while the app was closed is discovered here as well.
         refreshPrefs()
         refreshTheme()
-        // 主对话已就绪：稍作错峰再问信任状态与预热会话列表，避免与后台 bindExtensions 争抢单线程 Node；
-        // 若用户提前点开会话列表，ensureSessionList 会立即拉取（且冷启动已有磁盘缓存瞬时展示）。
+        // 主对话已就绪：若会话抽屉已打开则立刻走增量索引加载；否则保持 400ms/800ms 错峰后台预热，
+        // 避免与首次 bindExtensions 争抢单线程 Node（切系统/冷启动已有 primeSessionList 磁盘缓存 2ms 瞬时展示）。
         if (overlay.value?.slot == OverlaySlot.SessionList && !sessionListLoadedOnce && !_sessionList.value.loading) {
-            refreshSessions()
+            ensureSessionList()
         }
         viewModelScope.launch {
             delay(400)

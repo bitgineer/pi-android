@@ -107,35 +107,6 @@ fun ProjectScreen(
     // 宽屏（Medium / Expanded）下文件树与查看器并排；Compact 仍是「列表 / 全屏查看器」二选一。
     val twoPane = piWidthClass().isTwoPane
 
-    val workspace = remember(context, workspaceState.revision, workspaceState.name) {
-        PtyLauncher.workspaceHost(context)
-    }
-    val layout = remember(context, workspace) {
-        AgentLayout(context.applicationContext, workspace)
-    }
-    val guestWorkspace = layout.guestWorkspace
-
-    var refreshTick by remember { mutableIntStateOf(0) }
-
-    var workspaceEntries by remember { mutableStateOf<List<WorkspaceStore.Entry>>(emptyList()) }
-    LaunchedEffect(refreshTick, workspaceState.revision) {
-        workspaceEntries = withContext(Dispatchers.IO) { session.workspaceEntries() }
-    }
-    var projectTrust by remember { mutableStateOf<Map<String, Boolean?>>(emptyMap()) }
-    LaunchedEffect(workspaceEntries, workspaceState.revision) {
-        val access = session.extensionsAccess()
-        projectTrust = if (access == null) emptyMap() else access.resources.trustOf(workspaceEntries.map { it.guestPath })
-    }
-
-    val workspaceName = WorkspaceChoice.displayName(
-        name = workspaceState.name,
-        label = workspaceEntries.firstOrNull { it.name == workspaceState.name }?.label,
-    )
-
-    val engineDown = engine == null ||
-        engine == PiEngineSession.EngineState.Stopped ||
-        engine == PiEngineSession.EngineState.Failed
-
     val paths = remember(context) {
         PiPaths(
             filesDir = context.filesDir,
@@ -146,6 +117,36 @@ fun ProjectScreen(
     val activeSystem by runtimePrefs.selectedSystemFlow.collectAsStateWithLifecycle()
     val activeLayout = remember(paths, activeSystem) { paths.layoutFor(activeSystem) }
     val guestRootfs = activeLayout.fileBrowserRoot
+
+    val workspace = remember(context, activeSystem, workspaceState.revision, workspaceState.name) {
+        PtyLauncher.workspaceHost(context)
+    }
+    val layout = remember(context, activeSystem, workspace) {
+        AgentLayout(context.applicationContext, workspace)
+    }
+    val guestWorkspace = layout.guestWorkspace
+
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val engineReady = engine == PiEngineSession.EngineState.Ready || engine == PiEngineSession.EngineState.Busy
+
+    var workspaceEntries by remember { mutableStateOf<List<WorkspaceStore.Entry>>(emptyList()) }
+    LaunchedEffect(refreshTick, activeSystem, workspaceState.revision) {
+        workspaceEntries = withContext(Dispatchers.IO) { session.workspaceEntries() }
+    }
+    var projectTrust by remember { mutableStateOf<Map<String, Boolean?>>(emptyMap()) }
+    LaunchedEffect(workspaceEntries, workspaceState.revision, engineReady, activeSystem) {
+        val access = session.extensionsAccess()
+        projectTrust = if (access == null || !engineReady) emptyMap() else access.resources.trustOf(workspaceEntries.map { it.guestPath })
+    }
+
+    val workspaceName = WorkspaceChoice.displayName(
+        name = workspaceState.name,
+        label = workspaceEntries.firstOrNull { it.name == workspaceState.name }?.label,
+    )
+
+    val engineDown = engine == null ||
+        engine == PiEngineSession.EngineState.Stopped ||
+        engine == PiEngineSession.EngineState.Failed
 
     val canonicalPaths by produceState(
         initialValue = Triple(
@@ -360,7 +361,8 @@ fun ProjectScreen(
     // Project trust metadata for `.pi Project Config` quick cards & top-bar trust dot.
     var trustLoaded by remember { mutableStateOf(false) }
     var trustTrusted by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(refreshTick, workspaceState.revision) {
+    LaunchedEffect(refreshTick, workspaceState.revision, engineReady, activeSystem) {
+        if (!engineReady) return@LaunchedEffect
         val r = session.extensionsAccess()?.resources?.trustState()
         val parsed = (r as? app.pi.packages.PiResourceCatalog.Parsed.Ok)?.value
         trustLoaded = parsed != null
@@ -376,15 +378,19 @@ fun ProjectScreen(
         }
     }
 
-    // Session changes projected off the main thread & deduplicated so active Chat text/thinking
-    // streaming never triggers ProjectScreen or WorkspaceViewer recomposition storms.
+    // Session changes projected off the main thread & deduplicated by tool/diff items only so
+    // active Chat text/thinking streaming never re-scans or triggers recomposition storms.
     val transcriptSnapshot by remember(session, guestWorkspace) {
         session.state
             .map { s ->
-                val pendingPath = WorkspaceFiles.pendingWrite(s.transcript)?.path
-                val changedFromSession = WorkspaceFiles.changedFiles(s.transcript, guestWorkspace = guestWorkspace)
+                s.transcript.filter { it is app.pi.protocol.ToolCall || it is app.pi.protocol.ToolDiff }
+            }
+            .distinctUntilChanged()
+            .map { toolItems ->
+                val pendingPath = WorkspaceFiles.pendingWrite(toolItems)?.path
+                val changedFromSession = WorkspaceFiles.changedFiles(toolItems, guestWorkspace = guestWorkspace)
                 val diffs = LinkedHashMap<String, app.pi.protocol.ToolDiff>()
-                for (item in s.transcript) {
+                for (item in toolItems) {
                     if (item is app.pi.protocol.ToolDiff && item.path.isNotEmpty() && item.diffText.isNotBlank()) {
                         diffs[item.path] = item
                     }
