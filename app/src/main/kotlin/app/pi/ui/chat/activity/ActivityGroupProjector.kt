@@ -732,7 +732,10 @@ internal class IncrementalChatProjection {
         is ThinkingBlock -> !hideThinking
         is DateSeparator -> showTimestamps
         is app.pi.protocol.ExtensionEntry -> item.customType in entryRenderable
-        is ToolDiff -> item.toolCallId == null || item.toolCallId !in pairedDiffs
+        is ToolDiff -> {
+            val callId = item.toolCallId
+            callId == null || callId !in pairedDiffs
+        }
         else -> true
     }
 
