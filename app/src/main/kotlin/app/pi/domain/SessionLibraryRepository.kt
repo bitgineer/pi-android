@@ -70,13 +70,13 @@ class SessionLibraryRepository(
         val layout = paths.layoutFor(system)
         val key = LibraryKey(
             system = system,
-            hostAgentPath = layout.agentDir.absolutePath,
+            hostAgentPath = layout.hostAgentDir.absolutePath,
             guestAgentDir = layout.guestAgentDir,
         )
         val existing = cache
         if (existing != null && cachedLibraryKey == key) return existing
         val created = SessionLibrary(
-            layout.agentDir,
+            layout.hostAgentDir,
             layout.guestAgentDir,
             File(app.filesDir, "pi/session-list-cache-${system.name.lowercase()}.json"),
             commandsProvider,
@@ -162,11 +162,11 @@ class SessionLibraryRepository(
                     if (sys == activeSystem) continue
                     val paths = host.paths()
                     val layout = paths.layoutFor(sys)
-                    val sessionsDir = File(layout.agentDir, "sessions")
+                    val sessionsDir = File(layout.hostAgentDir, "sessions")
                     if (!sessionsDir.isDirectory) continue
                     runCatching {
                         val scan = NativeSessionScanner.scan(
-                            hostAgentDir = layout.agentDir,
+                            hostAgentDir = layout.hostAgentDir,
                             guestAgentDir = layout.guestAgentDir,
                             guestHome = layout.guestHome,
                             indexFile = nativeIndexFile(sys),
@@ -344,7 +344,7 @@ class SessionLibraryRepository(
                 val paths = host.paths()
                 val layout = paths.layoutFor(targetSystem)
                 NativeSessionScanner.scan(
-                    hostAgentDir = layout.agentDir,
+                    hostAgentDir = layout.hostAgentDir,
                     guestAgentDir = layout.guestAgentDir,
                     guestHome = layout.guestHome,
                     indexFile = nativeIndexFile(targetSystem),
