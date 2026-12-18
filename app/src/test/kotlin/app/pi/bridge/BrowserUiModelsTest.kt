@@ -191,5 +191,162 @@ class BrowserUiModelsTest {
         assertEquals(300.0, fx, 0.01)
         assertEquals(200.0, fy, 0.01)
     }
+
+    @Test
+    fun normalizeSnapshotScope_mapsAliasesAndViewportOverride() {
+        assertEquals("auto", normalizeSnapshotScope(null, viewportOnly = false))
+        assertEquals("auto", normalizeSnapshotScope("", viewportOnly = false))
+        assertEquals("auto", normalizeSnapshotScope("auto", viewportOnly = false))
+        assertEquals("all", normalizeSnapshotScope("all", viewportOnly = false))
+        assertEquals("all", normalizeSnapshotScope("FULL", viewportOnly = false))
+        assertEquals("all", normalizeSnapshotScope("page", viewportOnly = false))
+        assertEquals("viewport", normalizeSnapshotScope("viewport", viewportOnly = false))
+        assertEquals("viewport", normalizeSnapshotScope("visible", viewportOnly = false))
+        assertEquals("viewport", normalizeSnapshotScope("all", viewportOnly = true))
+    }
+
+    @Test
+    fun shouldUseOffscreenFullViewportCapture_normalizesFloatingWithoutDisturbingUser() {
+        // Floating window while AI drives -> ALWAYS capture at full session viewport via VirtualDisplay
+        assertTrue(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = true,
+                userTakeover = false,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.Floating,
+                currentViewWidth = 420,
+                currentViewHeight = 520,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+
+        // Never detach while user is actively interacting (takeover or request_user) so IME/focus stays intact
+        assertFalse(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = true,
+                userTakeover = true,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.Floating,
+                currentViewWidth = 420,
+                currentViewHeight = 520,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+        assertFalse(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = true,
+                userTakeover = false,
+                hasPendingUserRequest = true,
+                overlayMode = BrowserOverlayMode.Floating,
+                currentViewWidth = 420,
+                currentViewHeight = 520,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+
+        // Headless or missing VirtualDisplay -> false (standard path handles it)
+        assertFalse(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = false,
+                hasVirtualDisplay = true,
+                userTakeover = false,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.Hidden,
+                currentViewWidth = 1280,
+                currentViewHeight = 800,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+        assertFalse(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = false,
+                userTakeover = false,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.Floating,
+                currentViewWidth = 420,
+                currentViewHeight = 520,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+
+        // FullScreen with matching dimensions stays on PixelCopy; mismatched dimensions normalizes offscreen
+        assertFalse(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = true,
+                userTakeover = false,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.FullScreen,
+                currentViewWidth = 1280,
+                currentViewHeight = 800,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+        assertTrue(
+            shouldUseOffscreenFullViewportCapture(
+                isHeaded = true,
+                hasVirtualDisplay = true,
+                userTakeover = false,
+                hasPendingUserRequest = false,
+                overlayMode = BrowserOverlayMode.FullScreen,
+                currentViewWidth = 1080,
+                currentViewHeight = 2160,
+                targetWidth = 1280,
+                targetHeight = 800,
+            ),
+        )
+    }
+
+    @Test
+    fun computeBrowserSnapshotDiff_handlesInitialUnchangedRefShiftAndStateChange() {
+        val baseTree = """
+            # Dashboard
+            e1 textbox "Search" ph="Type here"
+            e2 button "Submit"
+            e3 checkbox "Remember me" [unchecked]
+        """.trimIndent()
+
+        // First snapshot (no baseline)
+        val initial = computeBrowserSnapshotDiff(null, baseTree)
+        assertTrue(initial.changed)
+        assertEquals(4, initial.addedCount)
+        assertEquals(0, initial.removedCount)
+        assertTrue(initial.diffText.contains("+ e2 button \"Submit\""))
+
+        // Identical snapshot
+        val same = computeBrowserSnapshotDiff(baseTree, baseTree)
+        assertFalse(same.changed)
+        assertEquals(0, same.addedCount)
+        assertEquals(0, same.removedCount)
+        assertEquals("(no interactive changes)", same.diffText)
+
+        // Inserting one new button at top shifts e1..e3 -> e2..e4; unchanged items must not cause churn
+        val shiftedTree = """
+            # Dashboard
+            e1 button "Accept Cookies"
+            e2 textbox "Search" ph="Type here"
+            e3 button "Submit"
+            e4 checkbox "Remember me" [checked]
+        """.trimIndent()
+        val delta = computeBrowserSnapshotDiff(baseTree, shiftedTree)
+        assertTrue(delta.changed)
+        assertEquals(2, delta.addedCount)
+        assertEquals(1, delta.removedCount)
+        assertTrue(delta.diffText.contains("+ e1 button \"Accept Cookies\""))
+        assertTrue(delta.diffText.contains("- e3 checkbox \"Remember me\" [unchecked]"))
+        assertTrue(delta.diffText.contains("+ e4 checkbox \"Remember me\" [checked]"))
+        assertFalse(delta.diffText.contains("Submit"))
+    }
 }
+
 

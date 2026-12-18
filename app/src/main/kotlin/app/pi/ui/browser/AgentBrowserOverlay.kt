@@ -26,6 +26,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -463,6 +464,8 @@ private fun ActiveBrowserOverlay(uiState: BrowserUiState) {
             urlFocusRequester = urlFocusRequester,
             menuExpanded = menuExpanded,
             onMenuExpandedChange = { menuExpanded = it },
+            tabStripExpanded = tabStripExpanded,
+            onTabStripExpandedChange = { tabStripExpanded = it },
             clearedNotice = clearedNotice,
             onClearedNotice = { clearedNotice = true },
             initialized = floatingInitialized,
@@ -552,6 +555,8 @@ private fun FloatingBrowserWindow(
     urlFocusRequester: FocusRequester,
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
+    tabStripExpanded: Boolean,
+    onTabStripExpandedChange: (Boolean) -> Unit,
     clearedNotice: Boolean,
     onClearedNotice: () -> Unit,
     initialized: Boolean,
@@ -680,19 +685,35 @@ private fun FloatingBrowserWindow(
                             }
                         },
                 ) {
-                    // Subtle center drag grip capsule.
+                    // Subtle center drag grip capsule (double-tap toggles compact/standard floating size).
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 5.dp, bottom = 1.dp),
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        val stdW = (currentMaxW * 0.92f).coerceIn(currentMinW, minOf(388f, currentMaxW))
+                                        val stdH = (screenH * 0.56f).coerceIn(currentMinH, minOf(520f, currentMaxH))
+                                        val isCompactNow = currentEffW < stdW - 36f || currentEffH < stdH - 72f
+                                        if (isCompactNow) {
+                                            onResize(stdW, stdH)
+                                        } else {
+                                            val cmpW = minOf(272f, currentMaxW).coerceAtLeast(currentMinW)
+                                            val cmpH = minOf(296f, currentMaxH).coerceAtLeast(currentMinH)
+                                            onResize(cmpW, cmpH)
+                                        }
+                                    },
+                                )
+                            }
+                            .padding(top = 6.dp, bottom = 2.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(30.dp)
-                                .height(3.dp)
+                                .width(32.dp)
+                                .height(3.5.dp)
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(palette.dim.copy(alpha = 0.34f)),
+                                .background(palette.dim.copy(alpha = 0.38f)),
                         )
                     }
                     Row(
@@ -766,8 +787,14 @@ private fun FloatingBrowserWindow(
                             )
                         }
 
-                        // Compact live AI pause/resume chip when AI is operating in the floating window.
-                        if (pendingReq == null && (uiState.agentActionLabel != null || uiState.userTakeover)) {
+                        // Steady Human <-> AI takeover chip (stays visible across LLM think turns so users never chase a disappearing button).
+                        val showTakeoverChip = pendingReq == null && activeTab != null && (
+                            uiState.userTakeover ||
+                                uiState.agentActionLabel != null ||
+                                uiState.agentRecentlyActive ||
+                                uiState.displayMode == BrowserDisplayMode.Floating
+                            )
+                        if (showTakeoverChip) {
                             val paused = uiState.userTakeover
                             Box(
                                 modifier = Modifier
@@ -781,10 +808,10 @@ private fun FloatingBrowserWindow(
                                         haptic = PiHaptic.Tick,
                                         onClick = { HeadlessBrowserEngine.setUserTakeover(!paused) },
                                     )
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
                             ) {
                                 Text(
-                                    text = if (paused) tr("恢复", "Resume") else tr("暂停", "Pause"),
+                                    text = if (paused) tr("交还 AI", "Hand back") else tr("接管", "Take over"),
                                     style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (paused) palette.warning else palette.accent,
                                     maxLines = 1,
@@ -830,9 +857,39 @@ private fun FloatingBrowserWindow(
                     }
                 }
 
+                // -------------------------------- Collapsible Floating Tab Strip ----
+                AnimatedVisibility(
+                    visible = tabStripExpanded && uiState.sessions.isNotEmpty(),
+                    enter = expandVertically(PiMotion.quick()) + fadeIn(PiMotion.tweenFast()),
+                    exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .padding(top = 5.dp),
+                    ) {
+                        BrowserTabStrip(
+                            tabs = uiState.sessions,
+                            activeTabId = activeTab?.id,
+                            blankTabActive = uiState.blankTabActive,
+                            onSelect = {
+                                HeadlessBrowserEngine.selectOverlaySession(it)
+                                onTabStripExpandedChange(false)
+                            },
+                            onClose = { HeadlessBrowserEngine.closeSessionFromUser(it) },
+                            onNewTab = {
+                                HeadlessBrowserEngine.startNewBlankTab()
+                                onTabStripExpandedChange(false)
+                                runCatching { urlFocusRequester.requestFocus() }
+                            },
+                        )
+                    }
+                }
+
                 // -------------------------------- Contextual Mini Banner ----
                 AnimatedVisibility(
-                    visible = pendingReq != null || clearedNotice || (uiState.agentActionLabel != null && pendingReq == null),
+                    visible = pendingReq != null || clearedNotice || uiState.userTakeover || (uiState.agentActionLabel != null && pendingReq == null),
                     enter = expandVertically(PiMotion.quick()) + fadeIn(PiMotion.tweenFast()),
                     exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
                 ) {
@@ -879,6 +936,29 @@ private fun FloatingBrowserWindow(
                                 style = PiType.label,
                                 color = palette.success,
                                 maxLines = 1,
+                            )
+                        }
+                        uiState.userTakeover -> Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.warning.copy(alpha = if (isDark) 0.16f else 0.09f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = PiIcons.Pause,
+                                contentDescription = null,
+                                modifier = Modifier.size(12.dp),
+                                tint = palette.warning,
+                            )
+                            Text(
+                                text = tr("你已接管页面 · AI 已暂停", "You're in control · AI paused"),
+                                style = PiType.label,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                         uiState.agentActionLabel != null -> Row(
@@ -984,10 +1064,11 @@ private fun FloatingBrowserWindow(
                                         tint = Color.White,
                                     )
                                     Text(
-                                        text = tr("已完成", "Done"),
+                                        text = tr("完成并交还", "Done"),
                                         style = PiType.caption.copy(fontWeight = FontWeight.SemiBold),
                                         color = Color.White,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -1052,6 +1133,31 @@ private fun FloatingBrowserWindow(
                                     },
                                     maxLines = 1,
                                 )
+                            }
+                            if (uiState.sessions.size > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(
+                                            width = 1.4.dp,
+                                            color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.72f),
+                                            shape = RoundedCornerShape(6.dp),
+                                        )
+                                        .piClickable(
+                                            pressedScale = PiMotion.pressScaleStrong,
+                                            haptic = PiHaptic.Tick,
+                                            onClick = { onTabStripExpandedChange(!tabStripExpanded) },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "${uiState.sessions.size}",
+                                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.84f),
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                             Box {
                                 FloatingFooterIconButton(
@@ -1343,13 +1449,14 @@ private fun FullScreenBrowserOverlay(
 
             // ---------------------------------------- Contextual Status Bar ----
             AnimatedVisibility(
-                visible = pendingReq != null || uiState.agentActionLabel != null || uiState.userTakeover || clearedNotice,
+                visible = pendingReq != null || uiState.agentActionLabel != null || uiState.agentRecentlyActive || uiState.userTakeover || clearedNotice,
                 enter = expandVertically(PiMotion.gentle()) + fadeIn(PiMotion.tweenQuick()),
                 exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
             ) {
                 BrowserStatusStrip(
                     pendingReq = pendingReq,
                     agentActionLabel = uiState.agentActionLabel,
+                    agentRecentlyActive = uiState.agentRecentlyActive,
                     userTakeover = uiState.userTakeover,
                     clearedNotice = clearedNotice,
                     onToggleTakeover = { HeadlessBrowserEngine.setUserTakeover(it) },
@@ -1445,10 +1552,11 @@ private fun FullScreenBrowserOverlay(
                                         tint = Color.White,
                                     )
                                     Text(
-                                        text = tr("已完成", "Done"),
+                                        text = tr("完成并交还 AI", "Done · Hand back"),
                                         style = PiType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
                                         color = Color.White,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -1785,6 +1893,7 @@ private fun BrowserTabStrip(
 private fun BrowserStatusStrip(
     pendingReq: BrowserUserRequest?,
     agentActionLabel: String?,
+    agentRecentlyActive: Boolean,
     userTakeover: Boolean,
     clearedNotice: Boolean,
     onToggleTakeover: (Boolean) -> Unit,
@@ -1845,48 +1954,6 @@ private fun BrowserStatusStrip(
                 )
             }
         }
-        agentActionLabel != null -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.accent.copy(alpha = if (isDark) 0.14f else 0.07f))
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent),
-                )
-                Text(
-                    text = agentActionLabel,
-                    modifier = Modifier.weight(1f),
-                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
-                    color = palette.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f))
-                        .piClickable(
-                            pressedScale = PiMotion.pressScale,
-                            haptic = PiHaptic.Tick,
-                            onClick = { onToggleTakeover(true) },
-                        )
-                        .padding(horizontal = 9.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = tr("暂停 AI", "Pause AI"),
-                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.accent,
-                    )
-                }
-            }
-        }
         userTakeover -> {
             Row(
                 modifier = Modifier
@@ -1903,7 +1970,7 @@ private fun BrowserStatusStrip(
                     tint = palette.warning,
                 )
                 Text(
-                    text = tr("已暂停 AI，你可自由操作页面", "AI paused · browse freely"),
+                    text = tr("你已接管页面 · AI 已暂停", "You're in control · AI paused"),
                     modifier = Modifier.weight(1f),
                     style = PiType.caption,
                     color = palette.text,
@@ -1922,9 +1989,51 @@ private fun BrowserStatusStrip(
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 ) {
                     Text(
-                        text = tr("恢复 AI", "Resume AI"),
+                        text = tr("交还 AI", "Hand back"),
                         style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.warning,
+                    )
+                }
+            }
+        }
+        agentActionLabel != null || agentRecentlyActive -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.accent.copy(alpha = if (isDark) 0.14f else 0.07f))
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (agentActionLabel != null) palette.accent else palette.success),
+                )
+                Text(
+                    text = agentActionLabel ?: tr("AI 正在操作会话中", "AI active in this session"),
+                    modifier = Modifier.weight(1f),
+                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f))
+                        .piClickable(
+                            pressedScale = PiMotion.pressScale,
+                            haptic = PiHaptic.Tick,
+                            onClick = { onToggleTakeover(true) },
+                        )
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = tr("接管页面", "Take over"),
+                        style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.accent,
                     )
                 }
             }

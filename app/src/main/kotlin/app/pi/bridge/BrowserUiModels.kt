@@ -130,6 +130,150 @@ internal fun mapBrowserClickCoords(
 }
 
 /**
+ * Normalizes `snapshot` scope parameter:
+ *  - `"auto"` (default): automatically scopes to the topmost visible modal/dialog when open,
+ *    otherwise scans the full page.
+ *  - `"all"`: always scans the full document even when a modal/dialog is open.
+ *  - `"viewport"`: restricts output to elements intersecting the current viewport.
+ */
+internal fun normalizeSnapshotScope(raw: String?, viewportOnly: Boolean): String {
+    if (viewportOnly) return "viewport"
+    return when (raw?.trim()?.lowercase()) {
+        "all", "full", "page" -> "all"
+        "viewport", "visible" -> "viewport"
+        else -> "auto"
+    }
+}
+
+/**
+ * Decides whether `screenshot` on a currently headed tab should capture at the session's full
+ * configured viewport (`session.width × session.height`, e.g. `1280×800`) via its hardware
+ * [android.hardware.display.VirtualDisplay] (with a zero-flicker frozen frame in the floating
+ * window) rather than copying the live on-screen floating rectangle via `PixelCopy`.
+ *
+ * - Never detaches while the user is actively interacting (`userTakeover` or `request_user`) so
+ *   IME keyboards and focus are never disturbed.
+ * - Always normalizes floating-window captures (or any size mismatch when AI is driving) so
+ *   dragging/resizing the floating PiP window never shrinks or distorts AI screenshots.
+ */
+internal fun shouldUseOffscreenFullViewportCapture(
+    isHeaded: Boolean,
+    hasVirtualDisplay: Boolean,
+    userTakeover: Boolean,
+    hasPendingUserRequest: Boolean,
+    overlayMode: BrowserOverlayMode,
+    currentViewWidth: Int,
+    currentViewHeight: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+): Boolean {
+    if (!isHeaded || !hasVirtualDisplay) return false
+    if (userTakeover || hasPendingUserRequest) return false
+    if (overlayMode == BrowserOverlayMode.Floating) return true
+    return currentViewWidth != targetWidth || currentViewHeight != targetHeight
+}
+
+/**
+ * Result of diffing two compact browser snapshot trees.
+ */
+internal data class BrowserSnapshotDiff(
+    val changed: Boolean,
+    val addedCount: Int,
+    val removedCount: Int,
+    val diffText: String,
+)
+
+/**
+ * Computes a clean, ref-shift-tolerant line diff between two compact ARIA snapshot trees.
+ * Strips leading `e<N> ` ref prefixes only when matching unchanged nodes so inserting a single
+ * banner or modal item does not cause false-positive churn across every shifted ref below it,
+ * while preserving the real current refs (`+ e14 button "Confirm"`) in the output.
+ */
+internal fun computeBrowserSnapshotDiff(
+    previousTree: String?,
+    currentTree: String,
+    maxDiffLines: Int = 140,
+): BrowserSnapshotDiff {
+    val curLines = currentTree.lineSequence().map { it.trimEnd() }.filter { it.isNotEmpty() }.toList()
+    if (previousTree.isNullOrBlank()) {
+        val shown = curLines.take(maxDiffLines).joinToString("\n") { "+ $it" }
+        val suffix = if (curLines.size > maxDiffLines) "\n... (${curLines.size - maxDiffLines} more added lines)" else ""
+        return BrowserSnapshotDiff(
+            changed = curLines.isNotEmpty(),
+            addedCount = curLines.size,
+            removedCount = 0,
+            diffText = shown + suffix,
+        )
+    }
+    val prevLines = previousTree.lineSequence().map { it.trimEnd() }.filter { it.isNotEmpty() }.toList()
+    val refPrefixRegex = Regex("""^(\s*)e\d+\s+""")
+    fun semanticKey(line: String): String = refPrefixRegex.replaceFirst(line, "$1")
+
+    val prevCounts = LinkedHashMap<String, Int>()
+    for (line in prevLines) {
+        val k = semanticKey(line)
+        prevCounts[k] = (prevCounts[k] ?: 0) + 1
+    }
+    val curCounts = LinkedHashMap<String, Int>()
+    for (line in curLines) {
+        val k = semanticKey(line)
+        curCounts[k] = (curCounts[k] ?: 0) + 1
+    }
+
+    val remainingPrev = HashMap(prevCounts)
+    val addedLines = ArrayList<String>()
+    for (line in curLines) {
+        val k = semanticKey(line)
+        val avail = remainingPrev[k] ?: 0
+        if (avail > 0) {
+            remainingPrev[k] = avail - 1
+        } else {
+            addedLines.add("+ $line")
+        }
+    }
+
+    val remainingCur = HashMap(curCounts)
+    val removedLines = ArrayList<String>()
+    for (line in prevLines) {
+        val k = semanticKey(line)
+        val avail = remainingCur[k] ?: 0
+        if (avail > 0) {
+            remainingCur[k] = avail - 1
+        } else {
+            removedLines.add("- $line")
+        }
+    }
+
+    if (addedLines.isEmpty() && removedLines.isEmpty()) {
+        return BrowserSnapshotDiff(
+            changed = false,
+            addedCount = 0,
+            removedCount = 0,
+            diffText = "(no interactive changes)",
+        )
+    }
+
+    val combined = ArrayList<String>(addedLines.size + removedLines.size)
+    combined.addAll(removedLines)
+    combined.addAll(addedLines)
+    val clipped = combined.take(maxDiffLines)
+    val sb = StringBuilder()
+    for (i in clipped.indices) {
+        if (i > 0) sb.append('\n')
+        sb.append(clipped[i])
+    }
+    if (combined.size > maxDiffLines) {
+        sb.append("\n... (").append(combined.size - maxDiffLines).append(" more diff lines)")
+    }
+    return BrowserSnapshotDiff(
+        changed = true,
+        addedCount = addedLines.size,
+        removedCount = removedLines.size,
+        diffText = sb.toString(),
+    )
+}
+
+/**
  * Reactive state exposed by [HeadlessBrowserEngine] to the decoupled UI layer.
  * Zero coupling with Pi engine or `ChatScreen` transcript state.
  */
@@ -141,6 +285,7 @@ data class BrowserUiState(
     val overlayMode: BrowserOverlayMode = BrowserOverlayMode.Hidden,
     val userTakeover: Boolean = false,
     val agentActionLabel: String? = null,
+    val agentRecentlyActive: Boolean = false,
     val pendingUserRequest: BrowserUserRequest? = null,
     val displayMode: BrowserDisplayMode = BrowserDisplayMode.Background,
 ) {

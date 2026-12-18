@@ -570,6 +570,15 @@ class DeviceBridgeRouter(
                 "/app/browser/click" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.click(params)
                 }
+                "/app/browser/hover" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.hover(params)
+                }
+                "/app/browser/check" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.checkUncheck(params, wantChecked = true)
+                }
+                "/app/browser/uncheck" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.checkUncheck(params, wantChecked = false)
+                }
                 "/app/browser/type" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.type(params)
                 }
@@ -795,6 +804,9 @@ class DeviceBridgeRouter(
             "/app/browser/snapshot",
             "/app/browser/eval",
             "/app/browser/click",
+            "/app/browser/hover",
+            "/app/browser/check",
+            "/app/browser/uncheck",
             "/app/browser/type",
             "/app/browser/select",
             "/app/browser/press_key",

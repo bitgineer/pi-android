@@ -308,6 +308,9 @@ const WebBrowserParams = Type.Object({
 			"open",
 			"snapshot",
 			"click",
+			"hover",
+			"check",
+			"uncheck",
 			"type",
 			"select",
 			"press_key",
@@ -327,23 +330,25 @@ const WebBrowserParams = Type.Object({
 			"close",
 		] as const,
 		{
-			description: "Browser action (snapshot returns e1/e2... refs across main doc, open Shadow DOM, and same-origin iframes)",
+			description: "Browser action (snapshot returns compact ARIA tree with e1/e2... refs across DOM, Shadow DOM, and same-origin iframes)",
 		},
 	),
 	sessionId: Type.Optional(Type.String({ description: "Target tab ID (omit to use active tab)" })),
 	url: Type.Optional(Type.String({ description: "open/cookies/request_user: target URL or local HTML path" })),
-	headed: Type.Optional(Type.Boolean({ description: "open: request visible browser when on Chat screen" })),
+	headed: Type.Optional(Type.Boolean({ description: "open: request visible floating browser when on Chat screen" })),
 	reason: Type.Optional(Type.String({ description: "request_user: short instruction shown to user (login/CAPTCHA/2FA)" })),
 	html: Type.Optional(Type.String({ description: "open: inline HTML document" })),
 	htmlPath: Type.Optional(Type.String({ description: "open: local HTML file path" })),
 	script: Type.Optional(Type.String({ description: "eval: JS expression/body (awaits Promises; wakes immediately on navigation)" })),
-	ref: Type.Optional(Type.String({ description: "click/type/select/press_key/scroll: element ref from snapshot (e.g. 'e5')" })),
+	ref: Type.Optional(Type.String({ description: "click/hover/check/uncheck/type/select/press_key/scroll: element ref from snapshot (e.g. 'e5')" })),
 	selector: Type.Optional(Type.String({ description: "CSS selector (auto-searches same-origin iframes; supports '>>>' for Shadow/iframe)" })),
-	text: Type.Optional(Type.String({ description: "type: input text; select: visible option label" })),
+	text: Type.Optional(Type.String({ description: "type: input text (supports inputs & contenteditable editors); select: visible label" })),
 	value: Type.Optional(Type.String({ description: "select: option value" })),
 	label: Type.Optional(Type.String({ description: "select: visible option label" })),
 	key: Type.Optional(Type.String({ description: "press_key: key name (Enter, Escape, Tab, ArrowDown, Backspace, Space)" })),
 	submit: Type.Optional(Type.Boolean({ description: "type: press Enter / submit form after typing" })),
+	doubleClick: Type.Optional(Type.Boolean({ description: "click: dispatch double-click" })),
+	force: Type.Optional(Type.Boolean({ description: "click: bypass occlusion hit-test guard" })),
 	x: Type.Optional(Type.Number({ description: "click/scroll: X coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
 	y: Type.Optional(Type.Number({ description: "click/scroll: Y coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
 	coordSpace: Type.Optional(
@@ -352,12 +357,15 @@ const WebBrowserParams = Type.Object({
 		}),
 	),
 	nativeTouch: Type.Optional(Type.Boolean({ description: "click: dispatch real Android touch (auto-used for cross-origin iframes)" })),
-	deltaX: Type.Optional(Type.Number({ description: "scroll: relative horizontal px" })),
-	deltaY: Type.Optional(Type.Number({ description: "scroll: relative vertical px" })),
+	deltaX: Type.Optional(Type.Number({ description: "scroll: relative horizontal px (scrolls inner container if ref/selector given)" })),
+	deltaY: Type.Optional(Type.Number({ description: "scroll: relative vertical px (scrolls inner container if ref/selector given)" })),
 	position: Type.Optional(StringEnum(["top", "bottom"] as const, { description: "scroll: jump to top or bottom" })),
 	waitForSelector: Type.Optional(Type.String({ description: "open/wait: wait until CSS selector appears (pierces same-origin iframes)" })),
+	waitForSelectorGone: Type.Optional(Type.String({ description: "wait: wait until CSS selector disappears or hides" })),
 	waitForText: Type.Optional(Type.String({ description: "wait: wait until page or iframe text contains string" })),
+	waitForTextGone: Type.Optional(Type.String({ description: "wait: wait until text disappears from page" })),
 	waitForUrl: Type.Optional(Type.String({ description: "wait: wait until URL contains string" })),
+	networkIdleMs: Type.Optional(Type.Number({ description: "wait: wait until loaded and network quiet for N ms" })),
 	waitMs: Type.Optional(Type.Number({ description: "Extra settle delay ms after action" })),
 	timeoutMs: Type.Optional(Type.Number({ description: "Timeout ms (eval def 20000 max 60000; wait def 10000; request_user def 180000)" })),
 	width: Type.Optional(Type.Number({ description: "open: viewport width px (def 1280)" })),
@@ -368,10 +376,14 @@ const WebBrowserParams = Type.Object({
 	blockUrls: Type.Optional(Type.Array(Type.String(), { description: "open: URL substrings to block" })),
 	darkMode: Type.Optional(Type.Boolean({ description: "open: algorithmic dark mode" })),
 	initScript: Type.Optional(Type.String({ description: "open: JS injected at document_start" })),
-	annotate: Type.Optional(Type.Boolean({ description: "screenshot: overlay Set-of-Mark [e1] element badges" })),
-	viewportOnly: Type.Optional(Type.Boolean({ description: "snapshot: only list elements inside current viewport" })),
+	annotate: Type.Optional(Type.Boolean({ description: "screenshot: overlay Set-of-Mark [e1] element badges + return tree" })),
+	scope: Type.Optional(StringEnum(["auto", "all", "viewport"] as const, { description: "snapshot: auto (active modal if open, def), all (full page), or viewport" })),
+	query: Type.Optional(Type.String({ description: "snapshot: case-insensitive keyword filter on interactive elements" })),
+	diff: Type.Optional(Type.Boolean({ description: "snapshot: return only +/- tree changes since previous snapshot" })),
+	includeText: Type.Optional(Type.Boolean({ description: "snapshot: include visible text excerpt (def true; false when diff=true)" })),
+	viewportOnly: Type.Optional(Type.Boolean({ description: "snapshot: shorthand for scope='viewport'" })),
 	maxElements: Type.Optional(Type.Number({ description: "snapshot/annotate: max interactive elements (def 120)" })),
-	maxChars: Type.Optional(Type.Number({ description: "snapshot: max page text chars (def 8000)" })),
+	maxChars: Type.Optional(Type.Number({ description: "snapshot: max page text chars (def 4000)" })),
 	fullPage: Type.Optional(Type.Boolean({ description: "screenshot: capture stitched full-page image" })),
 	maxHeight: Type.Optional(Type.Number({ description: "screenshot(fullPage): max height px" })),
 	headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "open: extra HTTP request headers" })),
@@ -940,11 +952,11 @@ export default async function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "web_browser",
 		label: "Built-in Browser",
-		description: "Control the built-in Chromium browser (background headless + foreground takeover): open URLs, snapshot interactive refs (e1/e2... across main doc, Shadow DOM, and same-origin iframes), click/type/select/press_key/scroll/wait, navigate back/forward/reload, run JS, take screenshots (optional Set-of-Mark annotate=true or fullPage), export PDF, read network/cookies, hand off to user (request_user), and close.",
-		promptSnippet: "Control the built-in Chromium browser (open, iframe-aware ref snapshot, click/type/select/press_key/wait, Set-of-Mark screenshot, PDF, cookies/network, request_user)",
+		description: "Control the built-in Chromium browser (headless + floating live view): open URLs, inspect compact ARIA ref trees (e1/e2... across DOM, Shadow DOM, and same-origin iframes, auto-scoped to active modals) with optional diff/query, click/hover/check/uncheck/type/select/press_key/scroll/wait, navigate history, eval JS, capture full-viewport/SoM screenshots or PDF, inspect network/cookies, request_user for login/CAPTCHA, and close.",
+		promptSnippet: "Control built-in Chromium browser (open, compact ARIA ref snapshot/diff, click/hover/check/type/select/press_key/wait, full-viewport/SoM screenshot, PDF, cookies/network, request_user)",
 		promptGuidelines: [
-			"With web_browser, call action=\"snapshot\" after open/navigation to get compact refs (e1, e2...) across main DOM, Shadow DOM, and same-origin iframes, then target elements via ref in click/type/select/press_key; omit sessionId to use the active tab.",
-			"With web_browser, use screenshot(annotate=true, inlineImage=true) for visual grounding (or pass coordSpace=\"image\" when clicking screenshot pixel coords); call web_browser(action=\"request_user\", reason=...) immediately when login, 2FA, or CAPTCHA requires the user, and call action=\"close\" when done.",
+			"With web_browser, call action=\"snapshot\" after open/navigation for compact ARIA refs (e1, e2...; auto-scopes to active modals, pass scope=\"all\" for full page, query=... to filter, or diff=true to verify changes), then target elements via ref in click/hover/check/uncheck/type/select/press_key; omit sessionId for active tab.",
+			"With web_browser, inspect action feedback (urlChanged, modalActive, occludedBy, stale_ref) and re-snapshot before retrying; use screenshot(annotate=true, inlineImage=true) for visual/canvas grounding, call action=\"request_user\" immediately for login/2FA/CAPTCHA, and action=\"close\" when done.",
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -956,9 +968,16 @@ export default async function (pi: ExtensionAPI) {
 		prepareArguments(raw) {
 			if (!raw || typeof raw !== "object") return raw as Static<typeof WebBrowserParams>;
 			const obj = normalizePathFields(raw as Record<string, unknown>, ["outputPath", "htmlPath", "url"]);
+			if (obj.action === "dblclick" || obj.action === "double_click") {
+				obj.action = "click";
+				obj.doubleClick = true;
+			}
 			const aliasMap: Record<string, string> = {
 				goto: "open",
 				navigate: "open",
+				snap: "snapshot",
+				find: "snapshot",
+				mouse_over: "hover",
 				fill: "type",
 				input: "type",
 				press: "press_key",
@@ -983,7 +1002,20 @@ export default async function (pi: ExtensionAPI) {
 				? (args?.reason ?? args?.url ?? "")
 				: action === "press_key"
 					? (args?.key ?? "")
-					: (args?.url ?? args?.ref ?? args?.selector ?? args?.waitForText ?? args?.waitForSelector ?? args?.sessionId ?? "");
+					: (
+						args?.query ??
+						args?.url ??
+						args?.ref ??
+						args?.selector ??
+						args?.waitForText ??
+						args?.waitForTextGone ??
+						args?.waitForSelector ??
+						args?.waitForSelectorGone ??
+						(args?.diff === true ? "[diff]" : undefined) ??
+						(typeof args?.networkIdleMs === "number" ? `idle ${args.networkIdleMs}ms` : undefined) ??
+						args?.sessionId ??
+						""
+					);
 			return textComponent([`${theme.bold("web_browser")} ${theme.fg("accent", action)}${headedTag}${target ? ` ${theme.fg("muted", String(target).slice(0, 64))}` : ""}`]);
 		},
 		renderResult(result, opts, theme) {
@@ -999,10 +1031,17 @@ export default async function (pi: ExtensionAPI) {
 				summary = `${status}${theme.fg("muted", dest)}`;
 			} else if (d.path) {
 				const som = d.annotated === true ? "[SoM] " : "";
-				summary = theme.fg("success", `${som}${d.path} ${formatBytesShort(d.bytes)}`.trim());
-			} else if (Array.isArray(d.elements)) {
-				const titlePart = d.title ? ` · ${String(d.title).slice(0, 48)}` : "";
-				summary = theme.fg("muted", `${d.elements.length} element(s)${titlePart}`);
+				const dims = typeof d.width === "number" && typeof d.height === "number" ? ` ${d.width}×${d.height}` : "";
+				summary = theme.fg("success", `${som}${d.path}${dims} ${formatBytesShort(d.bytes)}`.trim());
+			} else if (typeof d.changed === "boolean" && typeof d.addedCount === "number") {
+				const delta = d.changed ? `+${d.addedCount}/-${d.removedCount ?? 0}` : "no changes";
+				const modalTag = d.modalActive === true ? " [modal]" : "";
+				summary = theme.fg("muted", `diff ${delta}${modalTag}`);
+			} else if (typeof d.elementCount === "number" || Array.isArray(d.elements)) {
+				const count = typeof d.elementCount === "number" ? d.elementCount : (d.elements as unknown[]).length;
+				const modalTag = d.modalActive === true ? " [modal]" : "";
+				const titlePart = d.title ? ` · ${String(d.title).slice(0, 44)}` : "";
+				summary = theme.fg("muted", `${count} element(s)${modalTag}${titlePart}`);
 			} else if (Array.isArray(d.sessions)) {
 				summary = theme.fg("muted", `${d.sessions.length} active tab(s)`);
 			} else if (typeof d.count === "number" && Array.isArray(d.requests)) {
@@ -1021,6 +1060,9 @@ export default async function (pi: ExtensionAPI) {
 				open: "/app/browser/open",
 				snapshot: "/app/browser/snapshot",
 				click: "/app/browser/click",
+				hover: "/app/browser/hover",
+				check: "/app/browser/check",
+				uncheck: "/app/browser/uncheck",
 				type: "/app/browser/type",
 				select: "/app/browser/select",
 				press_key: "/app/browser/press_key",

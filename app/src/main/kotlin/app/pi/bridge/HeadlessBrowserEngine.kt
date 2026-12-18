@@ -58,6 +58,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import android.widget.FrameLayout
+import android.widget.ImageView
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -101,6 +102,7 @@ object HeadlessBrowserEngine {
     @Volatile private var restoreFloatingOnChatReturn: Boolean = false
     @Volatile private var userTakeover: Boolean = false
     @Volatile private var agentActionLabel: String? = null
+    @Volatile private var lastAgentActionMs: Long = 0L
     @Volatile private var pendingUserRequestHolder: PendingUserRequestHolder? = null
     @Volatile private var chatForeground: Boolean = true
     @Volatile private var currentDisplayMode: BrowserDisplayMode = BrowserDisplayMode.Background
@@ -253,6 +255,8 @@ object HeadlessBrowserEngine {
         @Volatile var lastScreenshotHeight: Int = 0,
         @Volatile var lastViewportWidth: Int = 0,
         @Volatile var lastViewportHeight: Int = 0,
+        @Volatile var lastSnapshotTree: String? = null,
+        @Volatile var lastNetworkEventMs: Long = System.currentTimeMillis(),
         @Volatile var destroyed: Boolean = false,
         @Volatile var renderProcessGone: Boolean = false,
     ) {
@@ -453,30 +457,48 @@ object HeadlessBrowserEngine {
     }
 
     /**
-     * Produces a compact, token-efficient interactive snapshot of the live page (including open
-     * Shadow DOM): assigns sequential refs (`e1`, `e2`, ...) to interactive elements for reliable
-     * `click`/`type`/`select`/`press_key` targeting, alongside clean readable text, console errors,
-     * auto-handled dialogs, and lightweight login/CAPTCHA hints.
+     * Produces a compact, token-efficient ARIA + interactive snapshot of the live page (deep DOM,
+     * open Shadow DOM + `<slot>`, and same-origin iframes) with automatic topmost modal/dialog
+     * scoping, full ARIA state flags, keyword filtering (`query`), and optional diff mode (`diff`).
      */
     fun snapshot(spec: JSONObject): JSONObject {
         val session = requireSession(spec.optString("sessionId"))
-        val maxElements = spec.optInt("maxElements", 120).coerceIn(10, 400)
-        val maxChars = spec.optInt("maxChars", 8_000).coerceIn(500, 40_000)
+        val maxElements = spec.optInt("maxElements", 150).coerceIn(10, 400)
+        val maxChars = spec.optInt("maxChars", 4_000).coerceIn(400, 40_000)
         val viewportOnly = spec.optBoolean("viewportOnly", false)
+        val scope = normalizeSnapshotScope(spec.optString("scope").takeIf { it.isNotBlank() }, viewportOnly)
         val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+        val query = spec.optString("query").trim().takeIf { it.isNotEmpty() }
+        val diff = spec.optBoolean("diff", false)
+        val includeText = spec.optBoolean("includeText", !diff)
+        val includeJsonElements = spec.optString("format").trim().equals("json", ignoreCase = true)
         return withSessionLock(session, actionLabel = "正在分析页面结构…") {
             val res = runInteractiveSnapshot(
                 session = session,
                 maxElements = maxElements,
-                maxChars = maxChars,
-                viewportOnly = viewportOnly,
+                maxChars = if (includeText) maxChars else 0,
+                scope = scope,
                 selector = selector,
+                query = query,
                 drawSomBadges = false,
+                includeElementsJson = includeJsonElements,
             )
             val liveUrl = res.optString("url")
             val liveTitle = res.optString("title")
             if (liveUrl.isNotEmpty()) session.currentUrl = liveUrl
             if (liveTitle.isNotEmpty()) session.title = liveTitle
+            val currentTree = res.optString("tree", "")
+            if (diff) {
+                val diffRes = computeBrowserSnapshotDiff(session.lastSnapshotTree, currentTree)
+                res.put("diff", diffRes.diffText)
+                res.put("changed", diffRes.changed)
+                res.put("addedCount", diffRes.addedCount)
+                res.put("removedCount", diffRes.removedCount)
+                res.remove("tree")
+            }
+            if (query == null) {
+                session.lastSnapshotTree = currentTree
+            }
             session.touch()
             publishUiState()
             res.apply {
@@ -490,6 +512,61 @@ object HeadlessBrowserEngine {
         }
     }
 
+    private fun readPostActionMeta(session: BrowserSession): JSONObject = parseJson(
+        evalJsSync(
+            session,
+            """
+            (() => {
+              let modal = false;
+              try {
+                const cands = document.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
+                for (let i = 0; i < cands.length; i++) {
+                  const el = cands[i];
+                  const r = el.getBoundingClientRect();
+                  const cs = getComputedStyle(el);
+                  if (r.width >= 60 && r.height >= 40 && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05) {
+                    modal = true;
+                    break;
+                  }
+                }
+              } catch (_) {}
+              return JSON.stringify({ url: location.href, title: document.title || '', modalActive: modal });
+            })()
+            """.trimIndent(),
+            3_000L,
+        ),
+    )
+
+    private fun attachPostActionFeedback(
+        session: BrowserSession,
+        res: JSONObject,
+        beforeUrl: String,
+        beforeTitle: String,
+        beforeDialogCount: Int,
+        succeeded: Boolean,
+    ): JSONObject {
+        val meta = readPostActionMeta(session)
+        val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
+        val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
+        if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
+        if (finalTitle.isNotEmpty()) session.title = finalTitle
+        session.touch()
+        publishUiState()
+        if (!succeeded) res.put("ok", false)
+        res.put("sessionId", session.id)
+        res.put("url", finalUrl)
+        res.put("title", finalTitle)
+        if (beforeUrl.isNotEmpty() && finalUrl != beforeUrl) res.put("urlChanged", true)
+        if (beforeTitle.isNotEmpty() && finalTitle != beforeTitle) res.put("titleChanged", true)
+        if (meta.optBoolean("modalActive", false)) res.put("modalActive", true)
+        val newDialogs = synchronized(session.dialogLog) {
+            val list = session.dialogLog.toList()
+            if (list.size > beforeDialogCount) JSONArray(list.subList(beforeDialogCount, list.size)) else null
+        }
+        if (newDialogs != null && newDialogs.length() > 0) res.put("newDialogs", newDialogs)
+        return res
+    }
+
     fun click(spec: JSONObject): JSONObject {
         val session = requireSession(spec.optString("sessionId"))
         val ref = normalizeBrowserRef(spec.optString("ref"))
@@ -498,23 +575,105 @@ object HeadlessBrowserEngine {
         if (ref == null && selector == null && !hasCoords) {
             throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "click 需要提供 ref、selector 或 (x, y) 坐标。"))
         }
-        val waitMs = spec.optLong("waitMs", 250L).coerceIn(0L, 30_000L)
+        val waitMs = spec.optLong("waitMs", 220L).coerceIn(0L, 30_000L)
         val nativeTouch = spec.optBoolean("nativeTouch", false)
+        val doubleClick = spec.optBoolean("doubleClick", false)
+        val force = spec.optBoolean("force", false)
         val coordSpace = spec.optString("coordSpace").trim().takeIf { it.isNotEmpty() }
 
         return withSessionLock(session, actionLabel = "正在点击页面元素…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res: JSONObject = if (ref != null || selector != null) {
                 val script = """
                     (() => {
                       ${buildTargetResolveJs(ref, selector)}
-                      if (!el) return JSON.stringify({ clicked: false, reason: ${JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")} });
-                      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                      if (!el) return JSON.stringify({ clicked: false, reason: __resolveReason, hint: __resolveHint });
+                      const elDoc = el.ownerDocument || document;
+                      const elWin = elDoc.defaultView || window;
+                      const forceClick = ${if (force) "true" else "false"};
+                      const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                      if (isDisabled && !forceClick) {
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_disabled',
+                          tagName: el.tagName || '',
+                          hint: 'Target element is disabled. Fill required fields or enable it first, or pass force=true.'
+                        });
+                      }
+                      if (typeof el.scrollIntoView === 'function') {
+                        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      }
                       const rect = el.getBoundingClientRect();
-                      const cx = rect.left + rect.width / 2;
-                      const cy = rect.top + rect.height / 2;
-                      const topCx = __ox + cx;
-                      const topCy = __oy + cy;
+                      const cs = elWin.getComputedStyle(el);
+                      if ((!rect || rect.width < 1 || rect.height < 1 || cs.display === 'none' || cs.visibility === 'hidden') && !forceClick) {
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_hidden_or_zero_size',
+                          tagName: el.tagName || '',
+                          hint: 'Target element is hidden or has zero size. Call snapshot() to inspect visible controls.'
+                        });
+                      }
+                      const samplePoints = [
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.25, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.75, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.25],
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.75]
+                      ];
+                      const relatesTo = (hit, target) => {
+                        if (!hit) return false;
+                        if (hit === target) return true;
+                        if (target.contains && target.contains(hit)) return true;
+                        if (hit.contains && hit.contains(target)) return true;
+                        const lbl = hit.closest ? hit.closest('label') : null;
+                        if (lbl && lbl.control === target) return true;
+                        return false;
+                      };
+                      let hitX = samplePoints[0][0];
+                      let hitY = samplePoints[0][1];
+                      let unobstructed = forceClick;
+                      let topBlocker = null;
+                      if (!forceClick && typeof elDoc.elementFromPoint === 'function') {
+                        for (let i = 0; i < samplePoints.length; i++) {
+                          const px = samplePoints[i][0];
+                          const py = samplePoints[i][1];
+                          if (px < 0 || py < 0 || px > (elWin.innerWidth || 1280) || py > (elWin.innerHeight || 800)) continue;
+                          let hit = elDoc.elementFromPoint(px, py);
+                          while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+                            const inner = hit.shadowRoot.elementFromPoint(px, py);
+                            if (!inner || inner === hit) break;
+                            hit = inner;
+                          }
+                          if (relatesTo(hit, el)) {
+                            hitX = px;
+                            hitY = py;
+                            unobstructed = true;
+                            break;
+                          }
+                          if (!topBlocker && hit) topBlocker = hit;
+                        }
+                      } else {
+                        unobstructed = true;
+                      }
+                      if (!unobstructed && topBlocker) {
+                        const bTag = (topBlocker.tagName || '').toLowerCase();
+                        const bId = topBlocker.id ? ('#' + topBlocker.id) : '';
+                        const bCls = typeof topBlocker.className === 'string' && topBlocker.className.trim()
+                          ? ('.' + topBlocker.className.trim().split(/\s+/).slice(0, 2).join('.'))
+                          : '';
+                        const bTxt = (topBlocker.innerText || topBlocker.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_occluded',
+                          occludedBy: '<' + bTag + bId + bCls + '>' + (bTxt ? (' "' + bTxt + '"') : ''),
+                          tagName: el.tagName || '',
+                          hint: 'Target is covered by another element (modal, cookie banner, dropdown, or sticky header). Call snapshot() to interact with the topmost overlay first, or pass force=true.'
+                        });
+                      }
+                      const topCx = __ox + hitX;
+                      const topCy = __oy + hitY;
                       const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
                       const vh = window.innerHeight || document.documentElement.clientHeight || 800;
                       if (${if (nativeTouch) "true" else "false"}) {
@@ -524,26 +683,46 @@ object HeadlessBrowserEngine {
                           topY: topCy,
                           vw,
                           vh,
+                          rebound: __rebound,
                           tagName: el.tagName || '',
                           frame: __frame || '',
-                          text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').trim().slice(0, 120)
+                          text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
                         });
                       }
-                      if (typeof el.focus === 'function') el.focus();
+                      const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
                       const MouseEvt = elWin.MouseEvent || MouseEvent;
-                      for (const evType of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-                        el.dispatchEvent(new MouseEvt(evType, { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
-                      }
-                      if (typeof el.click === 'function') {
-                        el.click();
-                      } else {
-                        el.dispatchEvent(new MouseEvt('click', { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
+                      const fireSingle = (detailCount) => {
+                        const baseInit = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, buttons: 1, detail: detailCount };
+                        el.dispatchEvent(new PtrEvt('pointerover', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseover', baseInit));
+                        el.dispatchEvent(new PtrEvt('pointerenter', { ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseenter', { ...baseInit, bubbles: false }));
+                        el.dispatchEvent(new MouseEvt('mousemove', baseInit));
+                        el.dispatchEvent(new PtrEvt('pointerdown', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mousedown', baseInit));
+                        if (typeof el.focus === 'function') {
+                          try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+                        }
+                        el.dispatchEvent(new PtrEvt('pointerup', { ...baseInit, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseup', { ...baseInit, buttons: 0 }));
+                        if (detailCount === 1 && typeof el.click === 'function') {
+                          el.click();
+                        } else {
+                          el.dispatchEvent(new MouseEvt('click', { ...baseInit, buttons: 0 }));
+                        }
+                      };
+                      fireSingle(1);
+                      if (${if (doubleClick) "true" else "false"}) {
+                        fireSingle(2);
+                        el.dispatchEvent(new MouseEvt('dblclick', { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, detail: 2 }));
                       }
                       return JSON.stringify({
                         clicked: true,
+                        doubleClick: ${if (doubleClick) "true" else "false"},
+                        rebound: __rebound,
                         tagName: el.tagName || '',
                         frame: __frame || '',
-                        text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').trim().slice(0, 120)
+                        text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
                       });
                     })()
                 """.trimIndent()
@@ -552,6 +731,10 @@ object HeadlessBrowserEngine {
                     val vw = raw.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
                     val vh = raw.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
                     dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh)
+                    if (doubleClick) {
+                        Thread.sleep(60L)
+                        dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh)
+                    }
                     raw.remove("needNativeTouch")
                     raw.put("clicked", true).put("nativeTouch", true)
                 } else {
@@ -580,6 +763,10 @@ object HeadlessBrowserEngine {
                 )
                 if (nativeTouch) {
                     dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble())
+                    if (doubleClick) {
+                        Thread.sleep(60L)
+                        dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble())
+                    }
                     JSONObject().put("clicked", true).put("nativeTouch", true).put("x", vx).put("y", vy)
                 } else {
                     val pointScript = """
@@ -621,15 +808,25 @@ object HeadlessBrowserEngine {
                             return JSON.stringify({ needNativeTouch: true, crossOriginIframe: true, tagName: 'IFRAME' });
                           }
                           if (!el) return JSON.stringify({ clicked: false, reason: 'no_element_at_point' });
-                          if (typeof el.focus === 'function') el.focus();
+                          const PtrEvt = win.PointerEvent || win.MouseEvent || MouseEvent;
                           const MouseEvt = win.MouseEvent || MouseEvent;
-                          for (const evType of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-                            el.dispatchEvent(new MouseEvt(evType, { bubbles: true, cancelable: true, view: win, clientX: lx, clientY: ly }));
+                          const init = { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly, button: 0, buttons: 1, detail: 1 };
+                          el.dispatchEvent(new PtrEvt('pointerover', { ...init, pointerId: 1, pointerType: 'mouse' }));
+                          el.dispatchEvent(new MouseEvt('mouseover', init));
+                          el.dispatchEvent(new PtrEvt('pointerdown', { ...init, pointerId: 1, pointerType: 'mouse' }));
+                          el.dispatchEvent(new MouseEvt('mousedown', init));
+                          if (typeof el.focus === 'function') {
+                            try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
                           }
+                          el.dispatchEvent(new PtrEvt('pointerup', { ...init, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
+                          el.dispatchEvent(new MouseEvt('mouseup', { ...init, buttons: 0 }));
                           if (typeof el.click === 'function') {
                             el.click();
                           } else {
-                            el.dispatchEvent(new MouseEvt('click', { bubbles: true, cancelable: true, view: win, clientX: lx, clientY: ly }));
+                            el.dispatchEvent(new MouseEvt('click', { ...init, buttons: 0 }));
+                          }
+                          if (${if (doubleClick) "true" else "false"}) {
+                            el.dispatchEvent(new MouseEvt('dblclick', { ...init, buttons: 0, detail: 2 }));
                           }
                           return JSON.stringify({
                             clicked: true,
@@ -637,7 +834,7 @@ object HeadlessBrowserEngine {
                             frame: frameLabel,
                             x: Math.round($vx),
                             y: Math.round($vy),
-                            text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').trim().slice(0, 120)
+                            text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
                           });
                         })()
                     """.trimIndent()
@@ -652,17 +849,124 @@ object HeadlessBrowserEngine {
                 }
             }
             if (waitMs > 0L) Thread.sleep(waitMs)
-            val meta = parseJson(evalJsSync(session, "JSON.stringify({ url: location.href, title: document.title || '' })", 3_000L))
-            val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
-            val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
-            if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
-            if (finalTitle.isNotEmpty()) session.title = finalTitle
-            session.touch()
-            publishUiState()
-            if (!res.optBoolean("clicked", false)) {
-                res.put("ok", false)
-            }
-            res.put("sessionId", session.id).put("url", finalUrl).put("title", finalTitle)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("clicked", false))
+        }
+    }
+
+    /**
+     * Dispatches realistic hover pointer/mouse events (`pointerover`/`pointerenter`/`mouseover`/
+     * `mouseenter`/`mousemove`) on a target element to reveal dropdown menus, tooltips, or
+     * hover-only action buttons.
+     */
+    fun hover(spec: JSONObject): JSONObject {
+        val session = requireSession(spec.optString("sessionId"))
+        val ref = normalizeBrowserRef(spec.optString("ref"))
+        val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+        if (ref == null && selector == null) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "hover 需要提供 ref 或 selector 参数。"))
+        }
+        val waitMs = spec.optLong("waitMs", 180L).coerceIn(0L, 15_000L)
+        val script = """
+            (() => {
+              ${buildTargetResolveJs(ref, selector)}
+              if (!el) return JSON.stringify({ hovered: false, reason: __resolveReason, hint: __resolveHint });
+              if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+              const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              const r = el.getBoundingClientRect();
+              const cx = r.left + r.width * 0.5;
+              const cy = r.top + r.height * 0.5;
+              const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
+              const MouseEvt = elWin.MouseEvent || MouseEvent;
+              const init = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: cx, clientY: cy };
+              el.dispatchEvent(new PtrEvt('pointerover', { ...init, pointerId: 1, pointerType: 'mouse' }));
+              el.dispatchEvent(new MouseEvt('mouseover', init));
+              el.dispatchEvent(new PtrEvt('pointerenter', { ...init, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
+              el.dispatchEvent(new MouseEvt('mouseenter', { ...init, bubbles: false }));
+              el.dispatchEvent(new MouseEvt('mousemove', init));
+              return JSON.stringify({
+                hovered: true,
+                rebound: __rebound,
+                tagName: el.tagName || '',
+                frame: __frame || '',
+                text: (el.innerText || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+              });
+            })()
+        """.trimIndent()
+        return withSessionLock(session, actionLabel = "正在悬停元素…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+            val res = parseJson(evalJsSync(session, script, 5_000L))
+            if (waitMs > 0L) Thread.sleep(waitMs)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("hovered", false))
+        }
+    }
+
+    /**
+     * Idempotent checkbox / switch / radio setter (`check` or `uncheck`): inspects live state first
+     * and only clicks if the current state differs from [wantChecked], preventing accidental
+     * double-toggles.
+     */
+    fun checkUncheck(spec: JSONObject, wantChecked: Boolean): JSONObject {
+        val session = requireSession(spec.optString("sessionId"))
+        val ref = normalizeBrowserRef(spec.optString("ref"))
+        val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+        if (ref == null && selector == null) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "${if (wantChecked) "check" else "uncheck"} 需要提供 ref 或 selector 参数。"))
+        }
+        val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 15_000L)
+        val wantJs = if (wantChecked) "true" else "false"
+        val script = """
+            (() => {
+              ${buildTargetResolveJs(ref, selector)}
+              if (!el) return JSON.stringify({ ok: false, reason: __resolveReason, hint: __resolveHint });
+              if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') {
+                return JSON.stringify({ ok: false, reason: 'element_disabled', tagName: el.tagName || '' });
+              }
+              const tag = (el.tagName || '').toLowerCase();
+              const inputType = (el.type || '').toLowerCase();
+              const role = (el.getAttribute('role') || '').toLowerCase();
+              const readState = () => {
+                if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) return Boolean(el.checked);
+                if (role === 'checkbox' || role === 'switch' || role === 'radio' || el.hasAttribute('aria-checked')) {
+                  return el.getAttribute('aria-checked') === 'true';
+                }
+                return null;
+              };
+              const before = readState();
+              if (before === null) {
+                return JSON.stringify({ ok: false, reason: 'not_checkable', tagName: el.tagName || '', role });
+              }
+              const want = $wantJs;
+              if (before === want) {
+                return JSON.stringify({ ok: true, checked: before, changed: false, rebound: __rebound, frame: __frame || '' });
+              }
+              if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+              const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              const Evt = elWin.Event || Event;
+              if (typeof el.click === 'function') el.click();
+              let after = readState();
+              if (after !== want && tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
+                const InputCtor = elWin.HTMLInputElement || HTMLInputElement;
+                const setter = Object.getOwnPropertyDescriptor(InputCtor.prototype, 'checked')?.set;
+                if (setter) setter.call(el, want); else el.checked = want;
+                el.dispatchEvent(new Evt('input', { bubbles: true }));
+                el.dispatchEvent(new Evt('change', { bubbles: true }));
+                after = readState();
+              }
+              return JSON.stringify({ ok: after === want, checked: after, changed: before !== after, rebound: __rebound, frame: __frame || '' });
+            })()
+        """.trimIndent()
+        return withSessionLock(session, actionLabel = if (wantChecked) "正在勾选选项…" else "正在取消勾选…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+            val res = parseJson(evalJsSync(session, script, 5_000L))
+            if (waitMs > 0L) Thread.sleep(waitMs)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("ok", false))
         }
     }
 
@@ -681,51 +985,107 @@ object HeadlessBrowserEngine {
         val script = """
             (() => {
               ${buildTargetResolveJs(ref, selector)}
-              if (!el) return JSON.stringify({ typed: false, reason: ${JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")} });
-              el.scrollIntoView({ behavior: 'instant', block: 'center' });
-              if (typeof el.focus === 'function') el.focus();
-              const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-              const nextVal = ${if (clear) qText else "((el.value || el.textContent || '') + $qText)"};
-              const TextAreaCtor = elWin.HTMLTextAreaElement || HTMLTextAreaElement;
-              const InputCtor = elWin.HTMLInputElement || HTMLInputElement;
-              const proto = el instanceof TextAreaCtor
-                ? TextAreaCtor.prototype
-                : (el instanceof InputCtor ? InputCtor.prototype : null);
-              const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
-              if (setter) {
-                setter.call(el, nextVal);
-              } else if ('value' in el) {
-                el.value = nextVal;
-              } else if (el.isContentEditable) {
-                el.textContent = nextVal;
+              if (!el) return JSON.stringify({ typed: false, reason: __resolveReason, hint: __resolveHint });
+              if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') {
+                return JSON.stringify({ typed: false, reason: 'element_disabled', tagName: el.tagName || '' });
               }
+              if (Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true') {
+                return JSON.stringify({ typed: false, reason: 'element_readonly', tagName: el.tagName || '' });
+              }
+              if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+              const elDoc = el.ownerDocument || document;
+              const elWin = elDoc.defaultView || window;
+              const MouseEvt = elWin.MouseEvent || MouseEvent;
+              const r = el.getBoundingClientRect();
+              const cx = r.left + r.width * 0.5;
+              const cy = r.top + r.height * 0.5;
+              el.dispatchEvent(new MouseEvt('mousedown', { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
+              if (typeof el.focus === 'function') {
+                try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+              }
+              el.dispatchEvent(new MouseEvt('mouseup', { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
               const Evt = elWin.Event || Event;
+              const InputEvt = elWin.InputEvent || Evt;
               const KbdEvt = elWin.KeyboardEvent || KeyboardEvent;
-              el.dispatchEvent(new Evt('input', { bubbles: true }));
-              el.dispatchEvent(new Evt('change', { bubbles: true }));
-              if (${if (submit) "true" else "false"}) {
-                el.dispatchEvent(new KbdEvt('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-                el.dispatchEvent(new KbdEvt('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-                else if (el.form && typeof el.form.submit === 'function') el.form.submit();
+              const isPassword = (el.type || '').toLowerCase() === 'password';
+              let actualVal = '';
+
+              if (el.isContentEditable) {
+                const sel = elWin.getSelection ? elWin.getSelection() : null;
+                if (sel && elDoc.createRange) {
+                  const range = elDoc.createRange();
+                  range.selectNodeContents(el);
+                  if (!${if (clear) "true" else "false"}) range.collapse(false);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                }
+                let inserted = false;
+                try {
+                  if (${if (clear) "true" else "false"} && $qText.length === 0) {
+                    inserted = Boolean(elDoc.execCommand('delete', false));
+                  } else {
+                    inserted = Boolean(elDoc.execCommand('insertText', false, $qText));
+                  }
+                } catch (_) {}
+                if (!inserted) {
+                  const nextText = ${if (clear) qText else "((el.innerText || el.textContent || '') + $qText)"};
+                  el.textContent = nextText;
+                  el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: $qText }));
+                }
+                actualVal = (el.innerText || el.textContent || '');
+              } else {
+                const nextVal = ${if (clear) qText else "((el.value || '') + $qText)"};
+                const TextAreaCtor = elWin.HTMLTextAreaElement || HTMLTextAreaElement;
+                const InputCtor = elWin.HTMLInputElement || HTMLInputElement;
+                const proto = el instanceof TextAreaCtor
+                  ? TextAreaCtor.prototype
+                  : (el instanceof InputCtor ? InputCtor.prototype : null);
+                const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+                try {
+                  el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: $qText }));
+                } catch (_) {}
+                if (setter) {
+                  setter.call(el, nextVal);
+                } else if ('value' in el) {
+                  el.value = nextVal;
+                }
+                try {
+                  el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: $qText }));
+                } catch (_) {
+                  el.dispatchEvent(new Evt('input', { bubbles: true }));
+                }
+                el.dispatchEvent(new Evt('change', { bubbles: true }));
+                actualVal = typeof el.value === 'string' ? el.value : '';
               }
-              return JSON.stringify({ typed: true, frame: __frame || '', valueLength: String(nextVal).length });
+
+              if (${if (submit) "true" else "false"}) {
+                const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                const notCanceled = el.dispatchEvent(new KbdEvt('keydown', enterInit));
+                el.dispatchEvent(new KbdEvt('keypress', enterInit));
+                el.dispatchEvent(new KbdEvt('keyup', enterInit));
+                if (notCanceled && el.form) {
+                  if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+                  else if (typeof el.form.submit === 'function') el.form.submit();
+                }
+              }
+              const out = {
+                typed: true,
+                rebound: __rebound,
+                frame: __frame || '',
+                valueLength: actualVal.length
+              };
+              if (!isPassword) out.value = actualVal.slice(0, 120);
+              return JSON.stringify(out);
             })()
         """.trimIndent()
         return withSessionLock(session, actionLabel = "正在输入内容…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
             if (waitMs > 0L) Thread.sleep(waitMs)
-            val meta = parseJson(evalJsSync(session, "JSON.stringify({ url: location.href, title: document.title || '' })", 3_000L))
-            val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
-            val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
-            if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
-            if (finalTitle.isNotEmpty()) session.title = finalTitle
-            session.touch()
-            publishUiState()
-            if (!res.optBoolean("typed", false)) {
-                res.put("ok", false)
-            }
-            res.put("sessionId", session.id).put("url", finalUrl).put("title", finalTitle)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("typed", false))
         }
     }
 
@@ -747,9 +1107,17 @@ object HeadlessBrowserEngine {
         val script = """
             (() => {
               ${buildTargetResolveJs(ref, selector)}
-              if (!el) return JSON.stringify({ selected: false, reason: ${JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")} });
-              if (el.tagName !== 'SELECT') return JSON.stringify({ selected: false, reason: 'not_a_select_element', tagName: el.tagName || '' });
-              el.scrollIntoView({ behavior: 'instant', block: 'center' });
+              if (!el) return JSON.stringify({ selected: false, reason: __resolveReason, hint: __resolveHint });
+              if (el.tagName !== 'SELECT') {
+                return JSON.stringify({
+                  selected: false,
+                  reason: 'not_a_select_element',
+                  tagName: el.tagName || '',
+                  hint: 'This is a custom dropdown rather than a native <select>. Click it to open options, then call snapshot(diff=true) and click the desired option ref.'
+                });
+              }
+              if (el.disabled) return JSON.stringify({ selected: false, reason: 'element_disabled' });
+              el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
               const wantVal = $qVal;
               const wantLabel = $qLabel;
               const opts = Array.from(el.options || []);
@@ -770,22 +1138,23 @@ object HeadlessBrowserEngine {
               }
               const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
               const Evt = elWin.Event || Event;
-              el.value = match.value;
+              const SelectCtor = elWin.HTMLSelectElement || HTMLSelectElement;
+              const setter = Object.getOwnPropertyDescriptor(SelectCtor.prototype, 'value')?.set;
+              if (setter) setter.call(el, match.value); else el.value = match.value;
               match.selected = true;
               el.dispatchEvent(new Evt('input', { bubbles: true }));
               el.dispatchEvent(new Evt('change', { bubbles: true }));
-              return JSON.stringify({ selected: true, frame: __frame || '', value: match.value, label: (match.text || '').trim() });
+              return JSON.stringify({ selected: true, rebound: __rebound, frame: __frame || '', value: match.value, label: (match.text || '').trim() });
             })()
         """.trimIndent()
         return withSessionLock(session, actionLabel = "正在选择下拉项…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
             if (waitMs > 0L) Thread.sleep(waitMs)
-            val finalUrl = (decodeJsValue(evalJsSync(session, "location.href", 3_000L)) as? String)
-                ?.takeIf { it.isNotEmpty() } ?: session.currentUrl
-            if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
-            session.touch()
-            if (!res.optBoolean("selected", false)) res.put("ok", false)
-            res.put("sessionId", session.id).put("url", finalUrl)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("selected", false))
         }
     }
 
@@ -802,8 +1171,10 @@ object HeadlessBrowserEngine {
         val targetBlock = if (ref != null || selector != null) {
             """
                 ${buildTargetResolveJs(ref, selector)}
-                if (!el) return JSON.stringify({ pressed: false, reason: ${JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")} });
-                if (typeof el.focus === 'function') el.focus();
+                if (!el) return JSON.stringify({ pressed: false, reason: __resolveReason, hint: __resolveHint });
+                if (typeof el.focus === 'function') {
+                  try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+                }
             """.trimIndent()
         } else {
             """
@@ -827,6 +1198,7 @@ object HeadlessBrowserEngine {
                 Escape: { code: 'Escape', keyCode: 27 },
                 Tab: { code: 'Tab', keyCode: 9 },
                 Backspace: { code: 'Backspace', keyCode: 8 },
+                Delete: { code: 'Delete', keyCode: 46 },
                 Space: { code: 'Space', keyCode: 32 },
                 ' ': { code: 'Space', keyCode: 32 },
                 ArrowDown: { code: 'ArrowDown', keyCode: 40 },
@@ -852,33 +1224,34 @@ object HeadlessBrowserEngine {
             })()
         """.trimIndent()
         return withSessionLock(session, actionLabel = "正在发送按键…") {
+            val beforeUrl = session.currentUrl
+            val beforeTitle = session.title
+            val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
             if (waitMs > 0L) Thread.sleep(waitMs)
-            val meta = parseJson(evalJsSync(session, "JSON.stringify({ url: location.href, title: document.title || '' })", 3_000L))
-            val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
-            val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
-            if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
-            if (finalTitle.isNotEmpty()) session.title = finalTitle
-            session.touch()
-            publishUiState()
-            if (!res.optBoolean("pressed", false)) res.put("ok", false)
-            res.put("sessionId", session.id).put("url", finalUrl).put("title", finalTitle)
+            waitRafSettle(session)
+            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("pressed", false))
         }
     }
 
     fun wait(spec: JSONObject): JSONObject {
         val session = requireSession(spec.optString("sessionId"))
         val waitForSelector = spec.optString("waitForSelector").trim().ifEmpty { spec.optString("selector").trim() }.takeIf { it.isNotEmpty() }
+        val waitForSelectorGone = spec.optString("waitForSelectorGone").trim().takeIf { it.isNotEmpty() }
         val waitForText = spec.optString("waitForText").trim().ifEmpty { spec.optString("text").trim() }.takeIf { it.isNotEmpty() }
+        val waitForTextGone = spec.optString("waitForTextGone").trim().takeIf { it.isNotEmpty() }
         val waitForUrl = spec.optString("waitForUrl").trim().ifEmpty { spec.optString("url").trim() }.takeIf { it.isNotEmpty() }
+        val networkIdleMs = spec.optLong("networkIdleMs", 0L).coerceIn(0L, 10_000L)
         val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
         val timeoutMs = spec.optLong("timeoutMs", 10_000L).coerceIn(500L, 30_000L)
         val startMs = System.currentTimeMillis()
+        val hasDomCondition = waitForSelector != null || waitForSelectorGone != null ||
+            waitForText != null || waitForTextGone != null || waitForUrl != null
         return withSessionLock(session, actionLabel = "正在等待页面就绪…") {
-            if (waitForSelector == null && waitForText == null && waitForUrl == null) {
+            if (!hasDomCondition && networkIdleMs <= 0L) {
                 val sleepMs = if (waitMs > 0L) waitMs else 1_000L
                 Thread.sleep(sleepMs)
-                val meta = parseJson(evalJsSync(session, "JSON.stringify({ url: location.href, title: document.title || '' })", 3_000L))
+                val meta = readPostActionMeta(session)
                 val url = meta.optString("url").ifEmpty { session.currentUrl }
                 val title = meta.optString("title").ifEmpty { session.title }
                 if (url.isNotEmpty()) session.currentUrl = url
@@ -892,12 +1265,16 @@ object HeadlessBrowserEngine {
             }
             val deadline = startMs + timeoutMs
             val qSel = waitForSelector?.let { JSONObject.quote(it) } ?: "null"
+            val qSelGone = waitForSelectorGone?.let { JSONObject.quote(it) } ?: "null"
             val qText = waitForText?.let { JSONObject.quote(it) } ?: "null"
+            val qTextGone = waitForTextGone?.let { JSONObject.quote(it) } ?: "null"
             val qUrl = waitForUrl?.let { JSONObject.quote(it) } ?: "null"
             val checkJs = """
                 (() => {
                   const sel = $qSel;
+                  const selGone = $qSelGone;
                   const txt = $qText;
+                  const txtGone = $qTextGone;
                   const u = $qUrl;
                   const collectDocs = (doc, depth, out) => {
                     if (!doc || depth > 3 || out.length > 16) return;
@@ -911,12 +1288,25 @@ object HeadlessBrowserEngine {
                   };
                   const docs = [];
                   collectDocs(document, 0, docs);
+                  const isVis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const w = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    const cs = w.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                  };
                   let ok = true;
                   if (sel !== null) {
                     ok = docs.some(d => { try { return Boolean(d.querySelector(sel)); } catch (_) { return false; } });
                   }
+                  if (ok && selGone !== null) {
+                    ok = !docs.some(d => { try { return isVis(d.querySelector(selGone)); } catch (_) { return false; } });
+                  }
                   if (ok && txt !== null) {
                     ok = docs.some(d => ((d.body && d.body.innerText) || '').includes(txt));
+                  }
+                  if (ok && txtGone !== null) {
+                    ok = !docs.some(d => ((d.body && d.body.innerText) || '').includes(txtGone));
                   }
                   if (ok && u !== null && !location.href.includes(u)) ok = false;
                   return JSON.stringify({ matched: ok, url: location.href, title: document.title || '' });
@@ -925,18 +1315,27 @@ object HeadlessBrowserEngine {
             var lastMeta = JSONObject()
             var matched = false
             while (System.currentTimeMillis() < deadline && !session.destroyed && !session.renderProcessGone) {
-                val rem = (deadline - System.currentTimeMillis()).coerceIn(300L, 2_500L)
-                lastMeta = parseJson(evalJsSync(session, checkJs, rem))
-                if (lastMeta.optBoolean("matched", false)) {
+                val now = System.currentTimeMillis()
+                val netQuiet = networkIdleMs <= 0L || (!session.loading && (now - session.lastNetworkEventMs) >= networkIdleMs)
+                if (hasDomCondition) {
+                    val rem = (deadline - now).coerceIn(300L, 2_500L)
+                    lastMeta = parseJson(evalJsSync(session, checkJs, rem))
+                    if (lastMeta.optBoolean("matched", false) && netQuiet) {
+                        matched = true
+                        break
+                    }
+                } else if (netQuiet) {
+                    lastMeta = readPostActionMeta(session)
                     matched = true
                     break
                 }
-                val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 140L)
+                val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 120L)
                 if (pause > 0L) Thread.sleep(pause)
             }
             if (matched && waitMs > 0L) {
                 Thread.sleep(waitMs.coerceAtMost(5_000L))
             }
+            if (lastMeta.length() == 0) lastMeta = readPostActionMeta(session)
             val url = lastMeta.optString("url").ifEmpty { session.currentUrl }
             val title = lastMeta.optString("title").ifEmpty { session.title }
             if (url.isNotEmpty()) session.currentUrl = url
@@ -999,7 +1398,7 @@ object HeadlessBrowserEngine {
             } finally {
                 session.activeNav.compareAndSet(waiter, null)
             }
-            val meta = parseJson(evalJsSync(session, "JSON.stringify({ url: location.href, title: document.title || '' })", 3_000L))
+            val meta = readPostActionMeta(session)
             val url = meta.optString("url").ifEmpty { session.currentUrl }
             val title = meta.optString("title").ifEmpty { session.title }
             if (url.isNotEmpty()) session.currentUrl = url
@@ -1022,13 +1421,58 @@ object HeadlessBrowserEngine {
         val ref = normalizeBrowserRef(spec.optString("ref"))
         val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
         val position = spec.optString("position").trim().lowercase()
+        val hasDelta = spec.has("deltaX") || spec.has("deltaY")
+        val dx = spec.optInt("deltaX", 0)
+        val dy = spec.optInt("deltaY", 0)
         val script = when {
+            (ref != null || selector != null) && (hasDelta || position == "top" || position == "bottom") -> {
+                """
+                    (() => {
+                      ${buildTargetResolveJs(ref, selector)}
+                      if (!el) return JSON.stringify({ found: false, reason: __resolveReason, hint: __resolveHint });
+                      let box = el;
+                      while (box && box !== document.body && box !== document.documentElement) {
+                        const cs = getComputedStyle(box);
+                        const canY = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && box.scrollHeight > box.clientHeight + 2;
+                        const canX = (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && box.scrollWidth > box.clientWidth + 2;
+                        if (canY || canX) break;
+                        box = box.parentElement;
+                      }
+                      const target = (box && box !== document.body && box !== document.documentElement) ? box : null;
+                      if (target) {
+                        if (${JSONObject.quote(position)} === 'bottom') target.scrollTop = target.scrollHeight;
+                        else if (${JSONObject.quote(position)} === 'top') target.scrollTop = 0;
+                        else target.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
+                        return JSON.stringify({
+                          found: true,
+                          container: true,
+                          scrollX: Math.round(target.scrollLeft || 0),
+                          scrollY: Math.round(target.scrollTop || 0),
+                          scrollHeight: Math.round(target.scrollHeight || 0),
+                          pixelsAbove: Math.round(target.scrollTop || 0),
+                          pixelsBelow: Math.max(0, Math.round((target.scrollHeight || 0) - (target.scrollTop || 0) - (target.clientHeight || 0)))
+                        });
+                      }
+                      if (${JSONObject.quote(position)} === 'bottom') window.scrollTo({ left: 0, top: document.documentElement.scrollHeight, behavior: 'instant' });
+                      else if (${JSONObject.quote(position)} === 'top') window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
+                      else window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
+                      const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
+                      const sy = Math.round(window.scrollY||0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ found: true, container: false, scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
+                    })()
+                """.trimIndent()
+            }
             ref != null || selector != null -> {
                 """
                     (() => {
                       ${buildTargetResolveJs(ref, selector)}
-                      if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                      return JSON.stringify({ found: Boolean(el), scrollX: window.scrollX||0, scrollY: window.scrollY||0, scrollHeight: Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0) });
+                      if (!el) return JSON.stringify({ found: false, reason: __resolveReason, hint: __resolveHint });
+                      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
+                      const sy = Math.round(window.scrollY||0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ found: true, scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
                     })()
                 """.trimIndent()
             }
@@ -1037,7 +1481,9 @@ object HeadlessBrowserEngine {
                     (() => {
                       const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
                       window.scrollTo({ left: 0, top: h, behavior: 'instant' });
-                      return JSON.stringify({ scrollX: window.scrollX||0, scrollY: window.scrollY||0, scrollHeight: h });
+                      const sy = Math.round(window.scrollY||0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
                     })()
                 """.trimIndent()
             }
@@ -1045,17 +1491,20 @@ object HeadlessBrowserEngine {
                 """
                     (() => {
                       window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-                      return JSON.stringify({ scrollX: window.scrollX||0, scrollY: window.scrollY||0, scrollHeight: Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0) });
+                      const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: 0, scrollHeight: h, pixelsAbove: 0, pixelsBelow: Math.max(0, h - vh) });
                     })()
                 """.trimIndent()
             }
-            spec.has("deltaX") || spec.has("deltaY") -> {
-                val dx = spec.optInt("deltaX", 0)
-                val dy = spec.optInt("deltaY", 0)
+            hasDelta -> {
                 """
                     (() => {
                       window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                      return JSON.stringify({ scrollX: window.scrollX||0, scrollY: window.scrollY||0, scrollHeight: Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0) });
+                      const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
+                      const sy = Math.round(window.scrollY||0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
                     })()
                 """.trimIndent()
             }
@@ -1065,7 +1514,10 @@ object HeadlessBrowserEngine {
                 """
                     (() => {
                       window.scrollTo({ left: $x, top: $y, behavior: 'instant' });
-                      return JSON.stringify({ scrollX: window.scrollX||0, scrollY: window.scrollY||0, scrollHeight: Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0) });
+                      const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
+                      const sy = Math.round(window.scrollY||0);
+                      const vh = window.innerHeight || 800;
+                      return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
                     })()
                 """.trimIndent()
             }
@@ -1174,47 +1626,53 @@ object HeadlessBrowserEngine {
         )
         var truncated = false
         var fullScrollHeightPx = session.height
-        var annotatedElements: JSONArray? = null
+        var annotatedTree: String? = null
+        var annotatedCount = 0
         var viewportW = session.width
         var viewportH = session.height
         var captureMethod = "software_canvas"
         val bmp = withSessionLock(session, actionLabel = if (annotate) "正在标注并截取网页…" else "正在截取网页…") {
-            val vpMeta = parseJson(
-                evalJsSync(
-                    session,
-                    "JSON.stringify({ vw: window.innerWidth || document.documentElement.clientWidth || ${session.width}, vh: window.innerHeight || document.documentElement.clientHeight || ${session.height} })",
-                    2_000L,
-                ),
-            )
-            viewportW = vpMeta.optInt("vw", session.width).coerceAtLeast(1)
-            viewportH = vpMeta.optInt("vh", session.height).coerceAtLeast(1)
-            if (annotate && !fullPage) {
-                val snap = runInteractiveSnapshot(
-                    session = session,
-                    maxElements = spec.optInt("maxElements", 80).coerceIn(10, 200),
-                    maxChars = 500,
-                    viewportOnly = true,
-                    selector = null,
-                    drawSomBadges = true,
+            withFullViewportCaptureScope(session) { useOffscreen ->
+                val vpMeta = parseJson(
+                    evalJsSync(
+                        session,
+                        "JSON.stringify({ vw: window.innerWidth || document.documentElement.clientWidth || ${session.width}, vh: window.innerHeight || document.documentElement.clientHeight || ${session.height} })",
+                        2_000L,
+                    ),
                 )
-                annotatedElements = snap.optJSONArray("elements")
-                waitRafSettle(session)
-            }
-            try {
-                if (fullPage) {
-                    val res = captureFullPageBitmap(session, maxHeight)
-                    truncated = res.truncated
-                    fullScrollHeightPx = res.scrollHeightPx
-                    captureMethod = res.captureMethod
-                    res.bitmap
-                } else {
-                    val res = captureSessionBitmap(session)
-                    captureMethod = res.method
-                    res.bitmap
-                }
-            } finally {
+                viewportW = vpMeta.optInt("vw", session.width).coerceAtLeast(1)
+                viewportH = vpMeta.optInt("vh", session.height).coerceAtLeast(1)
                 if (annotate && !fullPage) {
-                    clearSomBadges(session)
+                    val snap = runInteractiveSnapshot(
+                        session = session,
+                        maxElements = spec.optInt("maxElements", 80).coerceIn(10, 200),
+                        maxChars = 0,
+                        scope = "viewport",
+                        selector = null,
+                        query = null,
+                        drawSomBadges = true,
+                        includeElementsJson = false,
+                    )
+                    annotatedTree = snap.optString("tree").takeIf { it.isNotBlank() }
+                    annotatedCount = snap.optInt("elementCount", 0)
+                    waitRafSettle(session)
+                }
+                try {
+                    if (fullPage) {
+                        val res = captureFullPageBitmap(session, maxHeight, forceOffscreen = useOffscreen)
+                        truncated = res.truncated
+                        fullScrollHeightPx = res.scrollHeightPx
+                        captureMethod = res.captureMethod
+                        res.bitmap
+                    } else {
+                        val res = captureSessionBitmap(session, forceOffscreen = useOffscreen)
+                        captureMethod = res.method
+                        res.bitmap
+                    }
+                } finally {
+                    if (annotate && !fullPage) {
+                        clearSomBadges(session)
+                    }
                 }
             }
         }
@@ -1244,7 +1702,8 @@ object HeadlessBrowserEngine {
             put("fullPage", fullPage)
             if (annotate && !fullPage) {
                 put("annotated", true)
-                annotatedElements?.let { put("elements", it) }
+                put("elementCount", annotatedCount)
+                annotatedTree?.let { put("tree", it) }
             }
             if (fullPage) {
                 put("truncated", truncated)
@@ -2175,6 +2634,8 @@ object HeadlessBrowserEngine {
             ?: lastActiveSessionId?.takeIf { id -> alive.any { it.id == id } }
             ?: alive.lastOrNull()?.id
         activeOverlaySessionId = resolvedActiveId
+        val nowMs = System.currentTimeMillis()
+        val recentlyActive = agentActionLabel != null || (lastAgentActionMs > 0L && nowMs - lastAgentActionMs < 90_000L && tabs.isNotEmpty())
         _uiState.value = BrowserUiState(
             sessions = tabs,
             activeSessionId = resolvedActiveId,
@@ -2182,6 +2643,7 @@ object HeadlessBrowserEngine {
             overlayMode = overlayMode,
             userTakeover = userTakeover,
             agentActionLabel = agentActionLabel,
+            agentRecentlyActive = recentlyActive,
             pendingUserRequest = pendingUserRequestHolder?.info,
             displayMode = currentDisplayMode,
         )
@@ -2294,7 +2756,7 @@ object HeadlessBrowserEngine {
                 DeviceDenial(
                     code = DeviceDenial.BUSY,
                     reason = "用户正在手动操作浏览器页面，AI 操作已暂停。",
-                    hint = "请等待用户在浏览器中点击「恢复 AI」或返回会话后再重试。",
+                    hint = "请等待用户在浏览器中点击「交还 AI」后再重试。",
                     retryable = true,
                 ),
             )
@@ -2313,6 +2775,7 @@ object HeadlessBrowserEngine {
             }
             if (actionLabel != null) {
                 agentActionLabel = actionLabel
+                lastAgentActionMs = System.currentTimeMillis()
                 publishUiState()
             }
             resumeSessionSync(session)
@@ -2320,6 +2783,7 @@ object HeadlessBrowserEngine {
         } finally {
             if (actionLabel != null) {
                 agentActionLabel = prevLabel
+                lastAgentActionMs = System.currentTimeMillis()
                 publishUiState()
             }
             session.touch()
@@ -2748,15 +3212,20 @@ object HeadlessBrowserEngine {
                             }
                         }
 
+                        private fun shouldLetUserHandleJsDialog(): Boolean {
+                            val s = sessionHolder.get() ?: return false
+                            return s.isHeaded && (userTakeover || pendingUserRequestHolder != null)
+                        }
+
                         override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                            if (sessionHolder.get()?.isHeaded == true) return false
+                            if (shouldLetUserHandleJsDialog()) return false
                             recordHeadlessDialog("alert", message)
                             result?.confirm()
                             return true
                         }
 
                         override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                            if (sessionHolder.get()?.isHeaded == true) return false
+                            if (shouldLetUserHandleJsDialog()) return false
                             recordHeadlessDialog("confirm", message)
                             result?.confirm()
                             return true
@@ -2769,14 +3238,14 @@ object HeadlessBrowserEngine {
                             defaultValue: String?,
                             result: JsPromptResult?,
                         ): Boolean {
-                            if (sessionHolder.get()?.isHeaded == true) return false
+                            if (shouldLetUserHandleJsDialog()) return false
                             recordHeadlessDialog("prompt", message, defaultValue)
                             result?.confirm(defaultValue ?: "")
                             return true
                         }
 
                         override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                            if (sessionHolder.get()?.isHeaded == true) return false
+                            if (shouldLetUserHandleJsDialog()) return false
                             recordHeadlessDialog("beforeunload", message)
                             result?.confirm()
                             return true
@@ -2828,6 +3297,8 @@ object HeadlessBrowserEngine {
                                 val safeVal = if (lower == "authorization" || lower == "cookie") "<redacted>" else v.take(256)
                                 headerObj.put(k, safeVal)
                             }
+                            val nowTs = System.currentTimeMillis()
+                            if (sess != null) sess.lastNetworkEventMs = nowTs
                             synchronized(netLog) {
                                 if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
                                 netLog.addLast(
@@ -2837,7 +3308,7 @@ object HeadlessBrowserEngine {
                                         put("isMainFrame", request.isForMainFrame)
                                         put("blocked", blocked)
                                         if (headerObj.length() > 0) put("headers", headerObj)
-                                        put("ts", System.currentTimeMillis())
+                                        put("ts", nowTs)
                                     },
                                 )
                             }
@@ -2850,6 +3321,8 @@ object HeadlessBrowserEngine {
                         override fun onPageStarted(view: WebView, startedUrl: String?, favicon: Bitmap?) {
                             val s = sessionHolder.get() ?: return
                             if (!startedUrl.isNullOrEmpty()) s.currentUrl = startedUrl
+                            s.lastSnapshotTree = null
+                            s.lastNetworkEventMs = System.currentTimeMillis()
                             s.loading = true
                             s.progress = 10
                             // Unblock any in-flight async eval immediately when navigation tears down the old JS context.
@@ -3229,6 +3702,11 @@ object HeadlessBrowserEngine {
     }
 
     private fun buildTargetResolveJs(ref: String?, selector: String?): String {
+        val defaultReason = JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")
+        val defaultHint = JSONObject.quote(
+            if (ref != null) "Unknown ref. Call snapshot() first to get active element refs."
+            else "No element matched selector across main document or same-origin iframes.",
+        )
         val refJs = if (ref != null) {
             val qRef = JSONObject.quote(ref)
             """
@@ -3241,6 +3719,48 @@ object HeadlessBrowserEngine {
                     __ox = (__entry && typeof __entry.ox === 'number') ? __entry.ox : 0;
                     __oy = (__entry && typeof __entry.oy === 'number') ? __entry.oy : 0;
                     __frame = (__entry && __entry.frame) ? __entry.frame : '';
+                  } else if (__entry) {
+                    __resolveReason = 'stale_ref';
+                    __resolveHint = 'Element ref detached after DOM re-render. Call snapshot() to refresh refs.';
+                    // Unique (role, name) auto-heal inside the same document (agent-browser pattern).
+                    try {
+                      const __wantRole = __entry.role || '';
+                      const __wantName = (__entry.name || '').trim();
+                      const __doc = __entry.doc || document;
+                      const __win = __entry.win || __doc.defaultView || window;
+                      if (__wantName && __doc && __doc.querySelectorAll) {
+                        const __pool = __doc.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex],[contenteditable="true"],[onclick]');
+                        const __matches = [];
+                        for (let i = 0; i < __pool.length && __matches.length < 2; i++) {
+                          const __n = __pool[i];
+                          const __r = __n.getBoundingClientRect();
+                          if (!__r || __r.width < 2 || __r.height < 2) continue;
+                          const __cs = __win.getComputedStyle(__n);
+                          if (__cs.display === 'none' || __cs.visibility === 'hidden') continue;
+                          const __tag = __n.tagName || '';
+                          const __nRole = (__n.getAttribute('role') || '').toLowerCase()
+                            || (__tag === 'A' ? 'link' : __tag === 'BUTTON' ? 'button' : __tag === 'SELECT' ? 'combobox' : __tag === 'TEXTAREA' ? 'textbox' : __tag === 'INPUT' ? ((__n.type || 'text').toLowerCase()) : '');
+                          if (__wantRole && __nRole && __nRole !== __wantRole) continue;
+                          const __nName = (
+                            __n.getAttribute('aria-label') ||
+                            __n.getAttribute('placeholder') ||
+                            __n.getAttribute('title') ||
+                            __n.innerText ||
+                            __n.textContent ||
+                            ''
+                          ).replace(/\s+/g, ' ').trim();
+                          if (__nName === __wantName) __matches.push(__n);
+                        }
+                        if (__matches.length === 1) {
+                          el = __matches[0];
+                          __entry.el = el;
+                          __ox = typeof __entry.ox === 'number' ? __entry.ox : 0;
+                          __oy = typeof __entry.oy === 'number' ? __entry.oy : 0;
+                          __frame = __entry.frame || '';
+                          __rebound = true;
+                        }
+                      }
+                    } catch (_) {}
                   }
                 }
             """.trimIndent()
@@ -3311,70 +3831,46 @@ object HeadlessBrowserEngine {
         } else {
             ""
         }
-        return "let el = null; let __ox = 0; let __oy = 0; let __frame = '';\n$refJs\n$selJs"
+        return "let el = null; let __ox = 0; let __oy = 0; let __frame = ''; let __rebound = false; let __resolveReason = $defaultReason; let __resolveHint = $defaultHint;\n$refJs\n$selJs"
     }
 
     private fun runInteractiveSnapshot(
         session: BrowserSession,
         maxElements: Int,
         maxChars: Int,
-        viewportOnly: Boolean,
+        scope: String,
         selector: String?,
+        query: String?,
         drawSomBadges: Boolean,
+        includeElementsJson: Boolean,
     ): JSONObject {
         val qRoot = if (selector != null) JSONObject.quote(selector) else "null"
+        val qScope = JSONObject.quote(scope)
+        val qQuery = if (query != null) JSONObject.quote(query.lowercase()) else "null"
         val script = """
             (() => {
               const rootSel = $qRoot;
-              const root = rootSel ? document.querySelector(rootSel) : (document.body || document.documentElement);
+              const scopeMode = $qScope;
+              const queryFilter = $qQuery;
               const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
               const vh = window.innerHeight || document.documentElement.clientHeight || 800;
               const maxEl = $maxElements;
               const maxChars = $maxChars;
-              const vpOnly = ${if (viewportOnly) "true" else "false"};
+              const vpOnly = scopeMode === 'viewport';
               const drawBadges = ${if (drawSomBadges) "true" else "false"};
+              const includeElements = ${if (includeElementsJson) "true" else "false"};
               const prevOverlay = document.getElementById('__pi_som_overlay');
               if (prevOverlay) prevOverlay.remove();
 
-              const interactiveRoles = new Set(['button','link','textbox','searchbox','checkbox','radio','combobox','tab','menuitem','switch','option']);
+              const interactiveRoles = new Set([
+                'button','link','textbox','searchbox','checkbox','radio','combobox','listbox',
+                'tab','menuitem','menuitemcheckbox','menuitemradio','switch','option','slider',
+                'spinbutton','treeitem'
+              ]);
               const interactiveTags = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','SUMMARY']);
-              const seen = new Set();
-              const candidates = [];
-              const frameTexts = [];
-              const framesSeen = [];
-              let hasPasswordField = false;
-              let hasCaptcha = false;
-
+              const nativeControlTags = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT']);
               const captchaRegex = /(captcha|yidun|dun\.163|necaptcha|tcaptcha|turnstile|recaptcha|hcaptcha|geetest|nc_1_n1z|verifycode)/i;
               const cleanText = (s, lim) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, lim);
-              const labelOf = (el, ownerDoc) => {
-                const doc = ownerDoc || document;
-                const aria = el.getAttribute('aria-label');
-                if (aria && aria.trim()) return cleanText(aria, 100);
-                const lb = el.getAttribute('aria-labelledby');
-                if (lb) {
-                  const parts = lb.split(/\s+/).map(id => doc.getElementById(id)?.innerText || '').join(' ');
-                  if (parts.trim()) return cleanText(parts, 100);
-                }
-                if (el.id) {
-                  try {
-                    const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-                    if (lbl && lbl.innerText) return cleanText(lbl.innerText, 100);
-                  } catch (_) {}
-                }
-                const wrapLbl = el.closest && el.closest('label');
-                if (wrapLbl && wrapLbl.innerText) return cleanText(wrapLbl.innerText, 100);
-                const ph = el.getAttribute('placeholder');
-                if (ph && ph.trim()) return cleanText(ph, 100);
-                const alt = el.getAttribute('alt') || el.querySelector?.('img[alt]')?.getAttribute('alt');
-                if (alt && alt.trim()) return cleanText(alt, 100);
-                const title = el.getAttribute('title');
-                if (title && title.trim()) return cleanText(title, 100);
-                const txt = el.innerText || el.textContent || '';
-                if (txt.trim()) return cleanText(txt, 100);
-                if (typeof el.value === 'string' && el.value.trim() && el.type !== 'password') return cleanText(el.value, 80);
-                return '';
-              };
 
               const isVisible = (el, r, cs) => {
                 if (!r || r.width < 2 || r.height < 2) return false;
@@ -3383,15 +3879,129 @@ object HeadlessBrowserEngine {
                 return true;
               };
 
-              const walk = (node, depth, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth) => {
-                if (!node || depth > 8 || frameDepth > 3 || candidates.length > maxEl * 4) return;
-                const list = node.children || [];
+              const labelOf = (el, ownerDoc) => {
+                const doc = ownerDoc || document;
+                const lb = el.getAttribute('aria-labelledby');
+                if (lb) {
+                  const parts = lb.split(/\s+/).map(id => {
+                    const refEl = doc.getElementById(id);
+                    return refEl ? (refEl.innerText || refEl.textContent || '') : '';
+                  }).join(' ');
+                  if (parts.trim()) return cleanText(parts, 110);
+                }
+                const aria = el.getAttribute('aria-label');
+                if (aria && aria.trim()) return cleanText(aria, 110);
+                if (el.id) {
+                  try {
+                    const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                    if (lbl && (lbl.innerText || lbl.textContent)) return cleanText(lbl.innerText || lbl.textContent, 110);
+                  } catch (_) {}
+                }
+                const wrapLbl = el.closest && el.closest('label');
+                if (wrapLbl && wrapLbl !== el && (wrapLbl.innerText || wrapLbl.textContent)) {
+                  const lblTxt = cleanText(wrapLbl.innerText || wrapLbl.textContent, 110);
+                  if (lblTxt) return lblTxt;
+                }
+                const ph = el.getAttribute('placeholder');
+                if (ph && ph.trim()) return cleanText(ph, 110);
+                const alt = el.getAttribute('alt') || el.querySelector?.('img[alt]')?.getAttribute('alt');
+                if (alt && alt.trim()) return cleanText(alt, 110);
+                const svgTitle = el.querySelector?.('svg title')?.textContent;
+                if (svgTitle && svgTitle.trim()) return cleanText(svgTitle, 110);
+                const title = el.getAttribute('title');
+                if (title && title.trim()) return cleanText(title, 110);
+                const txt = el.innerText || el.textContent || '';
+                if (txt.trim()) return cleanText(txt, 110);
+                if (typeof el.value === 'string' && el.value.trim() && (el.type || '').toLowerCase() !== 'password') {
+                  return cleanText(el.value, 80);
+                }
+                return '';
+              };
+
+              // Detect topmost visible modal/dialog (agent-browser + pinchtab modal scoping pattern).
+              const findTopModal = (doc, win) => {
+                const modalSel = 'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
+                let best = null;
+                let bestZ = -1;
+                let list = [];
+                try { list = Array.from(doc.querySelectorAll(modalSel)); } catch (_) {}
                 for (let i = 0; i < list.length; i++) {
+                  const m = list[i];
+                  const r = m.getBoundingClientRect();
+                  const cs = win.getComputedStyle(m);
+                  if (!isVisible(m, r, cs)) continue;
+                  if (r.width < 120 || r.height < 60) continue;
+                  // Skip tiny empty toast containers without interactive controls.
+                  const hasCtrl = m.querySelector('a[href],button,input,textarea,select,[role="button"],[role="tab"],[role="menuitem"],[tabindex]');
+                  if (!hasCtrl) continue;
+                  const z = parseInt(cs.zIndex, 10);
+                  const score = Number.isFinite(z) ? z : (1000 + i);
+                  if (score >= bestZ) {
+                    bestZ = score;
+                    best = m;
+                  }
+                }
+                return best;
+              };
+
+              let activeModal = null;
+              let scopedToModal = false;
+              let modalLabel = '';
+              let root = null;
+              if (rootSel) {
+                root = document.querySelector(rootSel);
+              } else {
+                activeModal = findTopModal(document, window);
+                if (activeModal) {
+                  modalLabel = labelOf(activeModal, document)
+                    || cleanText(activeModal.querySelector('h1,h2,h3,[class*="title"],[class*="header"]')?.innerText || '', 80);
+                  if (scopeMode === 'auto') {
+                    root = activeModal;
+                    scopedToModal = true;
+                  }
+                }
+                if (!root) root = document.body || document.documentElement;
+              }
+
+              const seen = new Set();
+              const interactiveSet = new Set();
+              const candidates = [];
+              const headings = [];
+              const frameTexts = [];
+              const framesSeen = [];
+              let hasPasswordField = false;
+              let hasCaptcha = false;
+              let visitedNodes = 0;
+              const MAX_VISITED = 8000;
+
+              const hasInteractiveAncestor = (el, stopAt) => {
+                let p = el.parentElement;
+                let hops = 0;
+                while (p && p !== stopAt && hops < 6) {
+                  if (interactiveSet.has(p)) return true;
+                  p = p.parentElement;
+                  hops++;
+                }
+                return false;
+              };
+
+              const walk = (node, depth, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary) => {
+                if (!node || depth > 64 || frameDepth > 3 || visitedNodes > MAX_VISITED || candidates.length > maxEl * 4) return;
+                let list = null;
+                if (node.tagName === 'SLOT' && typeof node.assignedElements === 'function') {
+                  const assigned = node.assignedElements({ flatten: true });
+                  list = assigned && assigned.length > 0 ? assigned : node.children;
+                } else {
+                  list = node.children || [];
+                }
+                for (let i = 0; i < list.length; i++) {
+                  if (visitedNodes > MAX_VISITED) break;
                   const el = list[i];
-                  if (seen.has(el)) continue;
+                  if (!el || seen.has(el)) continue;
                   seen.add(el);
+                  visitedNodes++;
                   const tag = el.tagName || '';
-                  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+                  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK') continue;
                   const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
                   if (idCls.length > 2 && captchaRegex.test(idCls)) hasCaptcha = true;
 
@@ -3410,17 +4020,26 @@ object HeadlessBrowserEngine {
                       } catch (_) {}
                       if (childDoc && childDoc.body && childWin) {
                         framesSeen.push({ frame: fLabel, sameOrigin: true, url: String(childDoc.location?.href || src).slice(0, 200) });
-                        const fTxt = (childDoc.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
-                        if (fTxt.length > 0) frameTexts.push('[' + fLabel + ']\n' + fTxt);
+                        if (maxChars > 0) {
+                          const fTxt = (childDoc.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+                          if (fTxt.length > 0) frameTexts.push('[' + fLabel + ']\n' + fTxt);
+                        }
+                        const childModal = scopeMode === 'auto' ? findTopModal(childDoc, childWin) : null;
+                        const childRoot = childModal || childDoc.body;
+                        if (childModal && !activeModal) {
+                          activeModal = childModal;
+                          modalLabel = labelOf(childModal, childDoc);
+                        }
                         walk(
-                          childDoc.body,
+                          childRoot,
                           0,
                           childDoc,
                           childWin,
                           ox + fr.left + (el.clientLeft || 0),
                           oy + fr.top + (el.clientTop || 0),
                           fLabel,
-                          frameDepth + 1
+                          frameDepth + 1,
+                          childRoot
                         );
                       } else {
                         framesSeen.push({ frame: fLabel, sameOrigin: false, url: src.slice(0, 200) });
@@ -3432,56 +4051,128 @@ object HeadlessBrowserEngine {
                   if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
                     hasPasswordField = true;
                   }
-                  const role = (el.getAttribute('role') || '').toLowerCase();
-                  const isEditable = el.isContentEditable === true;
-                  const hasTab = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
-                  const hasClick = el.hasAttribute('onclick');
-                  let interactive = (interactiveTags.has(tag) && !(tag === 'A' && !el.hasAttribute('href')) && !(tag === 'INPUT' && (el.type || '').toLowerCase() === 'hidden'))
-                    || interactiveRoles.has(role)
-                    || isEditable
-                    || hasClick
-                    || hasTab;
-                  if (!interactive && el.childElementCount <= 2) {
-                    const cs0 = ownerWin.getComputedStyle(el);
-                    if (cs0 && cs0.cursor === 'pointer' && (el.innerText || '').trim().length > 0 && (el.innerText || '').trim().length <= 80) {
-                      interactive = true;
+
+                  if ((tag === 'H1' || tag === 'H2' || tag === 'H3') && headings.length < 16) {
+                    const hr = el.getBoundingClientRect();
+                    const hcs = ownerWin.getComputedStyle(el);
+                    if (isVisible(el, hr, hcs)) {
+                      const ht = cleanText(el.innerText || el.textContent || '', 90);
+                      if (ht) headings.push({ level: tag.toLowerCase(), text: ht, frame: frameLabel });
                     }
                   }
-                  if (interactive) {
-                    const r = el.getBoundingClientRect();
-                    const cs = ownerWin.getComputedStyle(el);
-                    if (isVisible(el, r, cs)) {
-                      const topLeft = ox + r.left;
-                      const topTop = oy + r.top;
-                      const inVp = (topTop + r.height) > 0 && topTop < vh && (topLeft + r.width) > 0 && topLeft < vw;
-                      if (!vpOnly || inVp) {
-                        candidates.push({
-                          el,
-                          doc: ownerDoc,
-                          win: ownerWin,
-                          ox,
-                          oy,
-                          frame: frameLabel,
-                          tag,
-                          role,
-                          r: { left: topLeft, top: topTop, width: r.width, height: r.height },
-                          inVp
-                        });
+
+                  const role = (el.getAttribute('role') || '').toLowerCase();
+                  const isEditable = el.isContentEditable === true && !(el.parentElement && el.parentElement.isContentEditable === true);
+                  const hasTab = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
+                  const hasClick = el.hasAttribute('onclick');
+                  const isNativeInteractive = interactiveTags.has(tag)
+                    && !(tag === 'A' && !el.hasAttribute('href') && !hasClick && !role)
+                    && !(tag === 'INPUT' && (el.type || '').toLowerCase() === 'hidden');
+                  let interactive = isNativeInteractive || interactiveRoles.has(role) || isEditable || hasClick || hasTab;
+                  let inferredPointer = false;
+                  if (!interactive && el.childElementCount <= 3 && !hasInteractiveAncestor(el, rootBoundary)) {
+                    const cs0 = ownerWin.getComputedStyle(el);
+                    if (cs0 && cs0.cursor === 'pointer') {
+                      const shortTxt = cleanText(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '', 90);
+                      if (shortTxt.length > 0 && shortTxt.length <= 80) {
+                        interactive = true;
+                        inferredPointer = true;
                       }
                     }
                   }
-                  if (el.shadowRoot) walk(el.shadowRoot, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth);
-                  walk(el, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth);
+                  if (interactive) {
+                    // Avoid emitting noisy duplicate refs for inner clickable spans inside an already-captured button/link.
+                    const dupNested = !nativeControlTags.has(tag) && !isEditable && (inferredPointer || hasTab || hasClick) && hasInteractiveAncestor(el, rootBoundary);
+                    if (!dupNested) {
+                      const r = el.getBoundingClientRect();
+                      const cs = ownerWin.getComputedStyle(el);
+                      if (isVisible(el, r, cs)) {
+                        const topLeft = ox + r.left;
+                        const topTop = oy + r.top;
+                        const inVp = (topTop + r.height) > 0 && topTop < vh && (topLeft + r.width) > 0 && topLeft < vw;
+                        if (!vpOnly || inVp) {
+                          interactiveSet.add(el);
+                          candidates.push({
+                            el,
+                            doc: ownerDoc,
+                            win: ownerWin,
+                            ox,
+                            oy,
+                            frame: frameLabel,
+                            tag,
+                            role,
+                            isEditable,
+                            r: { left: topLeft, top: topTop, width: r.width, height: r.height },
+                            inVp
+                          });
+                        }
+                      }
+                    }
+                  }
+                  if (el.shadowRoot) walk(el.shadowRoot, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary);
+                  walk(el, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary);
                 }
               };
 
-              if (root) walk(root, 0, document, window, 0, 0, '', 0);
-              const totalInteractive = candidates.length;
-              candidates.sort((a, b) => (a.inVp === b.inVp ? 0 : (a.inVp ? -1 : 1)));
-              const selected = candidates.slice(0, maxEl);
+              if (root) walk(root, 0, document, window, 0, 0, '', 0, root);
+
+              // Compute metadata + optional query filtering before assigning sequential refs.
+              const prepared = [];
+              for (let i = 0; i < candidates.length; i++) {
+                const c = candidates[i];
+                const { el, doc, tag, role, isEditable } = c;
+                const normRole = role || (
+                  isEditable ? 'textbox'
+                  : tag === 'A' ? 'link'
+                  : tag === 'BUTTON' ? 'button'
+                  : tag === 'SELECT' ? 'combobox'
+                  : tag === 'TEXTAREA' ? 'textbox'
+                  : tag === 'INPUT' ? (((el.type || 'text').toLowerCase() === 'submit' || (el.type || '').toLowerCase() === 'button') ? 'button' : ((el.type || 'text').toLowerCase() === 'checkbox' ? 'checkbox' : ((el.type || 'text').toLowerCase() === 'radio' ? 'radio' : 'textbox')))
+                  : tag === 'SUMMARY' ? 'button'
+                  : 'button'
+                );
+                const name = labelOf(el, doc);
+                const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
+                let val = '';
+                if (tag === 'SELECT') {
+                  const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                  val = selOpt ? cleanText(selOpt.text || selOpt.value, 60) : '';
+                } else if (isEditable) {
+                  val = cleanText(el.innerText || el.textContent || '', 80);
+                } else if ((tag === 'INPUT' || tag === 'TEXTAREA') && inputType !== 'password' && inputType !== 'checkbox' && inputType !== 'radio' && inputType !== 'submit' && inputType !== 'button') {
+                  if (typeof el.value === 'string' && el.value.length > 0) val = cleanText(el.value, 80);
+                }
+                const placeholder = el.getAttribute('placeholder') ? cleanText(el.getAttribute('placeholder'), 60) : '';
+                const href = tag === 'A' && el.href ? String(el.href).slice(0, 180) : '';
+                if (queryFilter) {
+                  const hay = (normRole + ' ' + name + ' ' + val + ' ' + placeholder + ' ' + href + ' ' + c.frame).toLowerCase();
+                  if (!hay.includes(queryFilter)) continue;
+                }
+                // Skip nameless generic wrappers with no value/placeholder/href to avoid junk refs.
+                if (!name && !val && !placeholder && !href && !nativeControlTags.has(tag) && !isEditable) continue;
+                prepared.push({ ...c, normRole, name, inputType, val, placeholder, href });
+              }
+
+              const totalInteractive = prepared.length;
+              // Preserve document order inside viewport first, then offscreen elements.
+              const inVpList = prepared.filter(p => p.inVp);
+              const outVpList = prepared.filter(p => !p.inVp);
+              const selected = inVpList.concat(outVpList).slice(0, maxEl);
 
               const refMap = new Map();
-              const elements = [];
+              const elements = includeElements ? [] : null;
+              const treeLines = [];
+              if (scopedToModal) {
+                treeLines.push('[modal]' + (modalLabel ? (' "' + modalLabel + '"') : '') + ' (pass scope="all" for full page)');
+              } else if (activeModal) {
+                treeLines.push('[modal-open]' + (modalLabel ? (' "' + modalLabel + '"') : ''));
+              }
+              if (!queryFilter && headings.length > 0) {
+                for (let h = 0; h < Math.min(headings.length, 6); h++) {
+                  treeLines.push('# ' + headings[h].text);
+                }
+              }
+
               let overlay = null;
               if (drawBadges) {
                 overlay = document.createElement('div');
@@ -3490,30 +4181,65 @@ object HeadlessBrowserEngine {
                 document.documentElement.appendChild(overlay);
               }
 
+              let lastFrameHeader = '';
               for (let i = 0; i < selected.length; i++) {
-                const { el, doc, win, ox, oy, frame, tag, role, r, inVp } = selected[i];
+                const p = selected[i];
+                const { el, doc, win, ox, oy, frame, tag, normRole, name, inputType, val, placeholder, href, r, inVp } = p;
                 const ref = 'e' + (i + 1);
-                refMap.set(ref, { el, doc, win, ox, oy, frame });
-                const item = {
-                  ref,
-                  tag: tag.toLowerCase(),
-                  role: role || (tag === 'A' ? 'link' : tag === 'BUTTON' ? 'button' : tag === 'SELECT' ? 'combobox' : tag === 'TEXTAREA' ? 'textbox' : tag === 'INPUT' ? ((el.type || 'text').toLowerCase()) : 'interactive'),
-                  name: labelOf(el, doc),
-                  inViewport: inVp,
-                  rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
-                };
-                if (frame) item.frame = frame;
-                if (tag === 'A' && el.href) item.href = String(el.href).slice(0, 240);
-                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-                  if (el.type) item.type = String(el.type).toLowerCase();
-                  if (item.type !== 'password' && typeof el.value === 'string' && el.value.length > 0) {
-                    item.value = el.value.slice(0, 120);
-                  }
-                  if (el.placeholder) item.placeholder = String(el.placeholder).slice(0, 80);
-                  if (item.type === 'checkbox' || item.type === 'radio') item.checked = Boolean(el.checked);
+                refMap.set(ref, { el, doc, win, ox, oy, frame, role: normRole, name, tag });
+
+                if (frame !== lastFrameHeader) {
+                  lastFrameHeader = frame;
+                  if (frame) treeLines.push('[frame ' + frame + ']');
                 }
-                if (el.disabled) item.disabled = true;
-                elements.push(item);
+
+                const flags = [];
+                if (doc.activeElement === el) flags.push('focused');
+                if (inputType === 'password') flags.push('password');
+                if (normRole === 'checkbox' || normRole === 'switch' || normRole === 'radio' || inputType === 'checkbox' || inputType === 'radio') {
+                  const ariaChk = el.getAttribute('aria-checked');
+                  const chk = (tag === 'INPUT') ? Boolean(el.checked) : (ariaChk === 'true');
+                  if (ariaChk === 'mixed') flags.push('mixed');
+                  else flags.push(chk ? 'checked' : 'unchecked');
+                }
+                if (el.getAttribute('aria-selected') === 'true') flags.push('selected');
+                const exp = el.getAttribute('aria-expanded');
+                if (exp === 'true') flags.push('expanded');
+                else if (exp === 'false') flags.push('collapsed');
+                if (el.getAttribute('aria-pressed') === 'true') flags.push('pressed');
+                if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') flags.push('disabled');
+                if (Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true') flags.push('readonly');
+                if (Boolean(el.required) || el.getAttribute('aria-required') === 'true') flags.push('required');
+                if (el.getAttribute('aria-invalid') === 'true') flags.push('invalid');
+                if (el.getAttribute('aria-haspopup')) flags.push('popup');
+                if (!inVp) flags.push('offscreen');
+
+                let line = ref + ' ' + normRole;
+                if (name) line += ' "' + name.replace(/"/g, "'") + '"';
+                if (val && val !== name) line += ' val="' + val.replace(/"/g, "'") + '"';
+                if (placeholder && placeholder !== name && !val) line += ' ph="' + placeholder.replace(/"/g, "'") + '"';
+                if (tag === 'SELECT' && el.options && el.options.length > 0) {
+                  const optPreview = Array.from(el.options).slice(0, 6).map(o => cleanText(o.text || o.value, 24)).join('|');
+                  if (optPreview) line += ' opts=[' + optPreview + (el.options.length > 6 ? '|...' : '') + ']';
+                }
+                if (flags.length > 0) line += ' [' + flags.join(',') + ']';
+                treeLines.push(line);
+
+                if (elements) {
+                  const item = {
+                    ref,
+                    tag: tag.toLowerCase(),
+                    role: normRole,
+                    name,
+                    inViewport: inVp,
+                    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+                  };
+                  if (frame) item.frame = frame;
+                  if (href) item.href = href;
+                  if (val) item.value = val;
+                  if (flags.length > 0) item.states = flags;
+                  elements.push(item);
+                }
 
                 if (overlay && inVp) {
                   const box = document.createElement('div');
@@ -3528,25 +4254,42 @@ object HeadlessBrowserEngine {
 
               const scrollH = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, vh);
               const scrollY = Math.round(window.scrollY || 0);
-              const topText = ((root ? root.innerText : (document.body ? document.body.innerText : '')) || '').replace(/\n{3,}/g, '\n\n').trim();
-              const combinedText = frameTexts.length > 0 ? (topText + '\n\n' + frameTexts.join('\n\n')).trim() : topText;
-              const textTruncated = combinedText.length > maxChars;
+              const pixelsAbove = Math.max(0, scrollY);
+              const pixelsBelow = Math.max(0, scrollH - scrollY - vh);
 
-              return JSON.stringify({
+              const out = {
                 url: location.href,
                 title: document.title || '',
-                viewport: { width: vw, height: vh, scrollX: Math.round(window.scrollX || 0), scrollY, scrollHeight: scrollH },
-                frames: framesSeen.slice(0, 10),
-                elements,
-                text: combinedText.slice(0, maxChars),
-                textTruncated,
+                viewport: {
+                  width: vw,
+                  height: vh,
+                  scrollX: Math.round(window.scrollX || 0),
+                  scrollY,
+                  scrollHeight: scrollH,
+                  pixelsAbove,
+                  pixelsBelow
+                },
+                scope: scopedToModal ? 'modal' : scopeMode,
+                modalActive: Boolean(activeModal),
+                elementCount: selected.length,
+                totalInteractive,
+                tree: treeLines.join('\n'),
                 hints: {
-                  totalInteractive,
                   hasPasswordField,
                   hasCaptcha,
-                  isScrolledToBottom: scrollY + vh >= scrollH - 24
+                  isScrolledToBottom: pixelsBelow <= 24
                 }
-              });
+              };
+              if (modalLabel) out.modalLabel = modalLabel;
+              if (framesSeen.length > 0) out.frames = framesSeen.slice(0, 10);
+              if (elements) out.elements = elements;
+              if (maxChars > 0) {
+                const topText = ((root ? root.innerText : (document.body ? document.body.innerText : '')) || '').replace(/\n{3,}/g, '\n\n').trim();
+                const combinedText = frameTexts.length > 0 ? (topText + '\n\n' + frameTexts.join('\n\n')).trim() : topText;
+                out.text = combinedText.slice(0, maxChars);
+                if (combinedText.length > maxChars) out.textTruncated = true;
+              }
+              return JSON.stringify(out);
             })()
         """.trimIndent()
         return parseJson(evalJsSync(session, script, 10_000L))
@@ -3639,7 +4382,171 @@ object HeadlessBrowserEngine {
         val captureMethod: String,
     )
 
-    private fun captureFullPageBitmap(session: BrowserSession, maxHeightPx: Int): FullPageCapture {
+    /**
+     * Temporarily routes a headed floating [BrowserSession] into its full-size GPU [VirtualDisplay]
+     * (`session.width × session.height`, e.g. `1280×800`) while holding a frozen [PixelCopy] frame
+     * in the on-screen floating host so the user sees zero flicker and AI screenshots always match
+     * the true configured viewport instead of whatever small rectangle the floating window was
+     * dragged to. Never triggers during `userTakeover` or `request_user` so IME & focus stay intact.
+     */
+    private fun <T> withFullViewportCaptureScope(
+        session: BrowserSession,
+        block: (useOffscreenCapture: Boolean) -> T,
+    ): T {
+        if (isMainThread() || session.destroyed || session.renderProcessGone) {
+            return block(false)
+        }
+        val sizeRef = AtomicReference(0 to 0)
+        val probeLatch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                if (!session.destroyed && !session.renderProcessGone) {
+                    sizeRef.set(session.webView.width to session.webView.height)
+                }
+            } finally {
+                probeLatch.countDown()
+            }
+        }
+        probeLatch.await(1_000L, TimeUnit.MILLISECONDS)
+        val (wvW, wvH) = sizeRef.get()
+        val hasVd = session.hardware &&
+            session.virtualDisplay != null &&
+            session.headlessContainer != null &&
+            session.presentation != null &&
+            session.imageReader != null
+        val useOffscreen = shouldUseOffscreenFullViewportCapture(
+            isHeaded = session.isHeaded,
+            hasVirtualDisplay = hasVd,
+            userTakeover = userTakeover,
+            hasPendingUserRequest = pendingUserRequestHolder != null,
+            overlayMode = overlayMode,
+            currentViewWidth = wvW,
+            currentViewHeight = wvH,
+            targetWidth = session.width,
+            targetHeight = session.height,
+        )
+        if (!useOffscreen) return block(false)
+
+        val freezeBmp = captureHeadedPixelCopy(session)
+        val savedHostRef = AtomicReference<FrameLayout?>(null)
+        val placeholderRef = AtomicReference<ImageView?>(null)
+        val movedToOffscreen = AtomicBoolean(false)
+        val moveLatch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                val headlessBox = session.headlessContainer
+                val presentation = session.presentation
+                if (!session.destroyed && !session.renderProcessGone && session.isHeaded && headlessBox != null && presentation != null) {
+                    val wv = session.webView
+                    val host = session.attachedHostContainer?.get()
+                    savedHostRef.set(host)
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    if (host != null && freezeBmp != null && !freezeBmp.isRecycled) {
+                        val iv = ImageView(host.context).apply {
+                            setImageBitmap(freezeBmp)
+                            scaleType = ImageView.ScaleType.FIT_XY
+                        }
+                        host.removeAllViews()
+                        host.addView(
+                            iv,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            ),
+                        )
+                        placeholderRef.set(iv)
+                    }
+                    synchronized(session.readerLock) {
+                        session.lastHardwareFrame.getAndSet(null)?.let { old ->
+                            runCatching { if (!old.isRecycled) old.recycle() }
+                        }
+                    }
+                    session.contextWrapper.baseContext = session.headlessContext
+                    wv.settings.apply {
+                        useWideViewPort = false
+                        loadWithOverviewMode = false
+                    }
+                    wv.setInitialScale(0)
+                    headlessBox.removeAllViews()
+                    headlessBox.addView(wv, FrameLayout.LayoutParams(session.width, session.height))
+                    runCatching { presentation.show() }
+                    runCatching {
+                        wv.onResume()
+                        wv.resumeTimers()
+                        wv.invalidate()
+                    }
+                    movedToOffscreen.set(true)
+                }
+            } finally {
+                moveLatch.countDown()
+            }
+        }
+        moveLatch.await(2_000L, TimeUnit.MILLISECONDS)
+        if (!movedToOffscreen.get()) {
+            freezeBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+            return block(false)
+        }
+
+        return try {
+            waitRafSettle(session)
+            awaitVisualStateCommit(session, 900L)
+            block(true)
+        } finally {
+            val restoreLatch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    runCatching { session.presentation?.hide() }
+                    val wv = session.webView
+                    val placeholder = placeholderRef.get()
+                    if (!session.destroyed && !session.renderProcessGone && session.isHeaded) {
+                        val restoreHost = session.attachedHostContainer?.get() ?: savedHostRef.get()
+                        if (restoreHost != null && restoreHost.isAttachedToWindow) {
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            val activity = PiActivityTracker.currentActivity()
+                            if (activity != null) {
+                                session.contextWrapper.baseContext = activity
+                            }
+                            wv.settings.apply {
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                            }
+                            wv.setInitialScale(0)
+                            restoreHost.removeAllViews()
+                            restoreHost.addView(
+                                wv,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                ),
+                            )
+                            runCatching {
+                                wv.onResume()
+                                wv.resumeTimers()
+                                wv.invalidate()
+                            }
+                            if (session.desktopMode) {
+                                applyHeadedViewportOverrideOnMain(session)
+                            }
+                        } else if (placeholder != null) {
+                            (placeholder.parent as? ViewGroup)?.removeView(placeholder)
+                        }
+                    } else if (placeholder != null) {
+                        (placeholder.parent as? ViewGroup)?.removeView(placeholder)
+                    }
+                } finally {
+                    freezeBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                    restoreLatch.countDown()
+                }
+            }
+            restoreLatch.await(2_000L, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun captureFullPageBitmap(
+        session: BrowserSession,
+        maxHeightPx: Int,
+        forceOffscreen: Boolean = false,
+    ): FullPageCapture {
         requireBackgroundThread("captureFullPageBitmap")
         val metricsScript = """
             (() => {
@@ -3661,14 +4568,15 @@ object HeadlessBrowserEngine {
         val scrollH = metrics.optDouble("scrollH", 0.0)
         val viewH = metrics.optDouble("viewH", 0.0).coerceAtLeast(1.0)
         val origScrollY = metrics.optInt("scrollY", 0)
-        val tileW = if (session.isHeaded) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
-        val tileH = if (session.isHeaded) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
+        val useHeadedDims = session.isHeaded && !forceOffscreen
+        val tileW = if (useHeadedDims) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
+        val tileH = if (useHeadedDims) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
         val scale = tileH.toDouble() / viewH
         val fullScrollHeightPx = Math.round(scrollH * scale).toInt().coerceAtLeast(tileH)
         val targetHeightPx = fullScrollHeightPx.coerceIn(tileH, maxHeightPx.coerceAtLeast(tileH))
         val truncated = fullScrollHeightPx > targetHeightPx
         if (targetHeightPx <= tileH) {
-            val single = captureSessionBitmap(session)
+            val single = captureSessionBitmap(session, forceOffscreen = forceOffscreen)
             return FullPageCapture(single.bitmap, truncated = false, scrollHeightPx = fullScrollHeightPx, captureMethod = single.method)
         }
 
@@ -3687,7 +4595,7 @@ object HeadlessBrowserEngine {
                 val actualCssY = (decodeJsValue(actualRaw) as? Number)?.toDouble() ?: targetCssY.toDouble()
                 val actualYPx = Math.round(actualCssY * scale).toInt().coerceIn(0, (targetHeightPx - 1).coerceAtLeast(0))
                 waitRafSettle(session)
-                val tileRes = captureSessionBitmap(session, softwareScrollOffsetY = actualYPx)
+                val tileRes = captureSessionBitmap(session, softwareScrollOffsetY = actualYPx, forceOffscreen = forceOffscreen)
                 lastMethod = tileRes.method
                 val tile = tileRes.bitmap
                 try {
@@ -3844,9 +4752,13 @@ object HeadlessBrowserEngine {
         return null
     }
 
-    private fun captureSessionBitmap(session: BrowserSession, softwareScrollOffsetY: Int? = null): CaptureBitmapResult {
-        // Path 1: Headed (Floating or FullScreen) -> GPU PixelCopy captures WebGL & video layers accurately.
-        if (session.isHeaded && !isMainThread()) {
+    private fun captureSessionBitmap(
+        session: BrowserSession,
+        softwareScrollOffsetY: Int? = null,
+        forceOffscreen: Boolean = false,
+    ): CaptureBitmapResult {
+        // Path 1: Headed (Floating during user interaction or FullScreen) -> GPU PixelCopy captures WebGL & video layers accurately.
+        if (session.isHeaded && !forceOffscreen && !isMainThread()) {
             waitRafSettle(session)
             awaitVisualStateCommit(session, 1_000L)
             captureHeadedPixelCopy(session)?.let { gpuBmp ->
@@ -3854,10 +4766,10 @@ object HeadlessBrowserEngine {
             }
         }
 
-        // Path 2: Headless GPU VirtualDisplay + ImageReader.
+        // Path 2: Headless / normalized-viewport GPU VirtualDisplay + ImageReader.
         // Arm captureRequested & frameWaitLatch *before* committing rAF + visualState so the
         // resulting GPU-composited WebGL frame is never dropped by OnImageAvailableListener.
-        if (!session.isHeaded && session.hardware && session.virtualDisplay != null && session.imageReader != null) {
+        if ((!session.isHeaded || forceOffscreen) && session.hardware && session.virtualDisplay != null && session.imageReader != null) {
             requireBackgroundThread("captureSessionBitmap")
             val frameLatch = CountDownLatch(1)
             session.captureRequested.set(true)
@@ -3905,8 +4817,9 @@ object HeadlessBrowserEngine {
 
         // Path 3: Software Canvas fallback (used only when hardware VirtualDisplay & PixelCopy are unavailable).
         awaitVisualStateCommit(session)
-        val targetW = if (session.isHeaded) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
-        val targetH = if (session.isHeaded) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
+        val useHeadedDims = session.isHeaded && !forceOffscreen
+        val targetW = if (useHeadedDims) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
+        val targetH = if (useHeadedDims) session.webView.height.takeIf { it > 0 } ?: session.height else session.height
         val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val drawOnMain: () -> Unit = {
