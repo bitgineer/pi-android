@@ -6,6 +6,8 @@ HyperFrames seeks each frame on its own, so motion must be a function of time, n
 
 - Register the timeline last. Building inside `document.fonts.ready.then(…)` or another async callback is fine if you register at the end of it; registering first renders blank (`gsap_timeline_registered_before_async_build`).
 - Place tweens at absolute seconds (`tl.to(el, {…}, 2.4)`). Set start states in the tween (`fromTo`), not in CSS.
+- A later `fromTo` on an element that already has an earlier tween needs `immediateRender: false`, or it overwrites the element's initial state before its start time.
+- For SVG line draw-ons (`stroke-dasharray` / `stroke-dashoffset`), initialize the hidden dash state in CSS so frame 0 seeks immediately without waiting for JS layout.
 - Measure layout once before building tweens, never inside `onUpdate`.
 - Finite repeats only: `repeat: Math.max(0, Math.floor(duration / cycle) - 1)`.
 - Seed randomness with a small PRNG (mulberry32).

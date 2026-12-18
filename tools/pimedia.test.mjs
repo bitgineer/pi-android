@@ -302,13 +302,48 @@ test("CLI upstream parity: init, docs, info, multi-timestamp still, --target-siz
 		// 5. `--target-size-mb` & `--vars` forwarded cleanly to `/app/studio/render`
 		await execFileAsync(
 			wrapperPath,
-			["render", projDir, "--target-size-mb", "0.5", "--vars", '{"title":"Custom"}', "-o", join(dir, "out.mp4")],
+			["render", projDir, "--target-size-mb", "0.5", "--vars", '{"title":"Custom"}', "--save", "--no-overwrite", "-o", join(dir, "out.mp4")],
 			{ env },
 		);
 		const renderReq = requests[requests.length - 1];
 		assert.equal(renderReq.url, "/app/studio/render");
 		assert.equal(renderReq.body.targetSizeMb, 0.5);
 		assert.deepEqual(renderReq.body.variables, { title: "Custom" });
+		assert.equal(renderReq.body.saveToGallery, true);
+		assert.equal(renderReq.body.overwrite, false);
+
+		// 6. `pimedia render check .` and `pimedia render check index.html` route as projectDir / htmlPath (never timeline JSON)
+		await execFileAsync(wrapperPath, ["render", "check", "."], { env, cwd: projDir });
+		const checkDotReq = requests[requests.length - 1];
+		assert.equal(checkDotReq.url, "/app/studio/check");
+		assert.equal(checkDotReq.body.projectDir, projDir);
+		assert.equal(checkDotReq.body.htmlPath, undefined);
+
+		await execFileAsync(wrapperPath, ["render", "check", "index.html"], { env, cwd: projDir });
+		const checkHtmlReq = requests[requests.length - 1];
+		assert.equal(checkHtmlReq.url, "/app/studio/check");
+		assert.equal(checkHtmlReq.body.htmlPath, join(projDir, "index.html"));
+		assert.equal(checkHtmlReq.body.projectDir, undefined);
+
+		// 7. Batch `pimedia media analyze-audio` & `probe` with --timeline --max-timeline-points
+		await execFileAsync(
+			wrapperPath,
+			["media", "analyze-audio", join(dir, "a.mp4"), join(dir, "b.mp4"), "--timeline", "--max-timeline-points", "60"],
+			{ env },
+		);
+		const audioBatchReq = requests[requests.length - 1];
+		assert.equal(audioBatchReq.url, "/app/media/analyze_audio");
+		assert.deepEqual(audioBatchReq.body.sources, [join(dir, "a.mp4"), join(dir, "b.mp4")]);
+		assert.equal(audioBatchReq.body.timeline, true);
+		assert.equal(audioBatchReq.body.maxTimelinePoints, 60);
+
+		// 8. `pimedia media save` defaults overwrite=true and honors --no-overwrite
+		await execFileAsync(wrapperPath, ["media", "save", join(dir, "out.mp4"), "--name", "final.mp4"], { env });
+		assert.equal(requests[requests.length - 1].url, "/app/media/save");
+		assert.equal(requests[requests.length - 1].body.overwrite, true);
+
+		await execFileAsync(wrapperPath, ["media", "save", join(dir, "out.mp4"), "--no-overwrite"], { env });
+		assert.equal(requests[requests.length - 1].body.overwrite, false);
 	} finally {
 		server.close();
 		await rm(dir, { recursive: true, force: true });

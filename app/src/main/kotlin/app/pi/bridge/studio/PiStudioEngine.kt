@@ -1144,6 +1144,12 @@ object PiStudioEngine {
             val tempFiles = Collections.synchronizedList(ArrayList<File>())
             val saveToGallery = spec.optBoolean("saveToGallery", false) ||
                 spec.optJSONObject("output")?.optBoolean("saveToGallery", false) == true
+            val overwriteGallery = when {
+                spec.has("overwrite") && !spec.isNull("overwrite") -> spec.optBoolean("overwrite", true)
+                spec.optJSONObject("output")?.has("overwrite") == true && !spec.optJSONObject("output")!!.isNull("overwrite") ->
+                    spec.optJSONObject("output")!!.optBoolean("overwrite", true)
+                else -> true
+            }
             val galleryAlbum = spec.optString("album", "").takeIf { !spec.isNull("album") && it.isNotBlank() }
                 ?: spec.optJSONObject("output")?.let { o -> o.optString("album", "").takeIf { !o.isNull("album") && it.isNotBlank() } }
 
@@ -1156,6 +1162,7 @@ object PiStudioEngine {
                             sourcePath = outFile.absolutePath,
                             displayName = null,
                             album = galleryAlbum,
+                            overwrite = overwriteGallery,
                         )
                     }.onSuccess { saved ->
                         resultJson.put("gallery", saved)

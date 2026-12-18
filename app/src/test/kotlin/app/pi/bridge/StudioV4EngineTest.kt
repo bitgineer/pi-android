@@ -957,4 +957,160 @@ class StudioV4EngineTest {
         assertTrue(shimmed.contains("fitTextFontSize"))
         assertTrue(shimmed.contains("pretext"))
     }
+
+    @Test
+    fun `Tier 2 transparent video overlay uses true-alpha software surface and auto-transparentizes video ancestors`() {
+        // 1. Hardware VirtualDisplay squashes alpha to 1.0, so transparent video overlays MUST use software ARGB surface
+        assertTrue(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = true))
+        assertFalse(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = false))
+
+        // 2. Clock shim injects transparent root CSS + video hiding + transparentizeVideoAncestors when transparentBg=true
+        val shimmedOverlay = StudioGpuEffects.injectDeterministicClockShim(
+            html = "<html><head><style>body,#root{background:#000;}</style></head><body><div id=\"root\" data-composition-id=\"main\" data-width=\"1080\" data-height=\"1920\" data-duration=\"5s\"><div class=\"wrap\" style=\"background:#111\"><video src=\"a.mp4\"></video></div><div class=\"card\">Caption</div></div></body></html>",
+            authoredW = 1080,
+            authoredH = 1920,
+            renderW = 1080,
+            renderH = 1920,
+            transparentBg = true,
+        )
+        assertTrue(shimmedOverlay.contains("var __piTransparentBg = true;"))
+        assertTrue(shimmedOverlay.contains("[data-composition-id]{background:transparent!important;"))
+        assertTrue(shimmedOverlay.contains("function transparentizeVideoAncestors()"))
+        assertTrue(shimmedOverlay.contains("video{opacity:0!important;visibility:hidden!important;background:transparent!important;}"))
+
+        // 3. StudioTimelineIr supports data-media-start and emits actionable lints
+        val htmlWithIssues = """
+            <!doctype html>
+            <html>
+            <head>
+              <style>html, body { background: #000; }</style>
+              <script src="https://cdn.example.com/gsap.min.js"></script>
+            </head>
+            <body>
+              <div id="root" data-composition-id="demo" data-width="1080" data-height="1920" data-duration="5s">
+                <video id="v1" src="/w/a.mp4" data-start="0s" data-media-start="1.5s" data-duration="4s" data-volume="80" style="transform:scale(1.1);"></video>
+                <audio id="bgm" src="/w/bgm.mp3" data-start="0s" data-media-start="2s" data-volume="loud"></audio>
+                <div class="title">Hello</div>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val ir = StudioTimelineIr.compileHyperFramesHtml(htmlWithIssues, baseDir = null, overrides = null)
+        assertEquals(1500L, ir.videoClips[0].inMs)
+        assertEquals(2000L, ir.audioTracks[0].inMs)
+        assertEquals(3.98f, ir.videoClips[0].volume, 1e-3f)
+        val rules = ir.issues.map { it.rule }.toSet()
+        assertTrue("Expected video-with-opaque-root-bg warning, got $rules", "video-with-opaque-root-bg" in rules)
+        assertTrue("Expected video-css-transform-note warning, got $rules", "video-css-transform-note" in rules)
+        assertTrue("Expected media-invalid-data-volume warning, got $rules", "media-invalid-data-volume" in rules)
+        assertTrue("Expected network-external-script warning, got $rules", "network-external-script" in rules)
+    }
+
+    @Test
+    fun `DeviceBridgeController syncBytesIfChanged overwrites stale pimedia bytes and skips identical content`() {
+        val dir = kotlin.io.path.createTempDirectory("pi-sync-test").toFile()
+        try {
+            val target = File(dir, ".bridge/pimedia.mjs")
+            val oldBytes = "#!/usr/bin/env node\nconsole.log('old');\n".toByteArray(Charsets.UTF_8)
+            val newBytes = "console.log('new v4.5.0');\n".toByteArray(Charsets.UTF_8)
+            target.parentFile!!.mkdirs()
+            target.writeBytes(oldBytes)
+
+            assertTrue("Stale pimedia.mjs must be overwritten", DeviceBridgeController.syncBytesIfChanged(newBytes, target))
+            assertEquals("console.log('new v4.5.0');\n", target.readText(Charsets.UTF_8))
+            assertFalse("Identical bytes must fast-path without rewriting", DeviceBridgeController.syncBytesIfChanged(newBytes, target))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `SilenceSpeechDetector detects speech over BGM while still rejecting pure instrumental BGM and downsampling timeline`() {
+        val sr = 16_000
+
+        // 1. Pure rhythmic instrumental BGM (10s): bass 110Hz + hi-hat 5kHz + steady chord pad 600Hz -> MUST stay isLikelyMusic=true
+        val pureBgm = AudioDspMath.SilenceSpeechDetector(sr)
+        for (i in 0 until sr * 10) {
+            val t = i.toDouble() / sr
+            val beatPhase = (t * 2.0) % 1.0 // 120 BPM
+            val kickEnv = kotlin.math.exp(-beatPhase * 12.0)
+            val sample = 0.22 * kickEnv * sin(2.0 * PI * 110.0 * t) +
+                0.08 * sin(2.0 * PI * 600.0 * t) +
+                0.08 * sin(2.0 * PI * 5000.0 * t)
+            pureBgm.pushMonoSample(sample)
+        }
+        val bgmRes = pureBgm.finish(10_000L)
+        assertTrue("Pure instrumental BGM must remain isLikelyMusic=true: $bgmRes", bgmRes.isLikelyMusic)
+        assertTrue("Pure instrumental BGM must not emit false speech ranges: ${bgmRes.speechRanges}", bgmRes.speechRanges.isEmpty())
+        assertFalse("Pure instrumental BGM must not set hasSpeechOverMusic", bgmRes.hasSpeechOverMusic)
+
+        // 2. BGM (0-4s) + syllabic human voice over BGM (4-10s): MUST detect speech starting around 4s!
+        val mixed = AudioDspMath.SilenceSpeechDetector(sr)
+        for (i in 0 until sr * 10) {
+            val t = i.toDouble() / sr
+            val beatPhase = (t * 2.0) % 1.0
+            val kickEnv = kotlin.math.exp(-beatPhase * 12.0)
+            val bgm = 0.16 * kickEnv * sin(2.0 * PI * 110.0 * t) +
+                0.04 * sin(2.0 * PI * 600.0 * t) +
+                0.06 * sin(2.0 * PI * 5000.0 * t)
+            val voice = if (t >= 4.0) {
+                // Syllabic 3.5 Hz envelope with brief inter-syllable dips in 500-1800 Hz voice formant band
+                val syl = (0.5 + 0.5 * sin(2.0 * PI * 3.5 * (t - 4.0))).let { it * it * it }
+                0.30 * syl * (
+                    0.55 * sin(2.0 * PI * 520.0 * t) +
+                        0.35 * sin(2.0 * PI * 1150.0 * t) +
+                        0.20 * sin(2.0 * PI * 1850.0 * t)
+                    )
+            } else {
+                0.0
+            }
+            mixed.pushMonoSample((bgm + voice).coerceIn(-0.98, 0.98))
+        }
+        val mixedRes = mixed.finish(10_000L)
+        assertTrue("Speech over BGM must set hasSpeechOverMusic=true: $mixedRes", mixedRes.hasSpeechOverMusic)
+        assertFalse("Speech over BGM must NOT be misclassified as pure music: $mixedRes", mixedRes.isLikelyMusic)
+        assertTrue("Speech over BGM must detect speechRanges: $mixedRes", mixedRes.speechRanges.isNotEmpty())
+        assertTrue("Speech over BGM must have speechRatio > 0.35, got ${mixedRes.speechRatio}", mixedRes.speechRatio > 0.35)
+        assertTrue(
+            "Detected speech should begin around 4s (>= 3200ms), got ${mixedRes.speechRanges.first().startMs}",
+            mixedRes.speechRanges.first().startMs >= 3_200L,
+        )
+
+        // 3. Timeline curve downsampling keeps JSON compact while preserving peak maxima
+        val rawCurve = List(2400) { idx ->
+            doubleArrayOf(idx * 100.0, -16.0, if (idx == 1234) -0.1 else -8.0, if (idx == 1234) 0.5 else 0.0, 0.0)
+        }
+        val report = app.pi.bridge.media.AudioAnalysisReport(
+            sampleRate = 48_000,
+            channelCount = 2,
+            durationMs = 240_000L,
+            integratedLufs = -16.0,
+            maxMomentaryLufs = -12.0,
+            maxShortTermLufs = -14.0,
+            loudnessRangeLu = 6.0,
+            truePeakDbtp = -0.1,
+            samplePeakDbfs = -0.1,
+            rmsDbfs = -16.0,
+            bpm = 120.0,
+            bpmConfidence = 0.8,
+            beatsMs = emptyList(),
+            onsetsMs = emptyList(),
+            silenceRanges = emptyList(),
+            speechRanges = mixedRes.speechRanges,
+            waveformPeaks = emptyList(),
+            hasSpeechOverMusic = true,
+            timelineCurve = rawCurve,
+        )
+        val json = report.toJson(summary = true, includeTimeline = true, maxTimelinePoints = 60)
+        assertEquals(2400, json.getInt("timelineTotalPoints"))
+        assertTrue(json.getBoolean("timelineDownsampled"))
+        assertTrue(json.getBoolean("hasSpeechOverMusic"))
+        val curve = json.getJSONArray("curve")
+        assertEquals(60, curve.length())
+        var sawPeak = false
+        for (i in 0 until curve.length()) {
+            if (curve.getJSONArray(i).getDouble(2) >= -0.2) sawPeak = true
+        }
+        assertTrue("Downsampled timeline must preserve bucket peak maxima", sawPeak)
+    }
 }

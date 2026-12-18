@@ -321,17 +321,45 @@ object StudioTimelineIr {
             val rawStart = attrOrParent("data-start")
             val startMs = parseDurationMs(rawStart) ?: 0L
             val speed = (el.attr("data-speed").ifBlank { el.attr("data-playback-rate") }).toFloatOrNull()?.coerceIn(0.25f, 8f) ?: 1f
-            val inMs = parseDurationMs(attrOrParent("data-in", "in", "data-trim-start", "data-source-start", "data-src-start")) ?: 0L
+            val inMs = parseDurationMs(attrOrParent("data-in", "in", "data-media-start", "data-trim-start", "data-source-start", "data-src-start")) ?: 0L
             val rawOutMs = parseDurationMs(attrOrParent("data-out", "out", "data-trim-end", "data-source-end", "data-src-end"))
             val rawDurMs = parseDurationMs(attrOrParent("data-duration"))
             val outMs = rawOutMs ?: rawDurMs?.let { inMs + (it * speed.toDouble()).roundToLong().coerceAtLeast(1L) }
             val durMs = rawDurMs ?: rawOutMs?.let { ((it - inMs).coerceAtLeast(0L) / speed.toDouble()).roundToLong() }
             val muted = el.hasAttr("muted") || el.attr("data-muted") == "true" || el.attr("data-has-audio") == "false"
-            val vol = el.attr("data-volume").toFloatOrNull()?.coerceIn(0f, 4f) ?: 1f
+            val rawVolAttr = el.attr("data-volume").trim()
+            if (rawVolAttr.isNotEmpty()) {
+                val parsedVol = rawVolAttr.toFloatOrNull()
+                if (parsedVol == null || parsedVol < 0f || parsedVol > 3.98f) {
+                    issues.add(
+                        LintIssue(
+                            severity = "warning",
+                            rule = "media-invalid-data-volume",
+                            message = "<video id=\"${el.id().ifBlank { "video_$idx" }}\"> 的 data-volume=\"$rawVolAttr\" 无效或超出 0..3.98（1.0 = 0 dB，3.98 = +12 dB）。",
+                            fix = "请改为 0 到 3.98 之间的线性增益数字（例如 0.8 或 1.0）。",
+                        ),
+                    )
+                }
+            }
+            val vol = rawVolAttr.toFloatOrNull()?.coerceIn(0f, 3.98f) ?: 1f
             val fadeIn = parseDurationMs(el.attr("data-fade-in")) ?: 0L
             val fadeOut = parseDurationMs(el.attr("data-fade-out")) ?: 0L
             val rect = parseElementRect(el, authoredW, authoredH)
             val zIdx = el.attr("data-z").toIntOrNull() ?: 0
+            val videoInlineStyle = el.attr("style").lowercase(Locale.US)
+            val parentInlineStyle = el.parent()?.takeIf { it != compRoot && it.children().size == 1 }?.attr("style")?.lowercase(Locale.US).orEmpty()
+            val hasVideoCssTransform = Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(videoInlineStyle) ||
+                Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(parentInlineStyle)
+            if (hasVideoCssTransform || !rect.isFullFrame()) {
+                issues.add(
+                    LintIssue(
+                        severity = "warning",
+                        rule = "video-css-transform-note",
+                        message = "<video id=\"${el.id().ifBlank { "video_$idx" }}\"> 由 Media3 硬件全屏解码，CSS transform/filter/clip-path 仅作用于 HTML 叠加层而不会直接缩放/移动底层视频画面。",
+                        fix = "请保持底层 <video> 全屏铺满，并把动画/遮罩/边框卡片放在独立的兄弟 HTML 叠加层元素上。",
+                    ),
+                )
+            }
             videoClips.add(
                 VideoClipIr(
                     id = el.id().ifBlank { "video_$idx" },
@@ -361,12 +389,26 @@ object StudioTimelineIr {
             val src = el.attr("src").ifBlank { el.selectFirst("source")?.attr("src").orEmpty() }.trim()
             if (src.isEmpty()) continue
             val startMs = parseDurationMs(el.attr("data-start")) ?: 0L
-            val inMs = parseDurationMs(el.attr("data-in")) ?: 0L
+            val inMs = parseDurationMs(el.attr("data-in").ifBlank { el.attr("data-media-start") }) ?: 0L
             val rawOutMs = parseDurationMs(el.attr("data-out"))
             val rawDurMs = parseDurationMs(el.attr("data-duration"))
             val outMs = rawOutMs ?: rawDurMs?.let { inMs + it }
             val durMs = rawDurMs ?: rawOutMs?.let { (it - inMs).coerceAtLeast(0L) }
-            val vol = el.attr("data-volume").toFloatOrNull()?.coerceIn(0f, 4f) ?: 1f
+            val rawVolAttr = el.attr("data-volume").trim()
+            if (rawVolAttr.isNotEmpty()) {
+                val parsedVol = rawVolAttr.toFloatOrNull()
+                if (parsedVol == null || parsedVol < 0f || parsedVol > 3.98f) {
+                    issues.add(
+                        LintIssue(
+                            severity = "warning",
+                            rule = "media-invalid-data-volume",
+                            message = "<audio id=\"${el.id().ifBlank { "audio_$idx" }}\"> 的 data-volume=\"$rawVolAttr\" 无效或超出 0..3.98（1.0 = 0 dB，3.98 = +12 dB）。",
+                            fix = "请改为 0 到 3.98 之间的线性增益数字（例如 0.35 或 1.0）。",
+                        ),
+                    )
+                }
+            }
+            val vol = rawVolAttr.toFloatOrNull()?.coerceIn(0f, 3.98f) ?: 1f
             val fadeIn = parseDurationMs(el.attr("data-fade-in")) ?: 0L
             val fadeOut = parseDurationMs(el.attr("data-fade-out")) ?: 0L
             val loop = el.hasAttr("loop") || el.attr("data-loop") == "true"
@@ -406,6 +448,22 @@ object StudioTimelineIr {
             )
         }
 
+        // Warn when external network scripts are referenced (mobile offline/slow CDN reliability)
+        val externalScripts = doc.select("script[src]").mapNotNull { s ->
+            val src = s.attr("src").trim()
+            if (src.startsWith("http://", ignoreCase = true) || src.startsWith("https://", ignoreCase = true)) src else null
+        }
+        if (externalScripts.isNotEmpty()) {
+            issues.add(
+                LintIssue(
+                    severity = "warning",
+                    rule = "network-external-script",
+                    message = "检测到外网脚本依赖（${externalScripts.first()}），离线或弱网环境下可能拖慢或卡住首帧渲染。",
+                    fix = "建议将脚本下载到工程本地并通过相对路径引入，或使用离线 pimedia catalog 组件。",
+                ),
+            )
+        }
+
         // Determine if there are real HTML graphics beyond bare <video>/<audio> tags and empty wrapper divs
         val clone = doc.body()?.clone()
         clone?.select("video,audio,source,script,style")?.remove()
@@ -419,6 +477,31 @@ object StudioTimelineIr {
                 }
             )
         val hasHtmlGraphics = hasVisualNonEmptyElements || videoClips.isEmpty()
+
+        // Warn when <video> coexists with an explicit opaque root/body background so authors understand Tier 2 transparency
+        if (videoClips.isNotEmpty() && hasHtmlGraphics) {
+            val combinedStyles = doc.select("style:not([data-pi-vars=1])").joinToString("\n") { it.data() }
+            val rootStyle = compRoot?.attr("style").orEmpty()
+            val bodyStyle = doc.body()?.attr("style").orEmpty()
+            val explicitOpaqueBg = (
+                Regex("""background(?:-color)?\s*:\s*(?!transparent\b|none\b|rgba\([^)]*,\s*0(?:\.0+)?\s*\))[^;}\n]+""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(rootStyle) ||
+                    Regex("""background(?:-color)?\s*:\s*(?!transparent\b|none\b|rgba\([^)]*,\s*0(?:\.0+)?\s*\))[^;}\n]+""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(bodyStyle) ||
+                    Regex("""(?:html|body|#root|\[data-composition-id[^\]]*\])[^{]*\{[^}]*background(?:-color)?\s*:\s*(?!transparent\b|none\b|rgba\([^)]*,\s*0(?:\.0+)?\s*\))""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(combinedStyles)
+                )
+            if (explicitOpaqueBg) {
+                issues.add(
+                    LintIssue(
+                        severity = "warning",
+                        rule = "video-with-opaque-root-bg",
+                        message = "检测到带 <video> 的合成设置了非透明的根背景色（渲染时引擎已自动透明化 html/body/视频祖先容器，避免遮黑底层视频）。",
+                        fix = "建议显式为 html、body 及 [data-composition-id] 设置 background: transparent，把遮罩/字幕底色放在独立叠加层元素上。",
+                    ),
+                )
+            }
+        }
 
         val assembled = doc.outerHtml()
         val staticPromotable = hasHtmlGraphics && isHtmlStaticPromotable(authoredHtmlForStaticCheck)

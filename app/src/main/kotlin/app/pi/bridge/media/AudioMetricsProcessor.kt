@@ -134,6 +134,7 @@ data class AudioAnalysisReport(
     val activeRanges: List<AudioDspMath.TimeIntervalMs> = speechRanges,
     val speechRatio: Double = 0.0,
     val isLikelyMusic: Boolean = false,
+    val hasSpeechOverMusic: Boolean = false,
     val timelineCurve: List<DoubleArray> = emptyList(),
     val audioAnomalies: List<JSONObject> = emptyList(),
 ) {
@@ -145,6 +146,7 @@ data class AudioAnalysisReport(
         includeOnsets: Boolean = !summary,
         includeWaveform: Boolean = !summary,
         includeTimeline: Boolean = false,
+        maxTimelinePoints: Int? = null,
     ): JSONObject = JSONObject().apply {
         put("sampleRate", sampleRate)
         put("channelCount", channelCount)
@@ -162,6 +164,7 @@ data class AudioAnalysisReport(
         put("onsetCount", onsetsMs.size)
         put("speechRatio", speechRatio)
         put("isLikelyMusic", isLikelyMusic)
+        put("hasSpeechOverMusic", hasSpeechOverMusic)
 
         if (summary) {
             put("summary", true)
@@ -211,9 +214,20 @@ data class AudioAnalysisReport(
             put("waveform", JSONArray().apply { waveformPeaks.forEach { put(it.toDouble()) } })
         }
         if (includeTimeline && timelineCurve.isNotEmpty()) {
+            val defaultLimit = if (summary) 120 else 240
+            val pointCap = (maxTimelinePoints ?: defaultLimit).coerceIn(16, 1000)
+            val sampled = downsampleTimelineCurve(timelineCurve, pointCap)
+            val stepMs = if (sampled.size >= 2) {
+                ((sampled[1][0] - sampled[0][0]).toLong()).coerceAtLeast(100L)
+            } else {
+                100L
+            }
             put("curveColumns", JSONArray(listOf("tMs", "shortTermLufs", "peakDbfs", "clippingPct", "dcOffset")))
+            put("timelineTotalPoints", timelineCurve.size)
+            put("timelineStepMs", stepMs)
+            put("timelineDownsampled", sampled.size < timelineCurve.size)
             val curveArr = JSONArray()
-            for (row in timelineCurve) {
+            for (row in sampled) {
                 val r = JSONArray()
                 r.put(row[0].toLong())
                 r.put(round2(row[1]))
@@ -227,6 +241,31 @@ data class AudioAnalysisReport(
             for (a in audioAnomalies) anomArr.put(a)
             put("anomalies", anomArr)
         }
+    }
+
+    private fun downsampleTimelineCurve(rows: List<DoubleArray>, maxPoints: Int): List<DoubleArray> {
+        if (rows.size <= maxPoints) return rows
+        val out = ArrayList<DoubleArray>(maxPoints)
+        val n = rows.size
+        for (b in 0 until maxPoints) {
+            val start = (b * n) / maxPoints
+            val end = (((b + 1) * n) / maxPoints).coerceAtLeast(start + 1).coerceAtMost(n)
+            val count = (end - start).toDouble()
+            val tMs = rows[start][0]
+            var lufsSum = 0.0
+            var peakMax = AudioDspMath.MIN_DB
+            var clipMax = 0.0
+            var dcMaxAbs = 0.0
+            for (i in start until end) {
+                val r = rows[i]
+                lufsSum += r[1]
+                if (r[2] > peakMax) peakMax = r[2]
+                if (r[3] > clipMax) clipMax = r[3]
+                if (abs(r[4]) > abs(dcMaxAbs)) dcMaxAbs = r[4]
+            }
+            out.add(doubleArrayOf(tMs, lufsSum / count, peakMax, clipMax, dcMaxAbs))
+        }
+        return out
     }
 
     private fun round2(v: Double): Double =
@@ -391,6 +430,7 @@ class AudioMetricsAnalyzerProcessor(
 
         val energyOnly = speechDetectionMode.trim().lowercase() == "energy"
         val beatConfirmsContinuousMusic = !energyOnly &&
+            !vad.hasSpeechOverMusic &&
             computeBeats &&
             durMs >= 8_000L &&
             beats.confidence >= 0.35 &&
@@ -426,6 +466,7 @@ class AudioMetricsAnalyzerProcessor(
             activeRanges = vad.activeRanges,
             speechRatio = finalSpeechRatio,
             isLikelyMusic = finalLikelyMusic,
+            hasSpeechOverMusic = vad.hasSpeechOverMusic && !beatConfirmsContinuousMusic,
             timelineCurve = timelineCurve,
             audioAnomalies = audioAnomalies,
         )

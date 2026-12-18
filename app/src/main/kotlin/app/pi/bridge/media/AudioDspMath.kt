@@ -913,6 +913,7 @@ object AudioDspMath {
         val avgVoiceBandRatio: Double = 0.0,
         val avgDipFraction: Double = 0.0,
         val isLikelyMusic: Boolean = false,
+        val hasSpeechOverMusic: Boolean = false,
     )
 
     /**
@@ -949,6 +950,7 @@ object AudioDspMath {
         private val frameRmsDb = ArrayList<Double>(256)
         private val framePeaks = ArrayList<Float>(256)
         private val frameVoiceRatio = ArrayList<Double>(256)
+        private val frameVoiceDb = ArrayList<Double>(256)
 
         fun pushMonoSample(sample: Double) {
             val a = abs(sample)
@@ -971,6 +973,8 @@ object AudioDspMath {
             val rms = sqrt(sumSq / count.toDouble())
             frameRmsDb.add(linearToDb(rms))
             framePeaks.add(peak.toFloat().coerceIn(0f, 1f))
+            val voiceRms = sqrt(voiceSq / count.toDouble())
+            frameVoiceDb.add(linearToDb(voiceRms))
             val bandTotal = lowSq + voiceSq + highSq
             val vRatio = if (bandTotal > 1e-12) (voiceSq / bandTotal).coerceIn(0.0, 1.0) else 0.0
             frameVoiceRatio.add(vRatio)
@@ -1069,6 +1073,7 @@ object AudioDspMath {
             val energyOnly = speechDetectionMode.trim().lowercase() == "energy"
             val speech = ArrayList<TimeIntervalMs>()
             var musicSegments = 0
+            var hasSpeechOverMusic = false
             if (energyOnly) {
                 speech.addAll(activeRanges)
             } else {
@@ -1110,7 +1115,17 @@ object AudioDspMath {
                             (activeDurationRatio > 0.88 && durMs >= 8_000L && segVoiceRatio < 0.78 && segDipFrac < 0.14)
                         )
                     if (poorVoiceSpectrum || sustainedNonSpeech || flatTestTone) {
-                        musicSegments++
+                        val embeddedSpeech = if (seg.durationMs >= 2_000L && !flatTestTone) {
+                            detectSpeechOverMusicSubRanges(sIdx, eIdx, durMs)
+                        } else {
+                            emptyList()
+                        }
+                        if (embeddedSpeech.isNotEmpty()) {
+                            speech.addAll(embeddedSpeech)
+                            hasSpeechOverMusic = true
+                        } else {
+                            musicSegments++
+                        }
                     } else {
                         speech.add(seg)
                     }
@@ -1150,7 +1165,96 @@ object AudioDspMath {
                 avgVoiceBandRatio = (avgVoiceBandRatio * 1000.0).roundToInt() / 1000.0,
                 avgDipFraction = (avgDipFraction * 1000.0).roundToInt() / 1000.0,
                 isLikelyMusic = isLikelyMusic,
+                hasSpeechOverMusic = hasSpeechOverMusic,
             )
+        }
+
+        /**
+         * Windowed voice-band (300–3400 Hz) speech-over-music detector for continuous BGM beds
+         * where dialogue enters mid-clip or sits on top of steady music without dropping to silence.
+         *
+         * Pure instrumental BGM stays rejected because kicks/bass (<250 Hz), hi-hats (>3.8 kHz),
+         * and steady chord pads lack simultaneous voice-band prominence AND 3–8 Hz syllabic modulation.
+         */
+        private fun detectSpeechOverMusicSubRanges(
+            sIdx: Int,
+            eIdx: Int,
+            totalDurMs: Long,
+        ): List<TimeIntervalMs> {
+            val len = eIdx - sIdx
+            val winFrames = 25 // 500ms
+            val stepFrames = 5 // 100ms
+            if (len < winFrames) return emptyList()
+
+            val voiceDbs = DoubleArray(len) { frameVoiceDb[sIdx + it] }
+            val voiceRatios = DoubleArray(len) { frameVoiceRatio[sIdx + it] }
+            val sortedVoiceDbs = voiceDbs.copyOf().also { it.sort() }
+            val sortedVoiceRatios = voiceRatios.copyOf().also { it.sort() }
+            val p25Idx = ((len - 1) * 0.25).toInt().coerceIn(0, len - 1)
+            val bgVoiceFloorDb = sortedVoiceDbs[p25Idx]
+            val bgVoiceRatioFloor = sortedVoiceRatios[p25Idx]
+
+            val rawWindows = ArrayList<TimeIntervalMs>()
+            var pos = sIdx
+            while (pos + winFrames <= eIdx) {
+                var vDbSum = 0.0
+                var vRatioSum = 0.0
+                var vMin = Double.POSITIVE_INFINITY
+                var vMax = Double.NEGATIVE_INFINITY
+                for (i in pos until pos + winFrames) {
+                    val vd = frameVoiceDb[i]
+                    vDbSum += vd
+                    vRatioSum += frameVoiceRatio[i]
+                    if (vd < vMin) vMin = vd
+                    if (vd > vMax) vMax = vd
+                }
+                val vMean = vDbSum / winFrames.toDouble()
+                val vRatio = vRatioSum / winFrames.toDouble()
+                var vVar = 0.0
+                for (i in pos until pos + winFrames) {
+                    val d = frameVoiceDb[i] - vMean
+                    vVar += d * d
+                }
+                val vStd = sqrt(vVar / winFrames.toDouble())
+                val vRange = (vMax - vMin).coerceAtLeast(0.0)
+                val vGainOverBg = vMean - bgVoiceFloorDb
+                val vRatioLift = vRatio - bgVoiceRatioFloor
+
+                val audibleVoice = vMean >= thresholdDb + 6.0 && vRatio >= 0.34
+                val syllabicModulation = vStd >= 1.8 && vRange >= 5.0
+                val liftedOverBgm = (vGainOverBg >= 3.2 && vRatioLift >= 0.06) ||
+                    (vGainOverBg >= 5.0 && vRatio >= 0.45) ||
+                    (vRatio >= 0.60 && vRatioLift >= 0.12)
+                val strongContinuousVoiceOverBgm = vRatio >= 0.56 && vStd >= 2.6 && vRange >= 7.5
+
+                if (audibleVoice && syllabicModulation && (liftedOverBgm || strongContinuousVoiceOverBgm)) {
+                    val wStartMs = (pos * 20L).coerceAtMost(totalDurMs)
+                    val wEndMs = ((pos + winFrames) * 20L).coerceAtMost(totalDurMs)
+                    if (wEndMs > wStartMs) {
+                        rawWindows.add(TimeIntervalMs(wStartMs, wEndMs))
+                    }
+                }
+                pos += stepFrames
+            }
+
+            if (rawWindows.isEmpty()) return emptyList()
+
+            // Merge overlapping or nearby windows (<= 450ms inter-word pause) and drop < 400ms blips.
+            val merged = ArrayList<TimeIntervalMs>()
+            var curStart = rawWindows[0].startMs
+            var curEnd = rawWindows[0].endMs
+            for (i in 1 until rawWindows.size) {
+                val w = rawWindows[i]
+                if (w.startMs <= curEnd + 450L) {
+                    curEnd = max(curEnd, w.endMs)
+                } else {
+                    if (curEnd - curStart >= 400L) merged.add(TimeIntervalMs(curStart, curEnd))
+                    curStart = w.startMs
+                    curEnd = w.endMs
+                }
+            }
+            if (curEnd - curStart >= 400L) merged.add(TimeIntervalMs(curStart, curEnd))
+            return merged
         }
     }
 

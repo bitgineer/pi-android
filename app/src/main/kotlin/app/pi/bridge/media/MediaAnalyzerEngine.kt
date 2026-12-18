@@ -145,6 +145,84 @@ object MediaAnalyzerEngine {
     }
 
     /**
+     * Batch audio analysis over multiple sources with per-item error isolation so a single
+     * silent or video-only file never aborts the whole batch.
+     */
+    fun analyzeAudioBatch(
+        context: Context,
+        sources: List<String>,
+        startMs: Long = -1L,
+        endMs: Long = -1L,
+        silenceThresholdDb: Double = -38.0,
+        minSilenceMs: Long = 350L,
+        paddingMs: Long = 60L,
+        waveformBuckets: Int = 96,
+        computeBeats: Boolean = true,
+        speechDetectionMode: String = "auto",
+        summary: Boolean = true,
+        maxBeats: Int? = null,
+        maxOnsets: Int? = null,
+        includeBeats: Boolean = !summary,
+        includeOnsets: Boolean = !summary,
+        includeWaveform: Boolean = !summary,
+        includeTimeline: Boolean = false,
+        maxTimelinePoints: Int? = null,
+    ): JSONObject {
+        val appContext = context.applicationContext
+        val itemsArr = JSONArray()
+        var succeeded = 0
+        var failed = 0
+        for (src in sources) {
+            try {
+                val report = analyzeAudio(
+                    context = appContext,
+                    source = src,
+                    startMs = startMs,
+                    endMs = endMs,
+                    silenceThresholdDb = silenceThresholdDb,
+                    minSilenceMs = minSilenceMs,
+                    paddingMs = paddingMs,
+                    waveformBuckets = waveformBuckets,
+                    computeBeats = computeBeats,
+                    speechDetectionMode = speechDetectionMode,
+                )
+                val itemJson = report.toJson(
+                    summary = summary,
+                    maxBeats = maxBeats,
+                    maxOnsets = maxOnsets,
+                    includeBeats = includeBeats,
+                    includeOnsets = includeOnsets,
+                    includeWaveform = includeWaveform,
+                    includeTimeline = includeTimeline,
+                    maxTimelinePoints = maxTimelinePoints,
+                ).put("ok", true).put("source", src)
+                if (startMs >= 0L) {
+                    itemJson.put("startMs", startMs)
+                    itemJson.put("windowOffsetMs", startMs)
+                }
+                if (endMs > 0L) itemJson.put("endMs", endMs)
+                itemsArr.put(itemJson)
+                succeeded++
+            } catch (err: Exception) {
+                val msg = if (err is DeviceActionException) err.denial.toMessage() else (err.message ?: err::class.java.simpleName)
+                itemsArr.put(
+                    JSONObject()
+                        .put("ok", false)
+                        .put("source", src)
+                        .put("error", msg),
+                )
+                failed++
+            }
+        }
+        return JSONObject()
+            .put("mode", "batch")
+            .put("total", sources.size)
+            .put("succeeded", succeeded)
+            .put("failed", failed)
+            .put("items", itemsArr)
+    }
+
+    /**
      * Analyzes the mixed audio output of one or more [EditedMediaItemSequence]s + optional mastering
      * processors via official Media3 `ExperimentalAnalyzerModeFactory` (used for 2-pass exact LUFS
      * normalization and Track-0 auto-ducking speech detection).

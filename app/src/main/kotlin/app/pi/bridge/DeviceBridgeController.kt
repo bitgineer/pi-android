@@ -32,7 +32,7 @@ object DeviceBridgeController {
 
     private const val MEDIA_ASSETS_ROOT = "pi-media-v2"
     private const val MEDIA_V4_STAMP_NAME = ".pi-media-v4.stamp"
-    private const val MEDIA_V4_STAMP_VALUE = "v4.4.0"
+    private const val MEDIA_V4_STAMP_VALUE = "v4.5.0"
 
     private val CORE_MEDIA_SKILLS: List<String> = listOf(
         "android-media",
@@ -370,18 +370,20 @@ object DeviceBridgeController {
             val stampFile = File(skillsRoot, MEDIA_V4_STAMP_NAME)
             val stampMatches = stampFile.isFile && runCatching { stampFile.readText().trim() == MEDIA_V4_STAMP_VALUE }.getOrDefault(false)
 
-            // 1. Synchronously ensure pimedia.mjs + fixed-interpreter native CLI wrapper (<2ms)
+            // 1. Synchronously ensure pimedia.mjs + fixed-interpreter native CLI wrapper (<2ms).
+            // Always content-verify pimedia.mjs (45 KB, <1ms) so upgrades never leave a stale CLI
+            // behind even if the skills stamp matches.
             val bridgeDir = File(layout.hostAgentDir, ".bridge")
             val scriptHostFile = File(bridgeDir, "pimedia.mjs")
-            if (!stampMatches || !scriptHostFile.isFile) {
-                copyAssetFile(assets, "$MEDIA_ASSETS_ROOT/pimedia.mjs", scriptHostFile)
-            }
+            syncAssetFileIfChanged(assets, "$MEDIA_ASSETS_ROOT/pimedia.mjs", scriptHostFile)
             if (scriptHostFile.isFile) {
                 runCatching { scriptHostFile.setReadable(true, false) }
             }
             val binDir = layout.hostFdFile.parentFile
+            var canonicalWrapper: File? = null
             if (binDir != null && (binDir.isDirectory || binDir.mkdirs())) {
                 val wrapperFile = File(binDir, "pimedia")
+                canonicalWrapper = wrapperFile
                 val wrapperBody = buildPimediaWrapperScript(layout)
                 val isSymlink = runCatching {
                     Files.isSymbolicLink(wrapperFile.toPath()) ||
@@ -399,6 +401,7 @@ object DeviceBridgeController {
                     wrapperFile.setExecutable(true, false)
                 }
             }
+            cleanupLegacyPimediaShadows(layout, canonicalWrapper)
 
             // 2. Synchronously stage the 5 SKILL.md entry files (<3ms) so discovery never misses them
             for (skill in CORE_MEDIA_SKILLS) {
@@ -424,6 +427,74 @@ object DeviceBridgeController {
                         copyAssetTree(assets, "$MEDIA_ASSETS_ROOT/skills", skillsRoot)
                         File(skillsRoot, MEDIA_V4_STAMP_NAME).writeText(MEDIA_V4_STAMP_VALUE, Charsets.UTF_8)
                     }
+                }
+            }
+        }
+    }
+
+    private fun syncAssetFileIfChanged(
+        assets: android.content.res.AssetManager,
+        assetPath: String,
+        destFile: File,
+    ) {
+        runCatching {
+            val expected = assets.open(assetPath).use { it.readBytes() }
+            syncBytesIfChanged(expected, destFile)
+        }
+    }
+
+    internal fun syncBytesIfChanged(expected: ByteArray, destFile: File): Boolean {
+        val matches = destFile.isFile &&
+            destFile.length() == expected.size.toLong() &&
+            runCatching { destFile.readBytes().contentEquals(expected) }.getOrDefault(false)
+        if (matches) return false
+        destFile.parentFile?.mkdirs()
+        val tmp = File(destFile.parentFile, ".${destFile.name}.tmp")
+        FileOutputStream(tmp).use { output ->
+            output.write(expected)
+        }
+        if (!tmp.renameTo(destFile)) {
+            tmp.copyTo(destFile, overwrite = true)
+            tmp.delete()
+        }
+        runCatching { destFile.setReadable(true, false) }
+        return true
+    }
+
+    /**
+     * Removes any stale `pimedia` shadow script/symlink left in legacy directories
+     * (e.g. `~/.pi/agent/bin/pimedia`, `~/.local/bin/pimedia`) that could shadow the
+     * canonical wrapper on `PATH` and expose an outdated CLI or `#!/usr/bin/env node` shebang.
+     */
+    internal fun cleanupLegacyPimediaShadows(layout: ActiveSystemLayout, canonicalWrapper: File?) {
+        val canonicalPath = runCatching { canonicalWrapper?.canonicalPath }.getOrNull()
+        val candidates = listOf(
+            File(layout.hostAgentDir, "bin/pimedia"),
+            File(layout.hostHome, ".local/bin/pimedia"),
+            File(layout.hostHome, "bin/pimedia"),
+        )
+        for (candidate in candidates) {
+            runCatching {
+                val isSymlink = Files.isSymbolicLink(candidate.toPath())
+                if (!candidate.exists() && !isSymlink) return@runCatching
+                val candCanon = runCatching { candidate.canonicalPath }.getOrNull()
+                if (canonicalPath != null && candCanon == canonicalPath) return@runCatching
+                val isLegacyPiScript = if (isSymlink && !candidate.exists()) {
+                    true
+                } else {
+                    val head = candidate.takeIf { it.isFile }?.let { f ->
+                        runCatching {
+                            f.inputStream().use { ins ->
+                                val buf = ByteArray(2048)
+                                val n = ins.read(buf)
+                                if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                            }
+                        }.getOrNull()
+                    }.orEmpty()
+                    head.contains("pimedia.mjs") || head.contains("device-bridge.json") || head.contains("Pi Android")
+                }
+                if (isLegacyPiScript) {
+                    candidate.delete()
                 }
             }
         }

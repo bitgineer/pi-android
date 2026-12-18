@@ -172,7 +172,7 @@ const MediaLibraryParams = Type.Object(
 			"save",
 		] as const),
 		source: Type.Optional(Type.String({ description: "path or content:// URI" })),
-		sources: Type.Optional(Type.Array(Type.String(), { description: "batch inspect/frames/contact_sheet" })),
+		sources: Type.Optional(Type.Array(Type.String(), { description: "batch inspect/frames/contact_sheet/analyze_audio" })),
 		items: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()), { description: "frames: [{source,timestampsMs?,exact?,maxWidth?}]" })),
 		type: Type.Optional(StringEnum(["all", "video", "image", "audio"] as const)),
 		query: Type.Optional(Type.String()),
@@ -225,7 +225,9 @@ const MediaLibraryParams = Type.Object(
 		minShotDurationMs: Type.Optional(Type.Number()),
 		contactSheet: Type.Optional(Type.Boolean()),
 		compact: Type.Optional(Type.Boolean({ description: "inspect(sources): compact probe rows" })),
-		timeline: Type.Optional(Type.Boolean({ description: "analyze_audio: 100ms LUFS/peak/clip/DC curve+anomalies" })),
+		timeline: Type.Optional(Type.Boolean({ description: "analyze_audio: bounded LUFS/peak/clip/DC curve+anomalies" })),
+		maxTimelinePoints: Type.Optional(Type.Number({ description: "analyze_audio(timeline): max curve points 16..1000 (def 120 summary / 240 full)" })),
+		overwrite: Type.Optional(Type.Boolean({ description: "save: replace existing app-owned gallery entry with same displayName (def true)" })),
 		stepMs: Type.Optional(Type.Any({ description: "scan: ms or 'everyFrame' (def 33)" })),
 		region: Type.Optional(Type.Any({ description: "scan: 'full' or {x,y,w,h} normalized [0..1] or pixels" })),
 		detectors: Type.Optional(Type.Array(StringEnum(["black", "freeze", "scene"] as const))),
@@ -270,6 +272,7 @@ const StudioParams = Type.Object(
 		inlineImage: Type.Optional(Type.Boolean({ description: "Attach still or verifyFrames inline as ImageContent" })),
 		outputPath: Type.Optional(Type.String()),
 		saveToGallery: Type.Optional(Type.Boolean()),
+		overwrite: Type.Optional(Type.Boolean({ description: "saveToGallery: replace existing app-owned gallery entry with same name (def true)" })),
 		album: Type.Optional(Type.String()),
 		pageSize: Type.Optional(StringEnum(["a4", "letter", "legal", "a3", "a5"] as const)),
 		landscape: Type.Optional(Type.Boolean()),
@@ -644,7 +647,13 @@ export default async function (pi: ExtensionAPI) {
 				const lufs = `${d.integratedLufs.toFixed(1)} LUFS`;
 				const tp = typeof d.truePeakDbtp === "number" ? ` · ${d.truePeakDbtp.toFixed(1)} dBTP` : "";
 				const bpm = typeof d.bpm === "number" && d.bpm > 0 ? ` · ${d.bpm} BPM` : "";
-				const musicTag = d.isLikelyMusic ? " · music" : Array.isArray(d.speechRanges) ? ` · ${d.speechRanges.length} speech` : "";
+				const musicTag = d.hasSpeechOverMusic
+					? ` · speech+music (${Array.isArray(d.speechRanges) ? d.speechRanges.length : 0})`
+					: d.isLikelyMusic
+						? " · music"
+						: Array.isArray(d.speechRanges)
+							? ` · ${d.speechRanges.length} speech`
+							: "";
 				summary = theme.fg("success", `${lufs}${tp}${bpm}${musicTag}`);
 			} else if (Array.isArray(d.shots)) {
 				const cuts = typeof d.cutCount === "number" ? d.cutCount : Math.max(0, d.shots.length - 1);
@@ -653,7 +662,9 @@ export default async function (pi: ExtensionAPI) {
 			} else if (d.mode === "batch" && Array.isArray(d.items) && d.path) {
 				summary = theme.fg("success", `${d.columns ?? "?"}x${d.rows ?? "?"} batch sheet (${d.items.length} items) → ${d.path}`);
 			} else if (d.mode === "batch" && typeof d.succeeded === "number" && Array.isArray(d.items)) {
-				summary = theme.fg("success", `Inspected ${d.succeeded}/${d.items.length} item(s)`);
+				const first = d.items[0] as Record<string, unknown> | undefined;
+				const verb = first && typeof first.integratedLufs === "number" ? "Analyzed" : "Inspected";
+				summary = theme.fg("success", `${verb} ${d.succeeded}/${d.items.length} item(s)`);
 			} else if (Array.isArray(d.tiles) && d.path) {
 				summary = theme.fg("success", `${d.columns ?? "?"}x${d.rows ?? "?"} ${d.beatAligned ? "beat strip" : "strip"} → ${d.path}`);
 			} else if (Array.isArray(d.frames)) {
@@ -662,10 +673,10 @@ export default async function (pi: ExtensionAPI) {
 				summary = theme.fg("muted", `${d.items.length} media item(s)` + (d.partialAccess ? " [partial access]" : ""));
 			} else if (Array.isArray(d.albums)) {
 				summary = theme.fg("muted", `${d.albums.length} album(s)`);
+			} else if (d.displayName && d.location) {
+				summary = theme.fg("success", `${d.replaced ? "Replaced" : "Saved"} ${d.displayName} → ${d.location}`);
 			} else if (d.path) {
 				summary = theme.fg("success", `${d.path} ${formatBytesShort(d.bytes)}`.trim());
-			} else if (d.displayName && d.location) {
-				summary = theme.fg("success", `Saved ${d.displayName} → ${d.location}`);
 			} else if (d.kind) {
 				const dim = d.width && d.height ? ` ${d.width}x${d.height}` : "";
 				const dur = typeof d.durationMs === "number" && d.durationMs > 0 ? ` ${(d.durationMs / 1000).toFixed(1)}s` : "";

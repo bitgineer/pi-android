@@ -291,7 +291,15 @@ void main() {
 
                     mainHandler.post {
                         try {
-                            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                            // CRITICAL: Android VirtualDisplay + SurfaceFlinger composites onto an opaque
+                            // black display backing (alpha = 1.0 everywhere), which causes OES alpha
+                            // compositing (`base.rgb * (1.0 - ov.a)`) to completely obliterate the
+                            // Media3 hardware <video> underneath! Whenever transparentBackground is true
+                            // (HTML overlays on top of <video>), ALWAYS use the true-alpha ARGB_8888
+                            // Surface.lockCanvas + PorterDuff.Mode.CLEAR path so transparent pixels keep
+                            // ov.a = 0.0 and <video> shows through at 100% clarity.
+                            val preferSoftwareAlpha = shouldUseSoftwareAlphaSurface(transparentBackground)
+                            val dm = if (preferSoftwareAlpha) null else ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                             val vd = dm?.createVirtualDisplay(
                                 "PiStudioOes_${System.nanoTime()}",
                                 w,
@@ -307,13 +315,15 @@ void main() {
                                 else -> null
                             }
                             var wv: WebView
-                            if (vd != null && presContext != null) {
+                            if (!preferSoftwareAlpha && vd != null && presContext != null) {
                                 virtualDisplayRef.set(vd)
                                 val displayCtx = presContext.createDisplayContext(vd.display)
                                 val hwWv = createConfiguredWebView(displayCtx, software = false)
                                 val pres = object : android.app.Presentation(presContext, vd.display) {
                                     override fun onCreate(savedInstanceState: android.os.Bundle?) {
                                         super.onCreate(savedInstanceState)
+                                        window?.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
+                                        window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
                                         window?.setBackgroundDrawableResource(android.R.color.transparent)
                                         setContentView(hwWv, android.view.ViewGroup.LayoutParams(w, h))
                                     }
@@ -519,6 +529,9 @@ void main() {
         }
     }
 
+    internal fun shouldUseSoftwareAlphaSurface(transparentBackground: Boolean): Boolean =
+        transparentBackground
+
     internal fun injectDeterministicClockShim(
         html: String,
         authoredW: Int,
@@ -529,20 +542,27 @@ void main() {
     ): String {
         val sx = renderW.toDouble() / authoredW.coerceAtLeast(1).toDouble()
         val sy = renderH.toDouble() / authoredH.coerceAtLeast(1).toDouble()
-        val bgCss = if (transparentBg) "background:transparent!important;" else ""
+        val bgCss = if (transparentBg) "background:transparent!important;background-color:transparent!important;background-image:none!important;" else ""
+        val transparentOverlayRules = if (transparentBg) {
+            "[data-composition-id]{background:transparent!important;background-color:transparent!important;background-image:none!important;}\nvideo{opacity:0!important;visibility:hidden!important;background:transparent!important;}\n"
+        } else {
+            ""
+        }
         val scaleCss = if (abs(sx - 1.0) > 0.002 || abs(sy - 1.0) > 0.002) {
             "transform-origin:0 0;transform:scale($sx,$sy);"
         } else {
             ""
         }
+        val transparentBgFlag = if (transparentBg) "true" else "false"
         val shim = """
 <style data-pi-studio-shim="1">
 html{margin:0;padding:0;width:${renderW}px;height:${renderH}px;overflow:hidden;$bgCss}
 body{margin:0;padding:0;width:${authoredW}px;height:${authoredH}px;overflow:hidden;$bgCss$scaleCss}
-.pi-hf-clip-hidden{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}
+${transparentOverlayRules}.pi-hf-clip-hidden{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}
 </style>
 <script data-pi-studio-shim="1">
 (function(){
+  var __piTransparentBg = $transparentBgFlag;
   window.__piStudioTimeMs = 0;
   window.__piStudioAssetsReady = false;
   window.__piStudioSeekPending = 0;
@@ -758,16 +778,7 @@ body{margin:0;padding:0;width:${authoredW}px;height:${authoredH}px;overflow:hidd
     try { if (window.__hyperframes && typeof window.__hyperframes.seek === 'function') window.__hyperframes.seek(ms); } catch(e){}
     try { if (typeof window.__hyperframesSeek === 'function') window.__hyperframesSeek(ms); } catch(e){}
     try { if (typeof window.seekTo === 'function') window.seekTo(sec); } catch(e){}
-    try {
-      var mediaEls = document.querySelectorAll('video,audio');
-      for (var v = 0; v < mediaEls.length; v++) {
-        var me = mediaEls[v];
-        me.muted = true;
-        try { me.volume = 0; } catch(e){}
-        try { me.pause(); } catch(e){}
-        if (me.tagName === 'VIDEO') me.style.visibility = 'hidden';
-      }
-    } catch(e){}
+    silenceDomMedia();
     if (pendingPromises.length > 0) {
       window.__piStudioSeekPending = pendingPromises.length;
       Promise.all(pendingPromises.map(function(p){ return Promise.resolve(p).catch(function(){}); })).then(function(){
@@ -778,6 +789,23 @@ body{margin:0;padding:0;width:${authoredW}px;height:${authoredH}px;overflow:hidd
     window.__piStudioSeekPending = 0;
     return 1;
   };
+  function transparentizeVideoAncestors(){
+    if (!__piTransparentBg) return;
+    try {
+      var videos = document.querySelectorAll('video');
+      for (var i = 0; i < videos.length; i++) {
+        var cur = videos[i].parentElement;
+        while (cur && cur !== document.documentElement) {
+          if (cur.getAttribute && cur.getAttribute('data-keep-bg') !== 'true') {
+            cur.style.setProperty('background', 'transparent', 'important');
+            cur.style.setProperty('background-color', 'transparent', 'important');
+            cur.style.setProperty('background-image', 'none', 'important');
+          }
+          cur = cur.parentElement;
+        }
+      }
+    } catch(e){}
+  }
   function silenceDomMedia(){
     try {
       var mediaEls = document.querySelectorAll('video,audio');
@@ -786,8 +814,13 @@ body{margin:0;padding:0;width:${authoredW}px;height:${authoredH}px;overflow:hidd
         me.muted = true;
         try { me.volume = 0; } catch(e){}
         try { me.pause(); } catch(e){}
-        if (me.tagName === 'VIDEO') me.style.visibility = 'hidden';
+        if (me.tagName === 'VIDEO') {
+          me.style.setProperty('visibility', 'hidden', 'important');
+          me.style.setProperty('opacity', '0', 'important');
+          me.style.setProperty('background', 'transparent', 'important');
+        }
       }
+      transparentizeVideoAncestors();
     } catch(e){}
   }
   document.addEventListener('DOMContentLoaded', function(){

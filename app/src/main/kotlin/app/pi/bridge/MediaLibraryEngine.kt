@@ -2035,6 +2035,7 @@ object MediaLibraryEngine {
         displayName: String?,
         album: String?,
         job: MediaJobManager.JobHandle? = null,
+        overwrite: Boolean = true,
     ): JSONObject {
         val sourceUri = MediaPathResolver.resolveInputUri(context, sourcePath)
         val localFile = if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) File(sourceUri.path!!) else null
@@ -2077,50 +2078,115 @@ object MediaLibraryEngine {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/$albumName")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(collection, values)
-                ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "无法写入系统相册：$safeName"))
+            val relPathNoSlash = "$baseDir/$albumName"
+            val relPathWithSlash = "$relPathNoSlash/"
+
+            // When overwrite=true, try updating our app's existing MediaStore entry in-place
+            // (IS_PENDING=1 -> openOutputStream(existingUri, "wt") -> IS_PENDING=0) so Android
+            // never creates duplicate "clip (1).mp4" entries in Gallery. If the existing file is
+            // owned by another app (SecurityException), fall back cleanly to a fresh insert.
+            var uri: Uri? = null
+            var replacedExisting = false
             var writtenBytes = 0L
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    openStream(context, sourceUri).use { input ->
-                        val buf = ByteArray(COPY_BUFFER_BYTES)
-                        while (true) {
-                            if (job?.isCancelled == true) {
-                                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
+
+            if (overwrite) {
+                val existingUri = findExistingGalleryEntryQ(resolver, collection, safeName, relPathNoSlash, relPathWithSlash)
+                if (existingUri != null) {
+                    val pendingValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val updatedOk = runCatching {
+                        resolver.update(existingUri, pendingValues, null, null)
+                        var bytes = 0L
+                        resolver.openOutputStream(existingUri, "wt")?.use { out ->
+                            openStream(context, sourceUri).use { input ->
+                                val buf = ByteArray(COPY_BUFFER_BYTES)
+                                while (true) {
+                                    if (job?.isCancelled == true) {
+                                        throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
+                                    }
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        out.write(buf, 0, n)
+                                        bytes += n.toLong()
+                                    }
+                                }
                             }
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (n > 0) {
-                                out.write(buf, 0, n)
-                                writtenBytes += n.toLong()
+                        } ?: error("无法打开已存在相册条目的输出流")
+                        if (job?.isCancelled == true) {
+                            throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
+                        }
+                        val finalizeValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                            put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+                        }
+                        resolver.update(existingUri, finalizeValues, null, null)
+                        writtenBytes = bytes
+                        true
+                    }.onFailure { err ->
+                        runCatching {
+                            val clearPending = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                            resolver.update(existingUri, clearPending, null, null)
+                        }
+                        if (err is DeviceActionException) throw err
+                    }.getOrDefault(false)
+                    if (updatedOk) {
+                        uri = existingUri
+                        replacedExisting = true
+                    }
+                }
+            }
+
+            if (uri == null) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPathNoSlash)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val insertedUri = resolver.insert(collection, values)
+                    ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "无法写入系统相册：$safeName"))
+                try {
+                    resolver.openOutputStream(insertedUri)?.use { out ->
+                        openStream(context, sourceUri).use { input ->
+                            val buf = ByteArray(COPY_BUFFER_BYTES)
+                            while (true) {
+                                if (job?.isCancelled == true) {
+                                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
+                                }
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n > 0) {
+                                    out.write(buf, 0, n)
+                                    writtenBytes += n.toLong()
+                                }
                             }
                         }
+                    } ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "无法打开相册输出流。"))
+                    if (job?.isCancelled == true) {
+                        throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
                     }
-                } ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "无法打开相册输出流。"))
-                if (job?.isCancelled == true) {
-                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(insertedUri, values, null, null)
+                    uri = insertedUri
+                } catch (error: Exception) {
+                    runCatching { resolver.delete(insertedUri, null, null) }
+                    if (error is DeviceActionException) throw error
+                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "写入系统相册失败：${error.message}"))
                 }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            } catch (error: Exception) {
-                runCatching { resolver.delete(uri, null, null) }
-                if (error is DeviceActionException) throw error
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "写入系统相册失败：${error.message}"))
             }
-            // Query back actual DISPLAY_NAME & DATA path because MediaStore auto-renames collisions (e.g. "clip (1).mp4").
+
+            val finalUri = uri!!
+            // Query back actual DISPLAY_NAME & DATA path because MediaStore auto-renames unowned collisions (e.g. "clip (1).mp4").
             var actualDisplayName = safeName
             var resolvedMediaPath: String? = null
             runCatching {
                 @Suppress("DEPRECATION")
                 resolver.query(
-                    uri,
+                    finalUri,
                     arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA),
                     null,
                     null,
@@ -2132,15 +2198,16 @@ object MediaLibraryEngine {
                     }
                 }
             }
-            val galleryPath = resolvedMediaPath ?: "/storage/emulated/0/$baseDir/$albumName/$actualDisplayName"
+            val galleryPath = resolvedMediaPath ?: "/storage/emulated/0/$relPathNoSlash/$actualDisplayName"
             return JSONObject().apply {
-                put("uri", uri.toString())
+                put("uri", finalUri.toString())
                 put("path", galleryPath)
                 put("displayName", actualDisplayName)
                 put("requestedDisplayName", safeName)
                 put("mimeType", mime)
-                put("location", "$baseDir/$albumName")
+                put("location", relPathNoSlash)
                 put("bytes", localFile?.length() ?: writtenBytes)
+                put("replaced", replacedExisting)
             }
         }
 
@@ -2149,10 +2216,12 @@ object MediaLibraryEngine {
         var target: File? = null
         return try {
             targetDir.mkdirs()
-            val outFile = resolveUniqueFile(targetDir, safeName)
-            target = outFile
+            val outFile = if (overwrite) File(targetDir, safeName) else resolveUniqueFile(targetDir, safeName)
+            val replacedExisting = overwrite && outFile.exists()
+            val tmpFile = File(targetDir, ".${outFile.name}.${System.nanoTime()}.tmp")
+            target = tmpFile
             openStream(context, sourceUri).use { input ->
-                FileOutputStream(outFile).use { out ->
+                FileOutputStream(tmpFile).use { out ->
                     val buf = ByteArray(COPY_BUFFER_BYTES)
                     while (true) {
                         if (job?.isCancelled == true) {
@@ -2165,9 +2234,15 @@ object MediaLibraryEngine {
                 }
             }
             if (job?.isCancelled == true) {
-                runCatching { outFile.delete() }
+                runCatching { tmpFile.delete() }
                 throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "保存到相册已取消。"))
             }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            target = outFile
             MediaScannerConnection.scanFile(
                 context.applicationContext,
                 arrayOf(outFile.absolutePath),
@@ -2176,11 +2251,13 @@ object MediaLibraryEngine {
             )
             JSONObject().apply {
                 put("uri", Uri.fromFile(outFile).toString())
+                put("path", outFile.absolutePath)
                 put("displayName", outFile.name)
                 put("requestedDisplayName", safeName)
                 put("mimeType", mime)
                 put("location", outFile.absolutePath)
                 put("bytes", outFile.length())
+                put("replaced", replacedExisting)
             }
         } catch (error: DeviceActionException) {
             runCatching { target?.delete() }
@@ -2202,6 +2279,34 @@ object MediaLibraryEngine {
         }
     }
 
+    private fun findExistingGalleryEntryQ(
+        resolver: android.content.ContentResolver,
+        collection: Uri,
+        displayName: String,
+        relPathNoSlash: String,
+        relPathWithSlash: String,
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runCatching {
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+            val args = arrayOf(displayName, relPathWithSlash, relPathNoSlash)
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID),
+                selection,
+                args,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    android.content.ContentUris.withAppendedId(collection, id)
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
     /**
      * Asynchronous save-to-gallery job (`kind = "media_save"`) so publishing large rendered MP4s
      * to MediaStore never blocks HTTP request timeouts.
@@ -2211,6 +2316,7 @@ object MediaLibraryEngine {
         sourcePath: String,
         displayName: String?,
         album: String?,
+        overwrite: Boolean = true,
     ): JSONObject {
         val appContext = context.applicationContext
         val capturedCwd = MediaPathResolver.currentRequestCwd()
@@ -2222,7 +2328,7 @@ object MediaLibraryEngine {
             if (job.isCancelled) return@execute
             try {
                 val result = MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
-                    saveToGallery(appContext, sourcePath, displayName, album, job = job)
+                    saveToGallery(appContext, sourcePath, displayName, album, job = job, overwrite = overwrite)
                 }.apply { put("ok", true) }
                 if (!job.isCancelled) {
                     job.complete(result)

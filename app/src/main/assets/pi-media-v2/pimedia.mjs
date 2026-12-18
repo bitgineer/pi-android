@@ -14,6 +14,8 @@ import { brotliDecompressSync } from "node:zlib";
 export const BOOLEAN_FLAGS = new Set([
 	"exact",
 	"save",
+	"overwrite",
+	"no-overwrite",
 	"sheet",
 	"strip",
 	"stripAll",
@@ -22,6 +24,9 @@ export const BOOLEAN_FLAGS = new Set([
 	"no-beats",
 	"beat-aligned",
 	"beatAligned",
+	"timeline",
+	"summary",
+	"full",
 	"remote",
 	"json",
 	"landscape",
@@ -600,6 +605,7 @@ export async function buildStudioBody(target, flags, readFileFn = readFile) {
 		variables: parsedVars,
 		verifyFrames: parseNumberFlag(flags.verify, "verify"),
 		saveToGallery: flags.save !== undefined ? Boolean(flags.save) : undefined,
+		overwrite: flags["no-overwrite"] ? false : flags.overwrite !== undefined ? Boolean(flags.overwrite) : undefined,
 		album: flags.album !== undefined ? String(flags.album) : undefined,
 		landscape: flags.landscape !== undefined ? Boolean(flags.landscape) : undefined,
 		paperSize: flags.paper !== undefined ? String(flags.paper) : undefined,
@@ -614,16 +620,16 @@ const HELP_MAP = {
 		"pimedia media <subcommand> [source] [flags]",
 		"  list|find [--type all|image|video|audio] [--query q] [--album a] [--limit 40]",
 		"  albums [--type all|image|video|audio]",
-		"  probe|inspect <source>",
+		"  probe|inspect <source...>",
 		"  frames <source> [--times 0,1000,2000] [--interval 1000] [--exact] [--width 720] [--out dir]",
 		"  strip <source> [--buckets 12] [--beat-aligned] [--cols 4] [--width 240] [--out file]",
-		"  contact-sheet <source> [--cols 4] [--rows 3] [--frames-per-source 6] [--width 320] [--out file]",
+		"  contact-sheet <source...> [--cols 4] [--rows 3] [--frames-per-source 6] [--width 320] [--out file]",
 		"  scene-cuts <source> [--sheet] [--out file]",
 		"  scan <source> [--step 100|everyFrame] [--max-samples 180]",
-		"  analyze-audio <source> [--no-beats]",
+		"  analyze-audio <source...> [--no-beats] [--timeline] [--max-timeline-points 120] [--full] [--speech-mode auto|energy]",
 		"  exif <source> [--strip] [--in-place] [--out file]   (omit --strip to read EXIF)",
 		"  import <uri> [--out path]",
-		"  save <file> [--name filename] [--album name]",
+		"  save <file> [--name filename] [--album name] [--no-overwrite]",
 	].join("\n"),
 	render: [
 		"pimedia render <project|html|spec.json> [flags]",
@@ -931,8 +937,13 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "probe" || sub === "inspect") {
-			const source = requireSource(pos, "pimedia media probe <source>");
-			console.log(JSON.stringify(await call("/app/media/inspect", { source }), null, 2));
+			const sources = [
+				...pos.map((s) => resolveMaybeLocal(s)),
+				...(flags.sources ? String(flags.sources).split(",").map((s) => resolveMaybeLocal(s.trim())).filter(Boolean) : []),
+			];
+			if (sources.length === 0) throw new Error("Missing required source argument.\nUsage: pimedia media probe <source...>");
+			const body = sources.length > 1 ? { sources } : { source: sources[0] };
+			console.log(JSON.stringify(await call("/app/media/inspect", body), null, 2));
 			return;
 		}
 		if (sub === "frames" || sub === "image") {
@@ -970,18 +981,27 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "contact_sheet" || sub === "contact-sheet") {
-			const source = requireSource(pos, "pimedia media contact-sheet <source> [--cols 4] [--rows 3] [--width 320] [--out file]");
-			const out = await call("/app/media/contact_sheet", {
-				source,
-				columns: flags.cols !== undefined || flags.columns !== undefined ? parseNumberFlag(flags.cols ?? flags.columns, "cols") : undefined,
-				rows: parseNumberFlag(flags.rows, "rows"),
-				framesPerSource:
-					flags["frames-per-source"] !== undefined || flags.framesPerSource !== undefined
-						? parseNumberFlag(flags["frames-per-source"] ?? flags.framesPerSource, "frames-per-source")
-						: undefined,
-				tileWidth: flags.width !== undefined ? parseNumberFlag(flags.width, "width") : 320,
-				outputPath: flags.out ? resolve(String(flags.out)) : undefined,
-			});
+			const sources = [
+				...pos.map((s) => resolveMaybeLocal(s)),
+				...(flags.sources ? String(flags.sources).split(",").map((s) => resolveMaybeLocal(s.trim())).filter(Boolean) : []),
+			];
+			if (sources.length === 0) {
+				throw new Error("Missing required source argument.\nUsage: pimedia media contact-sheet <source...> [--cols 4] [--rows 3] [--width 320] [--out file]");
+			}
+			const out = await call(
+				"/app/media/contact_sheet",
+				compactObject({
+					...(sources.length > 1 ? { sources } : { source: sources[0] }),
+					columns: flags.cols !== undefined || flags.columns !== undefined ? parseNumberFlag(flags.cols ?? flags.columns, "cols") : undefined,
+					rows: parseNumberFlag(flags.rows, "rows"),
+					framesPerSource:
+						flags["frames-per-source"] !== undefined || flags.framesPerSource !== undefined
+							? parseNumberFlag(flags["frames-per-source"] ?? flags.framesPerSource, "frames-per-source")
+							: undefined,
+					tileWidth: flags.width !== undefined ? parseNumberFlag(flags.width, "width") : 320,
+					outputPath: flags.out ? resolve(String(flags.out)) : undefined,
+				}),
+			);
 			console.log(JSON.stringify(out, null, 2));
 			return;
 		}
@@ -1012,11 +1032,26 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "analyze_audio" || sub === "analyze-audio") {
-			const source = requireSource(pos, "pimedia media analyze-audio <source> [--no-beats]");
-			const out = await call("/app/media/analyze_audio", {
-				source,
-				computeBeats: flags["no-beats"] ? false : true,
-			});
+			const sources = [
+				...pos.map((s) => resolveMaybeLocal(s)),
+				...(flags.sources ? String(flags.sources).split(",").map((s) => resolveMaybeLocal(s.trim())).filter(Boolean) : []),
+			];
+			if (sources.length === 0) {
+				throw new Error("Missing required source argument.\nUsage: pimedia media analyze-audio <source...> [--no-beats] [--timeline] [--full]");
+			}
+			const summaryVal = flags.full ? false : flags.summary !== undefined ? Boolean(flags.summary) : undefined;
+			const maxTimelinePoints = parseNumberFlag(flags["max-timeline-points"] ?? flags.maxTimelinePoints, "max-timeline-points");
+			const out = await call(
+				"/app/media/analyze_audio",
+				compactObject({
+					...(sources.length > 1 || flags.sources ? { sources } : { source: sources[0] }),
+					computeBeats: flags["no-beats"] ? false : true,
+					summary: summaryVal,
+					timeline: flags.timeline !== undefined ? Boolean(flags.timeline) : undefined,
+					maxTimelinePoints,
+					speechDetectionMode: flags["speech-mode"] || flags.speechDetectionMode,
+				}),
+			);
 			console.log(JSON.stringify(out, null, 2));
 			return;
 		}
@@ -1041,12 +1076,16 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "save") {
-			const path = requireSource(pos, "pimedia media save <file> [--name filename] [--album name]");
-			const out = await call("/app/media/save", {
-				path,
-				displayName: flags.name,
-				album: flags.album,
-			});
+			const path = requireSource(pos, "pimedia media save <file> [--name filename] [--album name] [--no-overwrite]");
+			const out = await call(
+				"/app/media/save",
+				compactObject({
+					path,
+					displayName: flags.name,
+					album: flags.album,
+					overwrite: flags["no-overwrite"] ? false : flags.overwrite !== undefined ? Boolean(flags.overwrite) : true,
+				}),
+			);
 			console.log(JSON.stringify(out, null, 2));
 			return;
 		}

@@ -317,12 +317,14 @@ class DeviceBridgeRouter(
                     }
                 }
                 val src = resolveMediaSourceParam(params)
+                val overwrite = !params.has("overwrite") || params.isNull("overwrite") || params.optBoolean("overwrite", true)
                 val res = if (params.optBoolean("async", false)) {
                     MediaLibraryEngine.startSaveToGalleryJob(
                         context = context,
                         sourcePath = src,
                         displayName = explicitDisplayName,
                         album = explicitAlbum,
+                        overwrite = overwrite,
                     )
                 } else {
                     MediaLibraryEngine.saveToGallery(
@@ -330,6 +332,7 @@ class DeviceBridgeRouter(
                         sourcePath = src,
                         displayName = explicitDisplayName,
                         album = explicitAlbum,
+                        overwrite = overwrite,
                     )
                 }
                 if (!rawDest.isNullOrBlank() && rawDest.startsWith("/")) {
@@ -342,7 +345,16 @@ class DeviceBridgeRouter(
                 res
             }
             "/app/media/analyze_audio" -> withCapability(DeviceCapability.MediaLibrary) {
-                val source = resolveMediaSourceParam(params)
+                val sourcesArr = params.optJSONArray("sources")
+                val sourcesList = ArrayList<String>()
+                if (sourcesArr != null) {
+                    for (i in 0 until sourcesArr.length()) {
+                        if (!sourcesArr.isNull(i)) {
+                            val s = sourcesArr.optString(i, "").trim()
+                            if (s.isNotEmpty()) sourcesList.add(s)
+                        }
+                    }
+                }
                 // Default to compact summary to prevent flooding agent context with thousands of raw timestamps;
                 // requesting maxBeats / includeBeats only opts into beats without turning off summary mode or
                 // dumping unrelated onsets/waveform arrays.
@@ -353,6 +365,11 @@ class DeviceBridgeRouter(
                 }
                 val maxBeats = if (params.has("maxBeats") && !params.isNull("maxBeats")) params.optInt("maxBeats", 0) else null
                 val maxOnsets = if (params.has("maxOnsets") && !params.isNull("maxOnsets")) params.optInt("maxOnsets", 0) else null
+                val maxTimelinePoints = if (params.has("maxTimelinePoints") && !params.isNull("maxTimelinePoints")) {
+                    params.optInt("maxTimelinePoints", 120)
+                } else {
+                    null
+                }
                 val includeBeats = when {
                     params.has("includeBeats") && !params.isNull("includeBeats") -> params.optBoolean("includeBeats", !summary)
                     maxBeats != null -> true
@@ -371,36 +388,67 @@ class DeviceBridgeRouter(
                 val startMs = if (params.has("startMs") && !params.isNull("startMs")) params.optLong("startMs", -1L) else -1L
                 val endMs = if (params.has("endMs") && !params.isNull("endMs")) params.optLong("endMs", -1L) else -1L
                 val speechDetectionMode = optNullableString(params, "speechDetectionMode") ?: "auto"
-                val report = app.pi.bridge.media.MediaAnalyzerEngine.analyzeAudio(
-                    context = context,
-                    source = source,
-                    startMs = startMs,
-                    endMs = endMs,
-                    silenceThresholdDb = params.optDouble("silenceThresholdDb", -38.0),
-                    minSilenceMs = params.optLong("minSilenceMs", 350L),
-                    paddingMs = params.optLong("paddingMs", 60L),
-                    waveformBuckets = params.optInt("waveformBuckets", 96),
-                    computeBeats = params.optBoolean("computeBeats", true),
-                    speechDetectionMode = speechDetectionMode,
-                )
+                val silenceThresholdDb = params.optDouble("silenceThresholdDb", -38.0)
+                val minSilenceMs = params.optLong("minSilenceMs", 350L)
+                val paddingMs = params.optLong("paddingMs", 60L)
+                val waveformBuckets = params.optInt("waveformBuckets", 96)
+                val computeBeats = params.optBoolean("computeBeats", true)
                 val includeTimeline = params.optBoolean("timeline", false) ||
                     params.optBoolean("includeTimeline", false) ||
                     params.optBoolean("audioScan", false)
-                val out = report.toJson(
-                    summary = summary,
-                    maxBeats = maxBeats,
-                    maxOnsets = maxOnsets,
-                    includeBeats = includeBeats,
-                    includeOnsets = includeOnsets,
-                    includeWaveform = includeWaveform,
-                    includeTimeline = includeTimeline,
-                ).put("source", source)
-                if (startMs >= 0L) {
-                    out.put("startMs", startMs)
-                    out.put("windowOffsetMs", startMs)
+
+                if (sourcesList.isNotEmpty()) {
+                    app.pi.bridge.media.MediaAnalyzerEngine.analyzeAudioBatch(
+                        context = context,
+                        sources = sourcesList,
+                        startMs = startMs,
+                        endMs = endMs,
+                        silenceThresholdDb = silenceThresholdDb,
+                        minSilenceMs = minSilenceMs,
+                        paddingMs = paddingMs,
+                        waveformBuckets = waveformBuckets,
+                        computeBeats = computeBeats,
+                        speechDetectionMode = speechDetectionMode,
+                        summary = summary,
+                        maxBeats = maxBeats,
+                        maxOnsets = maxOnsets,
+                        includeBeats = includeBeats,
+                        includeOnsets = includeOnsets,
+                        includeWaveform = includeWaveform,
+                        includeTimeline = includeTimeline,
+                        maxTimelinePoints = maxTimelinePoints,
+                    )
+                } else {
+                    val source = resolveMediaSourceParam(params)
+                    val report = app.pi.bridge.media.MediaAnalyzerEngine.analyzeAudio(
+                        context = context,
+                        source = source,
+                        startMs = startMs,
+                        endMs = endMs,
+                        silenceThresholdDb = silenceThresholdDb,
+                        minSilenceMs = minSilenceMs,
+                        paddingMs = paddingMs,
+                        waveformBuckets = waveformBuckets,
+                        computeBeats = computeBeats,
+                        speechDetectionMode = speechDetectionMode,
+                    )
+                    val out = report.toJson(
+                        summary = summary,
+                        maxBeats = maxBeats,
+                        maxOnsets = maxOnsets,
+                        includeBeats = includeBeats,
+                        includeOnsets = includeOnsets,
+                        includeWaveform = includeWaveform,
+                        includeTimeline = includeTimeline,
+                        maxTimelinePoints = maxTimelinePoints,
+                    ).put("source", source)
+                    if (startMs >= 0L) {
+                        out.put("startMs", startMs)
+                        out.put("windowOffsetMs", startMs)
+                    }
+                    if (endMs > 0L) out.put("endMs", endMs)
+                    out
                 }
-                if (endMs > 0L) out.put("endMs", endMs)
-                out
             }
             "/app/media/scan" -> withCapability(DeviceCapability.MediaLibrary) {
                 val rawStep = params.opt("stepMs")

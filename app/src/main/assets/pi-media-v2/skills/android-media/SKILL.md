@@ -21,19 +21,19 @@ All actions work on MediaStore `content://` URIs, `/sdcard/...`, `~/...`, and wo
 - `contact_sheet` — Build a multi-source visual overview sheet (`sources`, `framesPerSource`, `columns`).
 - `scene_cuts` — HSV Bhattacharyya shot boundary & flash-rejected cut detection with optional contact sheet.
 - `scan` — Hardware GPU brightness/motion/sharpness curve over a video (optional `region: { x, y, w, h }` in either normalized `[0..1]` or pixel coordinates).
-- `analyze_audio` — ITU-R BS.1770-5 LUFS loudness, 4x True-Peak, VAD silence/speech intervals, waveform peaks, and Spectral-Flux BPM/beats.
+- `analyze_audio` — ITU-R BS.1770-5 LUFS loudness, 4x True-Peak, speech-over-music-aware VAD silence/speech intervals (`speechRanges`, `hasSpeechOverMusic`), waveform peaks, bounded `timeline` curve (`maxTimelinePoints`), and Spectral-Flux BPM/beats (supports single `source` or batch `sources[]`).
 - `exif` — Read, update (with full UTF-8/CJK/Emoji XMP support on JPEG/PNG/WebP), or strip metadata.
-- `import` / `save` — Copy gallery items into workspace or export finished renders back into Android Gallery (`album`).
+- `import` / `save` — Copy gallery items into workspace or export finished renders back into Android Gallery (`album`, `overwrite: true` by default replaces an existing app-owned entry with the same name cleanly instead of creating `name (1).mp4` duplicates).
 
 ## 2. `studio` — 3-Tier Media3 Hardware + HyperFrames Studio
 Unified engine for **both** HyperFrames HTML/CSS/SVG/WebGL projects **and** declarative Media3 Timeline JSON:
-- `check` — Lint & plan a project: validates assets/schema, runs 4-check passthrough probe, reports chosen render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`) and cache status.
+- `check` — Lint & plan a project: validates assets/schema, runs 4-check passthrough probe, checks `data-volume` / opaque root backgrounds / external scripts, and reports chosen render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`) and cache status.
 - `still` — Capture a crisp PNG/JPEG frame at any `timeMs` (e.g. visual verification without full encode).
 - `preview` — Render a fast 720p hardware MP4 preview.
-- `render` — Full hardware-accelerated MP4/WebM/fMP4/M4A/WAV export with optional `verifyFrames` (in-pipeline frame capture) and `saveToGallery: true`.
+- `render` — Full hardware-accelerated MP4/WebM/fMP4/M4A/WAV export with optional `verifyFrames` (in-pipeline frame capture) and `saveToGallery: true` (`overwrite: true` by default).
   - **Tier 0 (`tier0_passthrough`)**: Lossless stream copy when codecs, resolution, rotation, and HDR match and no HTML graphics/re-encode are needed.
   - **Tier 1 (`tier1_media3_hardware`)**: Hardware Media3 decode, trim, concat, speed ramp, scale, multi-track audio mixing/fades/ducking, and `MediaCodec` encode.
-  - **Tier 2 (`tier2_hyperframes_oes`)**: Deterministic zero-copy WebView OES overlay on top of Media3 hardware `<video>` + `<audio>`, supporting GSAP, CSS animations, WAAPI, `hf-seek`, `window.__hfLottie`, `window.__hfAnime`, Three.js, Canvas & WebGL (pure static HTML overlays paint once and reuse the GPU texture at full hardware speed).
+  - **Tier 2 (`tier2_hyperframes_oes`)**: Deterministic true-alpha WebView overlay on top of Media3 hardware `<video>` + `<audio>`, supporting GSAP, CSS animations, WAAPI, `hf-seek`, `window.__hfLottie`, `window.__hfAnime`, Three.js, Canvas & WebGL (auto-transparentizes `<video>` ancestor containers so overlays never black out `<video>`; pure static HTML overlays paint once and reuse the GPU texture at full hardware speed).
 - `pdf` — Export an HTML page or multi-slide deck cleanly to PDF.
 - `cache_clear` — Clear the 180 MB content-addressed segment cache.
 
