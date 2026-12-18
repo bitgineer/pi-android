@@ -151,4 +151,27 @@ class PiMarkdownStreamingBlocksTest {
         assertEquals("Completely different prefix", s2.settled[0].text)
         assertEquals("Gamma", s2.liveTail)
     }
+
+    @Test
+    fun `long tight markdown list splits cleanly between top-level list items`() {
+        val splitter = IncrementalMarkdownStreamSplitter(maxLiveTightListChars = 220)
+        val sb = StringBuilder()
+        var lastSplit = StreamingMarkdownSplit(emptyList(), "")
+        repeat(24) { i ->
+            sb.append("- 第 ${i + 1} 项分析：检查长列表在流式思考中是否会在顶级列表项之间安全切分而不会破坏嵌套子项。\n")
+            lastSplit = splitter.update(sb.toString())
+        }
+        assertTrue("Expected settled chunks for long tight list", lastSplit.settled.size >= 3)
+        assertTrue(lastSplit.settled.all { it.tightGapAfter })
+        assertTrue("Live tail must stay bounded, got ${lastSplit.liveTail.length}", lastSplit.liveTail.length < 360)
+        val rejoined = (lastSplit.settled.map { it.text } + lastSplit.liveTail).joinToString("\n")
+        assertEquals(sb.toString().trimEnd('\n'), rejoined.trimEnd('\n'))
+    }
+
+    @Test
+    fun `containsCrossDocLinksOrFootnotes detects reference definitions and footnotes`() {
+        assertFalse(containsCrossDocLinksOrFootnotes("Normal paragraph with [inline](https://example.com) link."))
+        assertTrue(containsCrossDocLinksOrFootnotes("See detail[^note]\n\n[^note]: Footnote body."))
+        assertTrue(containsCrossDocLinksOrFootnotes("See [docs][ref]\n\n[ref]: https://example.com"))
+    }
 }

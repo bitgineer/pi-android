@@ -108,9 +108,14 @@ import app.pi.protocol.UserMessage
 import app.pi.ui.Boot
 import app.pi.ui.NavRequest
 import app.pi.ui.PiSessionViewModel
+import app.pi.ui.blocks.ActivityGroupVirtualHeaderSlice
+import app.pi.ui.blocks.ActivityGroupVirtualStepSlice
+import app.pi.ui.blocks.AssistantVirtualChunkSlice
 import app.pi.ui.blocks.BlockRenderer
 import app.pi.ui.blocks.LocalTranscriptRowAnchor
 import app.pi.ui.blocks.PiImageViewer
+import app.pi.ui.blocks.ThinkingVirtualChunkSlice
+import app.pi.ui.blocks.ThinkingVirtualHeaderSlice
 import app.pi.ui.blocks.TranscriptRowAnchor
 import app.pi.ui.chat.ComposerRoute
 import app.pi.ui.chat.ChatAction
@@ -122,7 +127,8 @@ import app.pi.ui.chat.activity.ActivityDisplayMode
 import app.pi.ui.chat.activity.ActivityGroupBlock
 import app.pi.ui.chat.activity.ChatRow
 import app.pi.ui.chat.activity.IncrementalChatProjection
-import app.pi.ui.chat.activity.chatRowGap
+import app.pi.ui.chat.activity.IncrementalChatVirtualizer
+import app.pi.ui.chat.activity.LazyChatItem
 import app.pi.ui.chat.TailSnapshot
 import app.pi.ui.chat.TailViewport
 import app.pi.ui.chat.countRowsAfterTailKey
@@ -733,6 +739,37 @@ internal fun ChatBody(
     val displayRows = projected.displayRows
     val rowKeys = projected.rowKeys
     val recentPrompts = projected.recentPrompts
+
+    // LazyColumn 虚拟化切片：把展开的超长思考过程、流式/超长回复、展开的工具时间线拆成
+    // ~750 字符级独立 LazyColumn 项，屏幕外内容自动回收，长思考 2+ 分钟也能稳定 120Hz 丝滑滚动。
+    val chatVirtualizer = remember(sessionKey) { IncrementalChatVirtualizer() }
+    val expandedThinkingOverrides = remember(sessionKey) { HashMap<String, Boolean>() }
+    val expandedActivityOverrides = remember(sessionKey) { HashMap<String, Boolean>() }
+    var expansionRev by remember(sessionKey) { mutableIntStateOf(0) }
+    val thinkingDefaultExpanded = !prefs.thinkingCollapsedByDefault
+    LaunchedEffect(thinkingDefaultExpanded) {
+        if (expandedThinkingOverrides.isNotEmpty()) {
+            expandedThinkingOverrides.clear()
+            expansionRev++
+        }
+    }
+    LaunchedEffect(toolsExpanded) {
+        if (expandedActivityOverrides.isNotEmpty()) {
+            expandedActivityOverrides.clear()
+            expansionRev++
+        }
+    }
+    @Suppress("UNUSED_VARIABLE")
+    val observedExpansionRev = expansionRev
+    val virtualized = chatVirtualizer.update(
+        displayRows = displayRows,
+        thinkingDefaultExpanded = thinkingDefaultExpanded,
+        activityDefaultExpanded = toolsExpanded,
+        expandedThinkingOverrides = expandedThinkingOverrides,
+        expandedActivityOverrides = expandedActivityOverrides,
+        hasMarkdownTransform = session.markdownTransformCache.hasActiveTransformer,
+    )
+    val lazyItems = virtualized.items
     // The ViewModel's coarse tool clock (`UiState.nowMs`): what every 「已运行 N 秒」 in the
     // transcript is measured against, ticking once a second **only** while a tool card is
     // pending (predicate: `UiState.hasPendingToolClock`). Read as a plain value beside the
@@ -768,6 +805,12 @@ internal fun ChatBody(
         }
 
     val latestVisibleItems = rememberUpdatedState(visibleItems)
+    val resolveAssistantTarget: (String) -> Pair<app.pi.protocol.TranscriptItem, String>? = remember {
+        { key ->
+            val found = latestVisibleItems.value.firstOrNull { it is AssistantText && it.key == key } as? AssistantText
+            if (found != null) found to found.text else null
+        }
+    }
     val onForkFromMessage: (String) -> Unit = remember(session) {
         { key ->
             val items = latestVisibleItems.value
@@ -831,7 +874,7 @@ internal fun ChatBody(
     // 触底跟随核心信号：通过长生命周期 snapshotFlow + conflate() 连续观测真实布局与流式更新。
     val latestFollowingForTail by rememberUpdatedState(following)
     val latestRevision by rememberUpdatedState(state.revision)
-    val latestDisplayCount by rememberUpdatedState(displayRows.size)
+    val latestDisplayCount by rememberUpdatedState(lazyItems.size)
     LaunchedEffect(listState, sessionKey) {
         snapshotFlow {
             val scrollingNow = listState.isScrollInProgress
@@ -939,9 +982,42 @@ internal fun ChatBody(
             offset = anchorOffset,
         )
     }
+    val latestThinkingDefaultExpanded by rememberUpdatedState(thinkingDefaultExpanded)
+    val latestToolsExpanded by rememberUpdatedState(toolsExpanded)
+    val onToggleStandaloneThinking: (String) -> Unit = remember(sessionKey) {
+        { key ->
+            val current = expandedThinkingOverrides[key] ?: latestThinkingDefaultExpanded
+            expandedThinkingOverrides[key] = !current
+            tail.holdOnLocalLayoutToggle()
+            RowHeightCache.shared.evict(key)
+            expansionRev++
+        }
+    }
+    val onToggleSpineThinking: (String) -> Unit = remember(sessionKey) {
+        { key ->
+            val current = expandedThinkingOverrides[key] ?: false
+            expandedThinkingOverrides[key] = !current
+            tail.holdOnLocalLayoutToggle()
+            RowHeightCache.shared.evict(key)
+            expansionRev++
+        }
+    }
+    val onToggleActivity: (String) -> Unit = remember(sessionKey) {
+        { key ->
+            val current = expandedActivityOverrides[key] ?: latestToolsExpanded
+            expandedActivityOverrides[key] = !current
+            tail.holdOnLocalLayoutToggle()
+            RowHeightCache.shared.evict(key)
+            expansionRev++
+        }
+    }
     // 分支跳转（/tree navigate）或会话替换后，清空旧分支阅读锚点并重新触底到新分支末尾。
     LaunchedEffect(state.transcriptResetSeq) {
         if (state.transcriptResetSeq > 0L) {
+            expandedThinkingOverrides.clear()
+            expandedActivityOverrides.clear()
+            chatVirtualizer.reset()
+            expansionRev++
             liveAnchor.clear()
             anchorKey = null
             anchorFallbackKey = null
@@ -951,24 +1027,29 @@ internal fun ChatBody(
         }
     }
     fun reveal(row: Int) {
-        if (row in displayRows.indices) {
-            val k = displayRows[row].key
-            val fb = displayRows.getOrNull(row + 1)?.key
+        val targetIndex = if (row == 0) {
+            if (lazyItems.isNotEmpty()) 0 else -1
+        } else {
+            lazyItems.indexOfFirst { it.sourceRowIndex == row }
+        }
+        if (targetIndex in lazyItems.indices) {
+            val k = lazyItems[targetIndex].key
+            val fb = lazyItems.getOrNull(targetIndex + 1)?.key
             liveAnchor.set(k, fb, 0)
             anchorKey = k
             anchorFallbackKey = fb
             anchorOffset = 0
-            listState.requestScrollToItem(row, 0)
+            listState.requestScrollToItem(targetIndex, 0)
         }
     }
 
     var pendingJumpToTrueTop by remember(sessionKey) { mutableStateOf(false) }
     var jumpSawLoading by remember(sessionKey) { mutableStateOf(false) }
     val anchorSettled = remember { mutableStateOf(false) }
-    val anchorRows by rememberUpdatedState(displayRows)
-    LaunchedEffect(displayRows.size, displayRows.firstOrNull()?.key, pendingJumpToTrueTop) {
+    val anchorRows by rememberUpdatedState(lazyItems)
+    LaunchedEffect(lazyItems.size, lazyItems.firstOrNull()?.key, pendingJumpToTrueTop) {
         if (pendingJumpToTrueTop) {
-            if (displayRows.isNotEmpty()) {
+            if (lazyItems.isNotEmpty()) {
                 reveal(0)
             }
             anchorSettled.value = true
@@ -980,7 +1061,7 @@ internal fun ChatBody(
         }
         val key = liveAnchor.key ?: anchorKey
         if (key != null) {
-            val exactIndex = displayRows.indexOfFirst { it.key == key }
+            val exactIndex = lazyItems.indexOfFirst { it.key == key }
             if (exactIndex >= 0) {
                 if (exactIndex != listState.firstVisibleItemIndex) {
                     listState.requestScrollToItem(exactIndex, liveAnchor.offset)
@@ -989,10 +1070,10 @@ internal fun ChatBody(
                 // If index 0 was a same-day DateSeparator merged during head prepend, anchor to
                 // the adjacent message row so the viewport stays put instead of jumping to index 0.
                 val fallback = liveAnchor.fallbackKey ?: anchorFallbackKey
-                val fallbackIndex = if (fallback != null) displayRows.indexOfFirst { it.key == fallback } else -1
+                val fallbackIndex = if (fallback != null) lazyItems.indexOfFirst { it.key == fallback } else -1
                 if (fallbackIndex >= 0 && fallbackIndex != listState.firstVisibleItemIndex) {
                     listState.requestScrollToItem(fallbackIndex, 0)
-                    liveAnchor.set(fallback, displayRows.getOrNull(fallbackIndex + 1)?.key, 0)
+                    liveAnchor.set(fallback, lazyItems.getOrNull(fallbackIndex + 1)?.key, 0)
                     anchorKey = fallback
                     anchorOffset = 0
                 }
@@ -1056,18 +1137,18 @@ internal fun ChatBody(
     // Track rows freshly prepended at the head of the transcript so their first layout
     // parses synchronously within budget rather than flashing zero-height above the viewport.
     var freshRowKeys by remember(sessionKey) { mutableStateOf<Set<String>>(emptySet()) }
-    var lastHeadKey by remember(sessionKey) { mutableStateOf(displayRows.firstOrNull()?.key) }
-    LaunchedEffect(displayRows.firstOrNull()?.key, displayRows.size, state.streaming) {
-        val currentHead = displayRows.firstOrNull()?.key
+    var lastHeadKey by remember(sessionKey) { mutableStateOf(lazyItems.firstOrNull()?.key) }
+    LaunchedEffect(lazyItems.firstOrNull()?.key, lazyItems.size, state.streaming) {
+        val currentHead = lazyItems.firstOrNull()?.key
         val previousHead = lastHeadKey
         lastHeadKey = currentHead
         if (currentHead == null || previousHead == null || currentHead == previousHead) return@LaunchedEffect
-        val oldHeadPos = displayRows.indexOfFirst { it.key == previousHead }
+        val oldHeadPos = lazyItems.indexOfFirst { it.key == previousHead }
         if (oldHeadPos <= 0) return@LaunchedEffect
         val count = minOf(oldHeadPos, FRESH_ROW_KEYS_MAX)
         val keys = ArrayList<String>(count)
         for (i in 0 until count) {
-            keys += displayRows[i].key
+            keys += lazyItems[i].key
         }
         if (keys.isNotEmpty()) {
             freshRowKeys = freshRowKeysAfter(freshRowKeys, keys, FRESH_ROW_KEYS_MAX)
@@ -1380,10 +1461,11 @@ internal fun ChatBody(
 
     val jumpPrompt: (Boolean) -> Unit = { forward ->
         val firstFull = listState.firstVisibleItemIndex
+        val currentDisplayRow = lazyItems.getOrNull(firstFull)?.sourceRowIndex ?: 0
         val target = if (forward) {
-            userRowIndices().firstOrNull { it > firstFull }
+            userRowIndices().firstOrNull { it > currentDisplayRow }
         } else {
-            userRowIndices().lastOrNull { it < firstFull }
+            userRowIndices().lastOrNull { it < currentDisplayRow }
         }
         target?.let { row ->
             pauseTail()
@@ -1451,7 +1533,6 @@ internal fun ChatBody(
                         .padding(top = topChromeHeightDp, bottom = dockHeightDp),
                 )
             } else {
-            val blockSpacing = prefs.typographyProfile.blockSpacing
             val sharedToolRenderer = remember(renderRev, session) {
                 app.pi.ui.extension.ToolRenderer { item, expanded -> session.toolRenderer.render(item, expanded) }
             }
@@ -1474,7 +1555,10 @@ internal fun ChatBody(
                     }
                 }
             }
-            val latestDisplayRows by rememberUpdatedState(displayRows)
+            val singleImageClick: (PiImage) -> Unit = remember(onImageClick) {
+                { img -> onImageClick(listOf(img), 0) }
+            }
+            val latestLazyItems by rememberUpdatedState(lazyItems)
             LaunchedEffect(listState) {
                 // Observe only `firstVisibleItemIndex` (changes strictly on item-boundary crossings,
                 // NOT every pixel frame like `layoutInfo`), and read `lastVisible` without snapshot
@@ -1482,7 +1566,7 @@ internal fun ChatBody(
                 snapshotFlow { listState.firstVisibleItemIndex }
                     .distinctUntilChanged()
                     .collectLatest { firstIdx ->
-                        val items = latestDisplayRows
+                        val items = latestLazyItems
                         if (items.isEmpty()) return@collectLatest
                         val lastIdx = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
                             listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
@@ -1490,10 +1574,17 @@ internal fun ChatBody(
                         val texts = buildList(4) {
                             fun maybeAdd(idx: Int) {
                                 if (size >= 4 || idx !in items.indices) return
-                                val single = (items[idx] as? ChatRow.Single)?.item ?: return
-                                val t = when (single) {
-                                    is AssistantText -> if (!single.streaming) single.text else null
-                                    is UserMessage -> single.text
+                                val t = when (val item = items[idx]) {
+                                    is LazyChatItem.Row -> {
+                                        when (val single = (item.row as? ChatRow.Single)?.item) {
+                                            is AssistantText -> if (!single.streaming) single.text else null
+                                            is UserMessage -> single.text
+                                            else -> null
+                                        }
+                                    }
+
+                                    is LazyChatItem.ThinkingChunk -> if (!item.isLiveTail) item.text else null
+                                    is LazyChatItem.AssistantChunk -> if (!item.isLiveTail) item.text else null
                                     else -> null
                                 }
                                 if (
@@ -1565,6 +1656,13 @@ internal fun ChatBody(
                     }
                 }
             }
+            val typographyProfile = prefs.typographyProfile
+            val searchHitsNow = searchMatches.value
+            val currentMatchSourceRow = if (searchHitsNow.ordered.isNotEmpty()) {
+                searchHitsNow.ordered.getOrNull(searchCursor) ?: -1
+            } else {
+                -1
+            }
             CompositionLocalProvider(
                 app.pi.ui.extension.LocalToolRenderer provides sharedToolRenderer,
                 app.pi.ui.extension.LocalOverriddenNativeTools provides state.overriddenNativeTools,
@@ -1589,24 +1687,29 @@ internal fun ChatBody(
                     top = topChromeHeightDp + 8.dp,
                     bottom = listBottomPad,
                 ),
-                verticalArrangement = Arrangement.spacedBy(blockSpacing),
+                verticalArrangement = Arrangement.Top,
             ) {
                 itemsIndexed(
-                    displayRows,
-                    key = { _, row -> row.key },
-                    contentType = { _, row ->
-                        when (row) {
-                            is ChatRow.Single -> row.item::class
-                            is ChatRow.ActivityGroup -> ChatRow.ActivityGroup::class
+                    lazyItems,
+                    key = { _, item -> item.key },
+                    contentType = { _, item ->
+                        when (item) {
+                            is LazyChatItem.Row -> when (val row = item.row) {
+                                is ChatRow.Single -> row.item::class
+                                is ChatRow.ActivityGroup -> ChatRow.ActivityGroup::class
+                            }
+
+                            is LazyChatItem.ThinkingHeader -> if (item.inActivityGroup != null) "v_think_hdr_spine" else "v_think_hdr"
+                            is LazyChatItem.ThinkingChunk -> if (item.inActivityGroup != null) "v_think_chunk_spine" else "v_think_chunk"
+                            is LazyChatItem.AssistantChunk -> "v_asst_chunk"
+                            is LazyChatItem.ActivityHeader -> "v_act_hdr"
+                            is LazyChatItem.ActivityStep -> item.child::class
                         }
                     },
-                ) { index, row ->
-                    val isMatch = searchMatches.value.present.contains(index)
-                    val isCurrentMatch = isMatch && searchMatches.value.ordered.getOrNull(searchCursor) == index
-                    val extraTop = (
-                        prefs.typographyProfile
-                            .gapFor(chatRowGap(displayRows, index)) - blockSpacing
-                        ).coerceAtLeast(0.dp)
+                ) { index, lazyItem ->
+                    val topPad = lazyItem.topGap?.let { typographyProfile.gapFor(it) } ?: 0.dp
+                    val isMatch = searchHitsNow.present.contains(lazyItem.sourceRowIndex)
+                    val isCurrentMatch = isMatch && currentMatchSourceRow == lazyItem.sourceRowIndex
                     val highlightModifier = when {
                         isCurrentMatch -> Modifier
                             .border(1.5.dp, PiTheme.palette.borderAccent, PiShapes.card)
@@ -1615,95 +1718,171 @@ internal fun ChatBody(
                         isMatch -> Modifier.background(PiTheme.palette.searchMatchBg, PiShapes.card)
                         else -> Modifier
                     }
-                    val singleItem = (row as? ChatRow.Single)?.item
-                    val streamingRow = (singleItem as? AssistantText)?.streaming == true ||
-                        (singleItem as? ThinkingBlock)?.streaming == true ||
-                        (row as? ChatRow.ActivityGroup)?.summary?.isRunning == true
-                    val itemText = when (singleItem) {
-                        is AssistantText -> singleItem.text
-                        is UserMessage -> singleItem.text
-                        is ThinkingBlock -> singleItem.text
-                        else -> null
-                    }
-                    val hasMarkdownContent = !streamingRow &&
-                        (singleItem is AssistantText || singleItem is UserMessage) &&
-                        !itemText.isNullOrBlank()
-                    val enteringFromAbove = androidx.compose.runtime.snapshots.Snapshot
-                        .withoutReadObservation { index <= listState.firstVisibleItemIndex }
-                    val itemCharCount = itemText?.length ?: 0
-                    val docCached = !itemText.isNullOrEmpty() && hasPiMarkdownDocCached(itemText)
-                    // 屏幕上方即将滑入视口的已定稿消息（<=16 KiB 且在单帧预算内，解析一次后永久命中
-                    // PiMarkdownDocCache）优先同步解析，避免短/中消息闪 0px，同时防止超大消息在快速滑屏时卡帧。
-                    val allowSyncFromAbove = enteringFromAbove &&
-                        !docCached &&
-                        itemCharCount <= 16_384 &&
-                        piMarkdownParseBudget.allow(System.nanoTime())
-                    val immediateMarkdown = !streamingRow && (
-                        allowSyncFromAbove || (
-                            RowHeightCache.shared.of(row.key) == null &&
-                                (row.key in freshRowKeys || restoring) &&
-                                piMarkdownParseBudget.allow(System.nanoTime())
-                            )
-                        )
-                    // 帧 0 即可同步出完整 AST 的行直接标为就绪，避免每行滑入屏幕后多走一次
-                    // LaunchedEffect → 重组 → 丢 floor → 重测量的二次开销与陈旧高度回弹。
-                    val syncReadyOnFrame0 = !hasMarkdownContent ||
-                        docCached ||
-                        immediateMarkdown ||
-                        itemCharCount <= app.pi.ui.render.PI_MARKDOWN_SYNC_SETTLED_LIMIT
-                    val markdownParsed = remember(row.key) { mutableStateOf(syncReadyOnFrame0) }
-                    val onMarkdownParsed: () -> Unit = remember(markdownParsed) { { markdownParsed.value = true } }
-                    val rowModifier = (if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier)
+                    val sliceModifier = (if (topPad > 0.dp) Modifier.padding(top = topPad) else Modifier)
                         .then(highlightModifier)
-                        .rememberedRowHeight(
-                            rowKey = row.key,
-                            contentReady = markdownParsed.value,
-                            hasMarkdown = hasMarkdownContent,
-                        )
-                    val rowAnchor = remember(listState, index, row.key) {
-                        TranscriptRowAnchor(
-                            listState = listState,
-                            index = index,
-                            isFollowing = { following },
-                            onLocalLayoutToggle = { tail.holdOnLocalLayoutToggle() },
-                            onEvictHeight = { RowHeightCache.shared.evict(row.key) },
-                        )
-                    }
-                    CompositionLocalProvider(
-                        LocalTranscriptRowAnchor provides rowAnchor,
-                        LocalPiMarkdownImmediate provides immediateMarkdown,
-                        LocalPiMarkdownParsed provides if (markdownParsed.value) null else onMarkdownParsed,
-                    ) {
-                        when (row) {
-                            is ChatRow.Single -> BlockRenderer(
-                                item = row.item,
-                                modifier = rowModifier,
-                                hideThinking = prefs.hideThinkingBlock,
-                                thinkingDefaultExpanded = !prefs.thinkingCollapsedByDefault,
-                                toolsDefaultExpanded = toolsExpanded,
-                                showBilledCost = prefs.showCompactionCostNotices,
-                                showTimestamps = prefs.showTimestamps,
-                                onBranchClick = onBranchClick,
-                                onForkFromMessage = onForkFromMessage,
-                                onImageClick = onImageClick,
-                                // 仅把 1 Hz 粗时钟交给正在运行中的工具卡，避免每秒触发整屏已完成 Markdown/代码卡重组。
-                                nowMs = if (row.item is ToolCall && row.item.status == ToolStatus.Pending) nowMs else null,
-                                pairedDiff = (row.item as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
-                            )
 
-                            is ChatRow.ActivityGroup -> ActivityGroupBlock(
-                                group = row,
-                                pairedDiffByCallId = pairedDiffByCallId,
-                                modifier = rowModifier,
-                                hideThinking = prefs.hideThinkingBlock,
-                                defaultExpanded = toolsExpanded,
-                                showBilledCost = prefs.showCompactionCostNotices,
-                                showTimestamps = prefs.showTimestamps,
-                                onBranchClick = onBranchClick,
-                                onForkFromMessage = onForkFromMessage,
-                                onImageClick = onImageClick,
-                                nowMs = if (row.summary.hasPendingTool) nowMs else null,
+                    when (lazyItem) {
+                        is LazyChatItem.ThinkingChunk -> {
+                            // 零锚点/零高度缓存/零 displayRows 捕获：已定稿 chunk 100% Compose Skipping。
+                            ThinkingVirtualChunkSlice(
+                                slice = lazyItem,
+                                modifier = sliceModifier,
                             )
+                        }
+
+                        is LazyChatItem.AssistantChunk -> {
+                            AssistantVirtualChunkSlice(
+                                slice = lazyItem,
+                                resolveAssistantTarget = resolveAssistantTarget,
+                                onImageClick = singleImageClick,
+                                modifier = sliceModifier,
+                            )
+                        }
+
+                        is LazyChatItem.ThinkingHeader -> {
+                            ThinkingVirtualHeaderSlice(
+                                slice = lazyItem,
+                                onToggle = if (lazyItem.inActivityGroup != null) {
+                                    onToggleSpineThinking
+                                } else {
+                                    onToggleStandaloneThinking
+                                },
+                                modifier = sliceModifier,
+                            )
+                        }
+
+                        is LazyChatItem.ActivityHeader -> {
+                            ActivityGroupVirtualHeaderSlice(
+                                slice = lazyItem,
+                                onToggle = onToggleActivity,
+                                modifier = sliceModifier,
+                            )
+                        }
+
+                        is LazyChatItem.ActivityStep -> {
+                            val rowAnchor = remember(listState, index, lazyItem.key) {
+                                TranscriptRowAnchor(
+                                    listState = listState,
+                                    index = index,
+                                    isFollowing = { latestFollowing },
+                                    onLocalLayoutToggle = { tail.holdOnLocalLayoutToggle() },
+                                    onEvictHeight = { RowHeightCache.shared.evict(lazyItem.key) },
+                                )
+                            }
+                            CompositionLocalProvider(LocalTranscriptRowAnchor provides rowAnchor) {
+                                ActivityGroupVirtualStepSlice(
+                                    slice = lazyItem,
+                                    hideThinking = prefs.hideThinkingBlock,
+                                    showBilledCost = prefs.showCompactionCostNotices,
+                                    showTimestamps = prefs.showTimestamps,
+                                    onBranchClick = onBranchClick,
+                                    onForkFromMessage = onForkFromMessage,
+                                    onImageClick = onImageClick,
+                                    onToggleThinking = onToggleSpineThinking,
+                                    nowMs = if (lazyItem.child is ToolCall && lazyItem.child.status == ToolStatus.Pending) {
+                                        nowMs
+                                    } else {
+                                        null
+                                    },
+                                    pairedDiff = (lazyItem.child as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
+                                    modifier = sliceModifier,
+                                )
+                            }
+                        }
+
+                        is LazyChatItem.Row -> {
+                            val row = lazyItem.row
+                            val singleItem = (row as? ChatRow.Single)?.item
+                            val streamingRow = (singleItem as? AssistantText)?.streaming == true ||
+                                (singleItem as? ThinkingBlock)?.streaming == true ||
+                                (row as? ChatRow.ActivityGroup)?.summary?.isRunning == true
+                            val itemText = when (singleItem) {
+                                is AssistantText -> singleItem.text
+                                is UserMessage -> singleItem.text
+                                is ThinkingBlock -> singleItem.text
+                                else -> null
+                            }
+                            val hasMarkdownContent = !streamingRow &&
+                                (singleItem is AssistantText || singleItem is UserMessage) &&
+                                !itemText.isNullOrBlank()
+                            val enteringFromAbove = androidx.compose.runtime.snapshots.Snapshot
+                                .withoutReadObservation { index <= listState.firstVisibleItemIndex }
+                            val itemCharCount = itemText?.length ?: 0
+                            val docCached = !itemText.isNullOrEmpty() && hasPiMarkdownDocCached(itemText)
+                            val allowSyncFromAbove = enteringFromAbove &&
+                                !docCached &&
+                                itemCharCount <= 16_384 &&
+                                piMarkdownParseBudget.allow(System.nanoTime())
+                            val immediateMarkdown = !streamingRow && (
+                                allowSyncFromAbove || (
+                                    RowHeightCache.shared.of(row.key) == null &&
+                                        (row.key in freshRowKeys || restoring) &&
+                                        piMarkdownParseBudget.allow(System.nanoTime())
+                                    )
+                                )
+                            val syncReadyOnFrame0 = !hasMarkdownContent ||
+                                docCached ||
+                                immediateMarkdown ||
+                                itemCharCount <= app.pi.ui.render.PI_MARKDOWN_SYNC_SETTLED_LIMIT
+                            val markdownParsed = remember(row.key) { mutableStateOf(syncReadyOnFrame0) }
+                            val onMarkdownParsed: () -> Unit = remember(markdownParsed) { { markdownParsed.value = true } }
+                            val rowModifier = sliceModifier.rememberedRowHeight(
+                                rowKey = row.key,
+                                contentReady = markdownParsed.value,
+                                hasMarkdown = hasMarkdownContent,
+                            )
+                            val rowAnchor = remember(listState, index, row.key) {
+                                TranscriptRowAnchor(
+                                    listState = listState,
+                                    index = index,
+                                    isFollowing = { latestFollowing },
+                                    onLocalLayoutToggle = { tail.holdOnLocalLayoutToggle() },
+                                    onEvictHeight = { RowHeightCache.shared.evict(row.key) },
+                                )
+                            }
+                            CompositionLocalProvider(
+                                LocalTranscriptRowAnchor provides rowAnchor,
+                                LocalPiMarkdownImmediate provides immediateMarkdown,
+                                LocalPiMarkdownParsed provides if (markdownParsed.value) null else onMarkdownParsed,
+                            ) {
+                                when (row) {
+                                    is ChatRow.Single -> BlockRenderer(
+                                        item = row.item,
+                                        modifier = rowModifier,
+                                        hideThinking = prefs.hideThinkingBlock,
+                                        thinkingDefaultExpanded = thinkingDefaultExpanded,
+                                        toolsDefaultExpanded = toolsExpanded,
+                                        showBilledCost = prefs.showCompactionCostNotices,
+                                        showTimestamps = prefs.showTimestamps,
+                                        onBranchClick = onBranchClick,
+                                        onForkFromMessage = onForkFromMessage,
+                                        onImageClick = onImageClick,
+                                        nowMs = if (row.item is ToolCall && row.item.status == ToolStatus.Pending) nowMs else null,
+                                        pairedDiff = (row.item as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
+                                        onToggleThinking = onToggleStandaloneThinking,
+                                    )
+
+                                    is ChatRow.ActivityGroup -> {
+                                        val toggleGroup = remember(row.key, onToggleActivity) {
+                                            { onToggleActivity(row.key) }
+                                        }
+                                        ActivityGroupBlock(
+                                            group = row,
+                                            pairedDiffByCallId = pairedDiffByCallId,
+                                            modifier = rowModifier,
+                                            hideThinking = prefs.hideThinkingBlock,
+                                            defaultExpanded = toolsExpanded,
+                                            showBilledCost = prefs.showCompactionCostNotices,
+                                            showTimestamps = prefs.showTimestamps,
+                                            onBranchClick = onBranchClick,
+                                            onForkFromMessage = onForkFromMessage,
+                                            onImageClick = onImageClick,
+                                            nowMs = if (row.summary.hasPendingTool) nowMs else null,
+                                            onToggleOverride = toggleGroup,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1819,9 +1998,9 @@ internal fun ChatBody(
                             dimmed = scrollButtonsDimmed,
                             onClick = {
                                 reArmTail()
-                                if (displayRows.isNotEmpty()) {
+                                if (lazyItems.isNotEmpty()) {
                                     listState.requestScrollToItem(
-                                        displayRows.lastIndex,
+                                        lazyItems.lastIndex,
                                         app.pi.ui.chat.PIN_TO_END_PX,
                                     )
                                 }

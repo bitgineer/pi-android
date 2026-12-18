@@ -34,7 +34,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -103,12 +102,10 @@ import app.pi.ui.components.PiMenuItem
 import app.pi.ui.components.PiMenuPlacement
 import app.pi.ui.components.PiSheet
 import app.pi.ui.components.PiSheetChromeMetrics
-import app.pi.ui.components.PiSkeletonCard
 import app.pi.ui.components.PiTactile
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piSurface
-import app.pi.ui.components.rememberPiShimmerPhase
 import app.pi.ui.settings.PiSettingsMetrics
 import app.pi.ui.settings.settingsPageTopInset
 import app.pi.ui.theme.PiMotion
@@ -204,10 +201,10 @@ fun SessionsScreen(
         if (uri != null) session.importSession(uri)
     }
 
-    // 读一次、之后秒开：依赖 VM 后台常驻列表与静默刷新。
+    // 本地直扫秒开：挂载时立刻确保最新会话列表已投影，零进度条、零闪烁。
     LaunchedEffect(Unit) { session.ensureSessionList() }
-    LaunchedEffect(sessionSlice.engineReady) {
-        if (sessionSlice.engineReady && !list.loadedOnce && !list.loading) {
+    LaunchedEffect(sessionSlice.engineReady, sessionSlice.sessionFile) {
+        if (sessionSlice.engineReady) {
             session.ensureSessionList()
         }
     }
@@ -516,7 +513,7 @@ fun SessionsScreen(
                                 },
                             ),
                             style = PiType.monoSmall.copy(fontFeatureSettings = "tnum"),
-                            color = if (list.loading) PiTheme.palette.accent else PiTheme.palette.dim,
+                            color = PiTheme.palette.dim,
                             maxLines = 1,
                         )
                     }
@@ -527,9 +524,8 @@ fun SessionsScreen(
                             else uniqueRows.filter { it.cwd.trimEnd('/') in currentCwds }
                         }
                         val noQuery = list.query.query.isBlank()
-                        val awaitingInitialSync = !list.loadedOnce && !list.failed && (list.loading || !sessionSlice.engineReady)
                         when {
-                            uniqueRows.isEmpty() && (list.loading || awaitingInitialSync) -> SessionsLoading(list.loaded, list.loadTotal)
+                            uniqueRows.isEmpty() && !list.loadedOnce && !list.failed -> Spacer(Modifier.fillMaxSize())
                             uniqueRows.isEmpty() && list.failed -> SessionsEmpty(
                                 illustration = PiIllustrationScene.Network,
                                 title = tr("读不到会话列表", "Failed to load sessions"),
@@ -704,28 +700,6 @@ fun SessionsScreen(
                                         }
                                     }
                                 }
-                            }
-                        }
-                        if (uniqueRows.isNotEmpty() && list.loading) {
-                            if (list.loadTotal > 0) {
-                                LinearProgressIndicator(
-                                    progress = { (list.loaded.toFloat() / list.loadTotal.toFloat()).coerceIn(0f, 1f) },
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .fillMaxWidth()
-                                        .height(2.dp),
-                                    color = PiTheme.palette.accent,
-                                    trackColor = PiTheme.palette.accent.copy(alpha = 0.14f),
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .fillMaxWidth()
-                                        .height(2.dp),
-                                    color = PiTheme.palette.accent,
-                                    trackColor = PiTheme.palette.accent.copy(alpha = 0.14f),
-                                )
                             }
                         }
                     }
@@ -914,10 +888,7 @@ private fun sessionCountText(
     list: PiSessionViewModel.SessionListState,
     visibleCount: Int = list.rows.size,
 ): String = when {
-    list.loading && list.query.query.isNotBlank() && list.loadTotal > 0 -> tr("搜索 ${list.loaded}/${list.loadTotal}", "${list.loaded}/${list.loadTotal}")
-    list.loading && list.query.query.isNotBlank() -> tr("搜索中…", "Searching…")
-    list.loading && list.loadTotal > 0 -> tr("读取 ${list.loaded}/${list.loadTotal}", "${list.loaded}/${list.loadTotal}")
-    list.loading && (!list.loadedOnce || list.rows.isEmpty()) -> tr("同步中…", "Syncing…")
+    !list.loadedOnce && visibleCount == 0 -> ""
     list.total > visibleCount -> tr("$visibleCount/${list.total} 条", "$visibleCount/${list.total}")
     else -> tr("$visibleCount 条", "$visibleCount")
 }
@@ -930,38 +901,18 @@ private fun SessionsEmpty(
     actionLabel: String? = null,
     actionIcon: ImageVector? = null,
     onAction: () -> Unit = {},
-    progress: Float? = null,
 ) {
-    val actionSlot: (@Composable () -> Unit)? = when {
-        actionLabel != null -> {
-            {
-                SessionFilterPill(
-                    text = actionLabel,
-                    icon = actionIcon,
-                    active = true,
-                    onClick = onAction,
-                )
-            }
+    val actionSlot: (@Composable () -> Unit)? = if (actionLabel != null) {
+        {
+            SessionFilterPill(
+                text = actionLabel,
+                icon = actionIcon,
+                active = true,
+                onClick = onAction,
+            )
         }
-        progress != null -> {
-            {
-                Box(
-                    Modifier
-                        .fillMaxWidth(0.55f)
-                        .height(3.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(progress)
-                            .height(3.dp)
-                            .background(PiTheme.palette.accent),
-                    )
-                }
-            }
-        }
-        else -> null
+    } else {
+        null
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         PiEmptyState(
@@ -1425,47 +1376,6 @@ private fun SessionFilterPill(
         onClick = onClick,
         leadingIcon = icon,
     )
-}
-
-@Composable
-private fun SessionsLoading(loaded: Int, total: Int) {
-    val shimmer = rememberPiShimmerPhase()
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = PiSettingsMetrics.pageHorizontal, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (total > 0) {
-            Text(
-                text = tr(
-                    "正在读取会话 $loaded/$total…",
-                    "Loading sessions $loaded/$total…",
-                ),
-                style = PiTheme.text.meta.copy(fontFeatureSettings = "tnum"),
-                color = PiTheme.palette.muted,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-        PiSkeletonCard(
-            rows = 2,
-            phase = shimmer,
-            showLeading = false,
-            showTrailing = true,
-        )
-        PiSkeletonCard(
-            rows = 2,
-            phase = shimmer,
-            showLeading = false,
-            showTrailing = true,
-        )
-        PiSkeletonCard(
-            rows = 2,
-            phase = shimmer,
-            showLeading = false,
-            showTrailing = true,
-        )
-    }
 }
 
 @Composable

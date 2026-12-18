@@ -123,6 +123,68 @@ fun MessageActionTarget(
     }
 }
 
+/**
+ * Lazy-resolving variant of [MessageActionTarget] for LazyColumn-virtualized message chunks:
+ * resolves the full `(TranscriptItem, text)` ONLY when the user long-presses, so settled chunks
+ * never capture mutating streaming text and remain 100% skippable across 30fps deltas.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun LazyMessageActionTarget(
+    parentKey: String,
+    role: MessageRole,
+    resolveTarget: (String) -> Pair<TranscriptItem, String>?,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    var selectOpen by remember { mutableStateOf(false) }
+    var snapshot by remember { mutableStateOf<Pair<TranscriptItem, String>?>(null) }
+    val haptic = LocalHapticFeedback.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val actions = LocalMessageActions.current
+    Box(
+        modifier.combinedClickable(
+            onClickLabel = null,
+            onLongClickLabel = tr("消息操作", "Message actions"),
+            onLongClick = {
+                val resolved = resolveTarget(parentKey) ?: return@combinedClickable
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                snapshot = resolved
+                open = true
+            },
+            onClick = {},
+        ),
+    ) {
+        content()
+    }
+    val active = snapshot
+    if (open && active != null) {
+        MessageActionSheet(
+            item = active.first,
+            role = role,
+            text = active.second,
+            onEditAndFork = null,
+            onOpenSelect = {
+                open = false
+                selectOpen = true
+            },
+            onDismiss = { open = false },
+        )
+    }
+    if (selectOpen && active != null) {
+        MessageTextSelectDialog(
+            role = role,
+            text = active.second,
+            actions = actions,
+            onDismiss = { selectOpen = false },
+        )
+    }
+}
+
 enum class MessageRole(val wire: String) {
     User("user"),
     Assistant("assistant");

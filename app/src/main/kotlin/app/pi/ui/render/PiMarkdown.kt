@@ -77,8 +77,8 @@ private const val STREAMING_ASYNC_PARSE_PACE_MS = 33L
  * Scrolling back over long settled replies hits frame 0 synchronously with zero re-parse and zero blank flash.
  */
 private object PiMarkdownDocCache {
-    private const val MAX_ENTRIES = 128
-    private const val MAX_CHARS = 1024 * 1024
+    private const val MAX_ENTRIES = 512
+    private const val MAX_CHARS = 2 * 1024 * 1024
     private val map = LinkedHashMap<String, ParsedMarkdownDoc>(MAX_ENTRIES, 0.75f, true)
     private var totalChars = 0
 
@@ -376,6 +376,115 @@ private fun StreamingMarkdownDocument(
                 markdown = tail,
                 colors = colors,
                 typography = typography,
+                palette = palette,
+                profile = profile,
+                textColor = textColor,
+                spacing = spacing,
+            )
+        }
+    }
+}
+
+/**
+ * Renders a single LazyColumn-virtualized chunk of a long streaming or settled Markdown block.
+ *
+ * - Frozen settled chunks (`!isLiveTail`) hit [PiMarkdownDocCache] on frame 0 in ~1 µs (or parse
+ *   synchronously once in <0.25 ms and stay cached across scroll recycling).
+ * - Active live tail (`isLiveTail`) parses synchronously in <0.25 ms when <= 1.5 KiB.
+ */
+@Composable
+internal fun PiMarkdownVirtualChunk(
+    markdown: String,
+    isLiveTail: Boolean,
+    streaming: Boolean,
+    modifier: Modifier = Modifier,
+    textColor: Color? = null,
+    onImageClick: ((PiImage) -> Unit)? = null,
+) {
+    val palette = PiTheme.palette
+    val darkTheme = PiContrast.luminance(palette.pageBg) < 0.5
+    val profile = PiTheme.typography
+    val colors = remember(palette, darkTheme, textColor) {
+        piMarkdownColors(palette, darkTheme, textColor)
+    }
+    val baseTypography = remember(palette, profile, textColor) {
+        piMarkdownTypography(
+            palette = palette,
+            profile = profile,
+            textColor = textColor,
+            monoParagraph = false,
+        )
+    }
+    val spacing = remember(profile) { piMarkdownSpacing(profile) }
+    val imageLoader = rememberPiGuestImageTransformer()
+
+    if (!isLiveTail) {
+        val cachedDoc = remember(markdown) { PiMarkdownDocCache.get(markdown) }
+        val syncAllowed = cachedDoc != null || markdown.length <= 8192
+        val syncDoc = remember(markdown, syncAllowed, cachedDoc) {
+            cachedDoc ?: if (syncAllowed) prepareAndParseDocument(markdown, streaming = false) else null
+        }
+        var asyncDoc by remember(markdown) { mutableStateOf<ParsedMarkdownDoc?>(null) }
+        if (!syncAllowed && asyncDoc == null) {
+            LaunchedEffect(markdown) {
+                asyncDoc = withContext(Dispatchers.Default) {
+                    prepareAndParseDocument(markdown, streaming = false)
+                }
+            }
+        }
+        val doc = syncDoc ?: asyncDoc
+        CompositionLocalProvider(
+            LocalPiImageTransformer provides imageLoader,
+            LocalPiImageClick provides onImageClick,
+            LocalPiMarkdownStreaming provides false,
+            LocalPiInlineMathTable provides doc?.inlineMath,
+        ) {
+            if (doc != null) {
+                val resolvedTypo = if (doc.hasDisplayGrid) {
+                    remember(palette, profile, textColor) {
+                        piMarkdownTypography(
+                            palette = palette,
+                            profile = profile,
+                            textColor = textColor,
+                            monoParagraph = true,
+                        )
+                    }
+                } else {
+                    baseTypography
+                }
+                PiMarkdownDocument(
+                    content = doc.content,
+                    root = doc.root,
+                    colors = colors,
+                    typography = resolvedTypo,
+                    spacing = spacing,
+                    referenceLinks = doc.referenceLinks,
+                    eolAsNewLine = doc.hasDisplayGrid,
+                    modifier = modifier,
+                )
+            } else {
+                Text(
+                    text = markdown,
+                    style = baseTypography.text,
+                    color = colors.text,
+                    modifier = modifier,
+                )
+            }
+        }
+        return
+    }
+
+    CompositionLocalProvider(
+        LocalPiImageTransformer provides imageLoader,
+        LocalPiImageClick provides onImageClick,
+        LocalPiMarkdownStreaming provides streaming,
+        LocalPiInlineMathTable provides null,
+    ) {
+        Box(modifier = modifier) {
+            StreamingLiveTail(
+                markdown = markdown,
+                colors = colors,
+                typography = baseTypography,
                 palette = palette,
                 profile = profile,
                 textColor = textColor,

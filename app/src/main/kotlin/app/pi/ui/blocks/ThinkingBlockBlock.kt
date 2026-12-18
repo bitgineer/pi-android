@@ -80,11 +80,13 @@ fun ThinkingBlockBlock(
     item: ThinkingBlock,
     modifier: Modifier = Modifier,
     defaultExpanded: Boolean = false,
+    onToggleOverride: (() -> Unit)? = null,
 ) {
     val palette = PiTheme.palette
     val view = LocalView.current
     val inActivitySpine = LocalInActivitySpine.current
-    var expanded by rememberSaveable(item.key, defaultExpanded) { mutableStateOf(defaultExpanded) }
+    var localExpanded by rememberSaveable(item.key, defaultExpanded) { mutableStateOf(defaultExpanded) }
+    val expanded = if (onToggleOverride != null) defaultExpanded else localExpanded
     val pen = palette.thinking(item.level ?: "medium")
     val levelLabel = item.level?.takeIf { it.isNotBlank() }?.let { PiThinkingLevel.fromWire(it).label }
     val custom = LocalThinkingLabel.current
@@ -124,7 +126,11 @@ fun ThinkingBlockBlock(
 
     val onToggle: () -> Unit = {
         PiTactile.tick(view)
-        expanded = !expanded
+        if (onToggleOverride != null) {
+            onToggleOverride()
+        } else {
+            localExpanded = !localExpanded
+        }
     }
 
     if (inActivitySpine) {
@@ -322,7 +328,7 @@ private fun ThinkingSpineItem(
 }
 
 @Composable
-private fun ThinkingBeacon(
+internal fun ThinkingBeacon(
     streaming: Boolean,
     pen: Color,
     pulse: State<Float>?,
@@ -375,7 +381,7 @@ private fun ThinkingBeacon(
 }
 
 @Composable
-private fun ThinkingLevelPill(
+internal fun ThinkingLevelPill(
     label: String,
     pen: Color,
 ) {
@@ -467,9 +473,9 @@ private fun extractLiveThinkingPreview(text: String): String {
     return ""
 }
 
-private val THINK_STRIPE_WIDTH = 2.dp
+internal val THINK_STRIPE_WIDTH = 2.dp
 
 /** 思考圆点的呼吸周期：一次状态动画的时长，不是手势曲线，保留原值。 */
-private const val THINK_PULSE_MS = 900
+internal const val THINK_PULSE_MS = 900
 
 internal val THINK_BODY_INDENT = 11.dp

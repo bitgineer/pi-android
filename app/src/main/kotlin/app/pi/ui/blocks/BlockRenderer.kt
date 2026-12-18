@@ -110,6 +110,7 @@ fun BlockRenderer(
      */
     showTimestamps: Boolean = false,
     pairedDiff: ToolDiff? = null,
+    onToggleThinking: ((String) -> Unit)? = null,
 ) {
     when (item) {
         is UserMessage -> UserMessageBlock(item, modifier, onForkFromMessage, onImageClick, showTimestamps)
@@ -126,7 +127,15 @@ fun BlockRenderer(
         }
 
         is ThinkingBlock -> if (!hideThinking) {
-            ThinkingBlockBlock(item, modifier, thinkingDefaultExpanded)
+            val toggleCb = androidx.compose.runtime.remember(onToggleThinking, item.key) {
+                onToggleThinking?.let { cb -> { cb(item.key) } }
+            }
+            ThinkingBlockBlock(
+                item = item,
+                modifier = modifier,
+                defaultExpanded = thinkingDefaultExpanded,
+                onToggleOverride = toggleCb,
+            )
         }
 
         // P2-1: pi gives every built-in tool its own

@@ -81,9 +81,9 @@ import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.PiShapes
 
-private val ACTIVITY_CARD_SHAPE = PiShapes.card
-private val SPINE_RAIL_X = 7.dp
-private val SPINE_CONTENT_INDENT = 20.dp
+internal val ACTIVITY_CARD_SHAPE = PiShapes.card
+internal val SPINE_RAIL_X = 7.dp
+internal val SPINE_CONTENT_INDENT = 20.dp
 private const val MAX_TRAIL_DOTS = 12
 
 /**
@@ -109,11 +109,13 @@ fun ActivityGroupBlock(
     onForkFromMessage: ((String) -> Unit)? = null,
     onImageClick: ((List<PiImage>, Int) -> Unit)? = null,
     nowMs: Long? = null,
+    onToggleOverride: (() -> Unit)? = null,
 ) {
     val palette = PiTheme.palette
     val view = LocalView.current
     val summary = group.summary
-    var expanded by rememberSaveable(group.key, defaultExpanded) { mutableStateOf(defaultExpanded) }
+    var localExpanded by rememberSaveable(group.key, defaultExpanded) { mutableStateOf(defaultExpanded) }
+    val expanded = if (onToggleOverride != null) defaultExpanded else localExpanded
 
     val pulse: State<Float>? = if (summary.isRunning && android.animation.ValueAnimator.areAnimatorsEnabled()) {
         rememberInfiniteTransition(label = "activity-pulse").animateFloat(
@@ -208,7 +210,11 @@ fun ActivityGroupBlock(
                     expanded = expanded,
                     onToggle = {
                         PiTactile.tick(view)
-                        expanded = !expanded
+                        if (onToggleOverride != null) {
+                            onToggleOverride()
+                        } else {
+                            localExpanded = !localExpanded
+                        }
                     },
                 ) {
                     Column(
@@ -455,7 +461,7 @@ private fun ActivitySpineStep(
 }
 
 @Composable
-private fun ActivityStatusEmblem(
+internal fun ActivityStatusEmblem(
     isRunning: Boolean,
     activeTone: Color,
     pulse: State<Float>?,
@@ -679,7 +685,7 @@ private fun BreakdownChip(
 }
 
 @Composable
-private fun stepNodeColor(item: TranscriptItem) = when (item) {
+internal fun stepNodeColor(item: TranscriptItem) = when (item) {
     is ThinkingBlock -> PiTheme.palette.thinking(item.level ?: "medium").copy(
         alpha = if (item.streaming) 0.96f else 0.72f,
     )

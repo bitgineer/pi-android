@@ -68,11 +68,11 @@ internal class IncrementalMarkdownStreamSplitter(
             return cachedSnapshot
         }
 
-        // Verify the settled prefix is still intact; if the source was replaced or edited earlier
-        // (e.g. recycled slot or markdown transformer rewrite), reset cleanly from byte 0.
+        // Verify the settled prefix is still intact in O(1) for long append-only streams;
+        // if the source shrank or any boundary/sample mismatches, reset cleanly from byte 0.
         if (settledOffset > 0) {
             val prefixIntact = markdown.length >= settledOffset &&
-                lastSource.regionMatches(0, markdown, 0, settledOffset)
+                isPrefixIntactFast(lastSource, markdown, settledOffset)
             if (!prefixIntact) {
                 settledOffset = 0
                 settledChunks.clear()
@@ -337,6 +337,29 @@ internal class IncrementalMarkdownStreamSplitter(
                 }
             }
 
+            // 6b. Long tight list protection (e.g. reasoning models emitting 50+ consecutive
+            //     bullet/numbered steps with zero blank lines): split cleanly between top-level
+            //     list items once the chunk exceeds MAX_LIVE_TIGHT_LIST_CHARS.
+            if (
+                hasNewline &&
+                blockStartsWithList &&
+                blockSpan >= MAX_LIVE_TIGHT_LIST_CHARS &&
+                nextPos < len
+            ) {
+                val nextNl = text.indexOf('\n', nextPos)
+                val nextLineEnd = if (nextNl < 0) len else nextNl
+                if (
+                    isTopLevelListLine(text, nextPos, nextLineEnd) &&
+                    hasBalancedInlineDelimiters(text, blockStart, lineEnd)
+                ) {
+                    return SplitPoint(
+                        chunkEnd = lineEnd,
+                        nextOffset = nextPos,
+                        tightGapAfter = true,
+                    )
+                }
+            }
+
             // 7. Extreme single-line plain-prose wall protection (zero `\n` for > 1200 chars):
             //    Split at a natural sentence or whitespace boundary so StaticLayout stays O(1).
             if (
@@ -365,8 +388,37 @@ internal class IncrementalMarkdownStreamSplitter(
     companion object {
         internal const val DEFAULT_MAX_LIVE_PROSE_CHARS = 750
         internal const val DEFAULT_MAX_LIVE_SINGLE_LINE_CHARS = 1200
+        private const val MAX_LIVE_TIGHT_LIST_CHARS = 950
         private const val MAX_LIVE_LIST_CHARS = 3200
     }
+}
+
+private fun isPrefixIntactFast(prev: String, curr: String, settledOffset: Int): Boolean {
+    if (prev.length < settledOffset || curr.length < settledOffset) return false
+    if (settledOffset <= 256) {
+        return prev.regionMatches(0, curr, 0, settledOffset)
+    }
+    // Check head (64), midpoint (32), and tail before settledOffset (64) in O(1).
+    if (!prev.regionMatches(0, curr, 0, 64)) return false
+    val mid = (settledOffset ushr 1) - 16
+    if (!prev.regionMatches(mid, curr, mid, 32)) return false
+    if (!prev.regionMatches(settledOffset - 64, curr, settledOffset - 64, 64)) return false
+    return true
+}
+
+/** True when [markdown] contains footnotes or link reference definitions that span chunks. */
+internal fun containsCrossDocLinksOrFootnotes(markdown: String): Boolean {
+    if (markdown.contains("[^")) return true
+    var pos = 0
+    val len = markdown.length
+    while (pos < len) {
+        val nl = markdown.indexOf('\n', pos)
+        val end = if (nl < 0) len else nl
+        if (isRefDefOrFootnoteLine(markdown, pos, end)) return true
+        if (nl < 0) break
+        pos = nl + 1
+    }
+    return false
 }
 
 private fun skipSingleBlankLines(text: String, from: Int): Int {
@@ -429,6 +481,12 @@ private fun isStandaloneDollarDelimiter(text: String, start: Int, end: Int): Boo
     while (s < e && (text[s] == ' ' || text[s] == '\t')) s++
     while (e > s && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r')) e--
     return (e - s) == 2 && text[s] == '$' && text[s + 1] == '$'
+}
+
+private fun isTopLevelListLine(text: String, start: Int, end: Int): Boolean {
+    val i = trimStartSpaces(text, start, end)
+    if (i - start > 1 || i >= end) return false
+    return isListLine(text, start, end)
 }
 
 private fun isListLine(text: String, start: Int, end: Int): Boolean {

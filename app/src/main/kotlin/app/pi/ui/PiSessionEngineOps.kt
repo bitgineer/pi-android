@@ -1271,20 +1271,14 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
         // while the app was closed is discovered here as well.
         refreshPrefs()
         refreshTheme()
-        // 主对话已就绪：若会话抽屉已打开则立刻走增量索引加载；否则保持 400ms/800ms 错峰后台预热，
-        // 避免与首次 bindExtensions 争抢单线程 Node（切系统/冷启动已有 primeSessionList 磁盘缓存 2ms 瞬时展示）。
-        if (overlay.value?.slot == OverlaySlot.SessionList && !sessionListLoadedOnce && !_sessionList.value.loading) {
-            ensureSessionList()
-        }
+        // 列表已由 primeCache()/reset() 秒级就绪；这里错峰做一次本地直扫同步当前活动会话元数据。
         viewModelScope.launch {
             delay(400)
             if (session === engine) refreshTrustPrompt()
             delay(800)
-            if (session === engine && !sessionListLoadedOnce && !_sessionList.value.loading) {
+            if (session === engine) {
                 refreshSessions()
-            }
-            if (session === engine && _state.value.models.isEmpty()) {
-                refreshModels()
+                if (_state.value.models.isEmpty()) refreshModels()
             }
         }
         // **没有"接回"这一步了。** 会话由 argv 钉住（[launchOptions] 的

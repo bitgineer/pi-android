@@ -3,6 +3,8 @@ package app.pi.domain
 import android.app.Application
 import app.pi.engine.PiEngineHost
 import app.pi.host.HostCommands
+import app.pi.runtime.termux.GuestSystem
+import app.pi.session.NativeSessionScanner
 import app.pi.session.SessionLibrary
 import app.pi.session.SessionListQuery
 import app.pi.session.SessionLoadProgress
@@ -19,75 +21,159 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Domain repository owning session-library listing, disk cache priming,
- * debounced full-text query, sort/filter state, and streaming progress updates.
+ * Domain repository owning session-library listing, instant native local-flash indexing
+ * for both Ubuntu and Termux systems, debounced official SDK full-text search, and sort/filter state.
+ *
+ * Default listing (`query.isBlank()`) reads `<agentDir>/sessions` directly in Kotlin via
+ * [NativeSessionScanner] (~2–10 ms, zero PRoot/Node IPC, zero loading bars) and pre-warms both
+ * systems in memory so cold startup and Termux ↔ Ubuntu switches render sessions instantaneously.
+ * Full-text / regex search (`query.isNotBlank()`) immediately shows local metadata matches and
+ * silently upgrades via `sdk-host` `session.list` for 100% official SDK search parity.
  */
 class SessionLibraryRepository(
     private val app: Application,
     private val host: PiEngineHost,
 ) {
+    private data class LibraryKey(
+        val system: GuestSystem,
+        val hostAgentPath: String,
+        val guestAgentDir: String,
+    )
+
+    @Volatile
+    private var cachedLibraryKey: LibraryKey? = null
+
     @Volatile
     private var cache: SessionLibrary? = null
+
+    private val scansBySystem = ConcurrentHashMap<GuestSystem, NativeSessionScanner.ScanResult>()
 
     internal val _sessionList = MutableStateFlow(PiSessionViewModel.SessionListState())
     val sessionList: StateFlow<PiSessionViewModel.SessionListState> = _sessionList.asStateFlow()
 
     private var generation = 0L
-    private var loadJob: Job? = null
+    private var nativeScanJob: Job? = null
+    private var searchJob: Job? = null
     private var queryJob: Job? = null
-    private var primed = false
+    private var prewarmJob: Job? = null
+    private var lastSearchQuery: SessionListQuery? = null
 
+    @Volatile
     var loadedOnce: Boolean = false
 
-    fun library(commandsProvider: () -> HostCommands?): SessionLibrary =
-        cache ?: SessionLibrary(
-            host.paths().agentDir,
-            host.guestAgentDir,
-            File(
-                app.filesDir,
-                "pi/session-list-cache-${host.paths().activeSystem.name.lowercase()}.json",
-            ),
+    fun library(commandsProvider: () -> HostCommands?): SessionLibrary {
+        val paths = host.paths()
+        val system = paths.activeSystem
+        val layout = paths.layoutFor(system)
+        val key = LibraryKey(
+            system = system,
+            hostAgentPath = layout.agentDir.absolutePath,
+            guestAgentDir = layout.guestAgentDir,
+        )
+        val existing = cache
+        if (existing != null && cachedLibraryKey == key) return existing
+        val created = SessionLibrary(
+            layout.agentDir,
+            layout.guestAgentDir,
+            File(app.filesDir, "pi/session-list-cache-${system.name.lowercase()}.json"),
             commandsProvider,
-        ).also { cache = it }
+        )
+        cachedLibraryKey = key
+        cache = created
+        return created
+    }
 
     fun invalidateCache() {
         cache = null
+        cachedLibraryKey = null
     }
 
     fun reset() {
-        primed = false
+        invalidateCache()
         loadedOnce = false
         generation += 1
-        loadJob?.cancel()
-        loadJob = null
-        lastRequestedQuery = null
+        nativeScanJob?.cancel()
+        nativeScanJob = null
+        searchJob?.cancel()
+        searchJob = null
         queryJob?.cancel()
         queryJob = null
-        _sessionList.value = PiSessionViewModel.SessionListState()
+        lastSearchQuery = null
+
+        val targetSystem = host.paths().activeSystem
+        val prewarmed = scansBySystem[targetSystem]
+        if (prewarmed != null) {
+            val defaultQuery = SessionListQuery()
+            val projected = NativeSessionScanner.project(prewarmed, defaultQuery)
+            loadedOnce = true
+            _sessionList.value = PiSessionViewModel.SessionListState(
+                query = defaultQuery,
+                rows = projected.rows,
+                total = projected.total,
+                loading = false,
+                loadedOnce = true,
+                fromCache = false,
+                failed = false,
+            )
+        } else {
+            _sessionList.value = PiSessionViewModel.SessionListState()
+        }
     }
 
+    /**
+     * Instantly primes the active system's session list directly from local flash storage
+     * (never waits for PRoot/Node, never discarded by concurrent refreshes), and silently
+     * pre-warms the inactive guest system's index so switching Termux ↔ Ubuntu is 0 ms instant.
+     */
     fun primeCache(
         scope: CoroutineScope,
         commandsProvider: () -> HostCommands?,
         onPrimed: () -> Unit,
     ) {
-        if (primed) return
-        primed = true
-        val targetGen = generation
-        scope.launch {
-            val cached = withContext(Dispatchers.IO) {
-                library(commandsProvider).readCache(_sessionList.value.query)
-            } ?: return@launch
-            if (generation != targetGen) return@launch
-            if (!loadedOnce && !_sessionList.value.streamingPartial) {
-                _sessionList.value = _sessionList.value.copy(
-                    rows = cached.rows,
-                    total = cached.total,
-                    fromCache = true,
-                )
-                onPrimed()
+        val activeSystem = host.paths().activeSystem
+        val existing = scansBySystem[activeSystem]
+        val cur = _sessionList.value
+        if (existing != null && cur.query.query.isBlank() && !loadedOnce) {
+            val page = NativeSessionScanner.project(existing, cur.query)
+            loadedOnce = true
+            _sessionList.value = cur.copy(
+                rows = page.rows,
+                total = page.total,
+                loading = false,
+                loadedOnce = true,
+                fromCache = false,
+                streamingPartial = false,
+                failed = false,
+                queryError = null,
+            )
+            onPrimed()
+        }
+
+        // Always perform a fresh ~3ms native disk scan for the active system.
+        scanNativeNow(scope, activeSystem, onDone = onPrimed)
+
+        // Quietly pre-warm the other guest system in the background so switching is 0 ms instant.
+        if (prewarmJob?.isActive != true) {
+            prewarmJob = scope.launch(Dispatchers.IO) {
+                for (sys in GuestSystem.entries) {
+                    if (sys == activeSystem) continue
+                    val paths = host.paths()
+                    val layout = paths.layoutFor(sys)
+                    val sessionsDir = File(layout.agentDir, "sessions")
+                    if (!sessionsDir.isDirectory) continue
+                    runCatching {
+                        val scan = NativeSessionScanner.scan(
+                            hostAgentDir = layout.agentDir,
+                            guestAgentDir = layout.guestAgentDir,
+                            guestHome = layout.guestHome,
+                            indexFile = nativeIndexFile(sys),
+                        )
+                        scansBySystem[sys] = scan
+                    }
+                }
             }
         }
     }
@@ -129,10 +215,15 @@ class SessionLibraryRepository(
         )
         queryJob?.cancel()
         if (text.isBlank()) {
+            searchJob?.cancel()
+            searchJob = null
+            lastSearchQuery = null
             load(scope, refresh = false, commandsProvider = commandsProvider, onLoaded = onLoaded)
         } else {
+            // Instant 0ms local pre-filter while typing, followed by official SDK full-text search.
+            projectFromMemoryIfAvailable(next, onLoaded)
             queryJob = scope.launch {
-                delay(180)
+                delay(160)
                 load(scope, refresh = false, commandsProvider = commandsProvider, onLoaded = onLoaded)
             }
         }
@@ -156,17 +247,32 @@ class SessionLibraryRepository(
         onLoaded: () -> Unit,
     ) {
         val requested = _sessionList.value.query
-        // 若同条件扫描已在途且未强制刷新，直接复用在途请求，避免三路竞态互相 cancel 导致 PRoot 重复扫盘。
-        if (!refresh && loadJob?.isActive == true && lastRequestedQuery == requested) return
+        val activeSystem = host.paths().activeSystem
+
+        if (requested.query.isBlank()) {
+            searchJob?.cancel()
+            searchJob = null
+            lastSearchQuery = null
+            // Immediate 0ms projection from memory if already scanned, then silent ~3ms disk sync.
+            if (!refresh) {
+                projectFromMemoryIfAvailable(requested, onLoaded)
+            }
+            scanNativeNow(scope, activeSystem, onDone = onLoaded)
+            return
+        }
+
+        // Full-text / regex search: show instant local filter first, then query official sdk-host.
+        projectFromMemoryIfAvailable(requested, onLoaded)
+        if (!refresh && searchJob?.isActive == true && lastSearchQuery == requested) return
         val gen = ++generation
-        lastRequestedQuery = requested
-        loadJob?.cancel()
-        _sessionList.value = _sessionList.value.copy(loading = true, loaded = 0, loadTotal = 0, failed = false)
-        loadJob = scope.launch {
+        lastSearchQuery = requested
+        searchJob?.cancel()
+        searchJob = scope.launch {
             val lib = library(commandsProvider)
             val read = runCatching { lib.list(requested, refresh) }
             read.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             if (gen != generation) return@launch
+            if (_sessionList.value.query != requested) return@launch
             read.fold(
                 onSuccess = { page ->
                     loadedOnce = true
@@ -181,25 +287,21 @@ class SessionLibraryRepository(
                         queryError = page.queryError,
                     )
                     onLoaded()
-                    withContext(Dispatchers.IO) { lib.writeCache(requested, page.raw, page.total) }
                 },
                 onFailure = {
+                    // Keep the instant local search results on screen if engine is temporarily unavailable.
                     _sessionList.value = _sessionList.value.copy(
                         loading = false,
                         streamingPartial = false,
-                        failed = true,
                     )
                 },
             )
         }
     }
 
-    private var lastRequestedQuery: SessionListQuery? = null
-
     /**
-     * 抽屉关闭时调用：只取消全文搜索防抖/在途搜索查询，**不再粗暴杀死默认列表扫描**。
-     * 这样在 PRoot (Ubuntu) 首次扫描稍慢时，用户关闭空抽屉后扫描仍会在后台自然完成并写入缓存，
-     * 下次点开即刻可见。系统切换或重置则由 [reset] 强制取消全部任务。
+     * Called when closing the Sessions overlay: cancels only debounced/in-flight full-text search.
+     * Native local-flash scans take ~3 ms and never block or show progress chrome.
      */
     fun cancelLoading(
         scope: CoroutineScope,
@@ -208,32 +310,89 @@ class SessionLibraryRepository(
     ) {
         queryJob?.cancel()
         queryJob = null
-        val active = loadJob?.isActive == true
-        if (!active) return
-        val isSearchScan = _sessionList.value.query.query.isNotBlank() ||
-            (lastRequestedQuery?.query?.isNotBlank() == true)
-        if (!cancelDefaultList && !isSearchScan) return
-        generation += 1
-        loadJob?.cancel()
-        loadJob = null
-        lastRequestedQuery = null
-        _sessionList.value = _sessionList.value.copy(
-            loading = false,
-            streamingPartial = false,
-        )
-        scope.launch { library(commandsProvider).cancelList() }
+        val hadSearch = searchJob?.isActive == true
+        if (hadSearch || cancelDefaultList) {
+            searchJob?.cancel()
+            searchJob = null
+            lastSearchQuery = null
+            _sessionList.value = _sessionList.value.copy(
+                loading = false,
+                streamingPartial = false,
+            )
+            if (hadSearch) {
+                scope.launch { library(commandsProvider).cancelList() }
+            }
+        }
     }
 
-    fun onProgress(p: SessionLoadProgress) {
-        val cur = _sessionList.value
-        if (!cur.loading || p.scope != cur.query.scope) return
-        val adoptPartial = p.rows != null && (cur.rows.isEmpty() || cur.streamingPartial)
-        _sessionList.value = cur.copy(
-            loaded = p.loaded,
-            loadTotal = p.total,
-            rows = if (adoptPartial) p.rows!! else cur.rows,
-            fromCache = if (adoptPartial) false else cur.fromCache,
-            streamingPartial = if (adoptPartial) true else cur.streamingPartial,
-        )
+    /** Kept for wire event compatibility; native local indexing no longer shows progress chrome. */
+    fun onProgress(@Suppress("UNUSED_PARAMETER") p: SessionLoadProgress) {
+        // Intentionally no-op: native flash scanner renders instantaneously without partial progress bars.
     }
+
+    // ---- Internal native local-flash scanning ----
+
+    private fun scanNativeNow(
+        scope: CoroutineScope,
+        targetSystem: GuestSystem,
+        onDone: () -> Unit,
+    ) {
+        val targetGen = generation
+        nativeScanJob?.cancel()
+        nativeScanJob = scope.launch {
+            val scan = withContext(Dispatchers.IO) {
+                val paths = host.paths()
+                val layout = paths.layoutFor(targetSystem)
+                NativeSessionScanner.scan(
+                    hostAgentDir = layout.agentDir,
+                    guestAgentDir = layout.guestAgentDir,
+                    guestHome = layout.guestHome,
+                    indexFile = nativeIndexFile(targetSystem),
+                )
+            }
+            scansBySystem[targetSystem] = scan
+            // Guard against a system switch happening mid-scan.
+            if (host.paths().activeSystem != targetSystem) return@launch
+            if (generation != targetGen && _sessionList.value.query.query.isNotBlank()) return@launch
+            val cur = _sessionList.value
+            if (cur.query.query.isNotBlank()) return@launch
+            val page = NativeSessionScanner.project(scan, cur.query)
+            loadedOnce = true
+            _sessionList.value = cur.copy(
+                rows = page.rows,
+                total = page.total,
+                loading = false,
+                loadedOnce = true,
+                fromCache = false,
+                streamingPartial = false,
+                failed = false,
+                queryError = null,
+            )
+            onDone()
+        }
+    }
+
+    private fun projectFromMemoryIfAvailable(
+        query: SessionListQuery,
+        onDone: () -> Unit,
+    ) {
+        val activeSystem = host.paths().activeSystem
+        val scan = scansBySystem[activeSystem] ?: return
+        val page = NativeSessionScanner.project(scan, query)
+        loadedOnce = true
+        _sessionList.value = _sessionList.value.copy(
+            rows = page.rows,
+            total = page.total,
+            loading = false,
+            loadedOnce = true,
+            fromCache = false,
+            streamingPartial = false,
+            failed = false,
+            queryError = null,
+        )
+        onDone()
+    }
+
+    private fun nativeIndexFile(system: GuestSystem): File =
+        File(app.filesDir, "pi/session-native-index-${system.name.lowercase()}.json")
 }

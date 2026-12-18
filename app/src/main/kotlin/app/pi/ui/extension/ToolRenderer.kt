@@ -139,6 +139,9 @@ internal class MarkdownTransformCache(private val fetch: suspend (String, String
     private data class Key(val messageId: String, val messageType: String, val width: Int, val hash: Int)
     private var none = false
     private val last = HashMap<Key, String>()
+    @Volatile
+    var hasActiveTransformer: Boolean = false
+        private set
 
     suspend fun transform(markdown: String, messageType: String, messageId: String, width: Int): String {
         if (none || markdown.isEmpty()) return markdown
@@ -146,12 +149,13 @@ internal class MarkdownTransformCache(private val fetch: suspend (String, String
         last[key]?.let { return it }
         val result = fetch(markdown, messageType, messageId, width)
         if (result.count == 0) { none = true; return markdown }
+        hasActiveTransformer = true
         if (last.size > 300) last.clear()
         last[key] = result.markdown
         return result.markdown
     }
 
-    fun reset() { none = false; last.clear() }
+    fun reset() { none = false; hasActiveTransformer = false; last.clear() }
 }
 
 internal class EntryRendererCache(private val fetch: suspend (ExtensionEntry, Boolean, Int) -> HostCommands.EntryRender) {
