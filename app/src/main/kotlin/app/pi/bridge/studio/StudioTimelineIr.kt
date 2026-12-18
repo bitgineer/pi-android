@@ -350,7 +350,7 @@ object StudioTimelineIr {
             val parentInlineStyle = el.parent()?.takeIf { it != compRoot && it.children().size == 1 }?.attr("style")?.lowercase(Locale.US).orEmpty()
             val hasVideoCssTransform = Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(videoInlineStyle) ||
                 Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(parentInlineStyle)
-            if (hasVideoCssTransform || !rect.isFullFrame()) {
+            if (hasVideoCssTransform || (rect != null && !rect.isFullFrame())) {
                 issues.add(
                     LintIssue(
                         severity = "warning",
