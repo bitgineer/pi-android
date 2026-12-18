@@ -154,16 +154,16 @@ class PiMarkdownStreamingBlocksTest {
 
     @Test
     fun `long tight markdown list splits cleanly between top-level list items`() {
-        val splitter = IncrementalMarkdownStreamSplitter(maxLiveTightListChars = 220)
+        val splitter = IncrementalMarkdownStreamSplitter()
         val sb = StringBuilder()
         var lastSplit = StreamingMarkdownSplit(emptyList(), "")
-        repeat(24) { i ->
-            sb.append("- 第 ${i + 1} 项分析：检查长列表在流式思考中是否会在顶级列表项之间安全切分而不会破坏嵌套子项。\n")
+        repeat(55) { i ->
+            sb.append("- 第 ${i + 1} 项分析：检查长列表在流式思考中是否会在顶级列表项之间安全切分而不会破坏嵌套子项，确保推理模型输出几十条要点时尾部大小始终受控。\n")
             lastSplit = splitter.update(sb.toString())
         }
         assertTrue("Expected settled chunks for long tight list", lastSplit.settled.size >= 3)
         assertTrue(lastSplit.settled.all { it.tightGapAfter })
-        assertTrue("Live tail must stay bounded, got ${lastSplit.liveTail.length}", lastSplit.liveTail.length < 360)
+        assertTrue("Live tail must stay bounded, got ${lastSplit.liveTail.length}", lastSplit.liveTail.length < 1_400)
         val rejoined = (lastSplit.settled.map { it.text } + lastSplit.liveTail).joinToString("\n")
         assertEquals(sb.toString().trimEnd('\n'), rejoined.trimEnd('\n'))
     }

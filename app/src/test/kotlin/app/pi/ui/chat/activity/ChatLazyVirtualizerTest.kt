@@ -171,7 +171,7 @@ class ChatLazyVirtualizerTest {
             ts = 101L,
             toolCallId = "call-1",
             toolName = "bash",
-            status = ToolStatus.Done,
+            status = ToolStatus.Success,
             output = "ok",
         )
         val summary = ActivitySummary(
