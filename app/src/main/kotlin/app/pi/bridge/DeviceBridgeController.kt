@@ -5,21 +5,17 @@ import android.util.Base64
 import app.pi.bridge.studio.PiStudioEngine
 import app.pi.runtime.ActiveSystemLayout
 import app.pi.runtime.PiPaths
-import app.pi.runtime.termux.GuestSystem
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
 import java.security.SecureRandom
-import java.util.concurrent.Executors
 
 /**
  * Lifecycle owner of the device bridge.
  *
  * **The single call the app has to make is [start].** Everything else — minting the
  * token, publishing it where the guest can read it (for both Ubuntu PRoot and native
- * Termux layouts), staging the native `pimedia` CLI + builtin media skills, and
+ * Termux layouts), syncing the immutable system-layer [BuiltinMediaStore], and
  * binding the loopback socket — hangs off that.
  */
 object DeviceBridgeController {
@@ -30,10 +26,6 @@ object DeviceBridgeController {
     /** Guest-visible location inside the rootfs. */
     const val GUEST_TOKEN_FILE = "/root/.pi/device-bridge.json"
 
-    private const val MEDIA_ASSETS_ROOT = "pi-media-v2"
-    private const val MEDIA_V4_STAMP_NAME = ".pi-media-v4.stamp"
-    private const val MEDIA_V4_STAMP_VALUE = "v4.5.0"
-
     private val CORE_MEDIA_SKILLS: List<String> = listOf(
         "android-media",
         "hyperframes",
@@ -41,21 +33,6 @@ object DeviceBridgeController {
         "media-audio-sfx",
         "reverse-any-video",
     )
-
-    private val RETIRED_MEDIA_SKILLS: List<String> = listOf(
-        "slideshow",
-        "style-sampling",
-    )
-
-    private val stageExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(
-            {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-                r.run()
-            },
-            "PiMediaAssetsStage",
-        ).apply { isDaemon = true }
-    }
 
     @Volatile
     private var server: DeviceBridgeHttpServer? = null
@@ -110,9 +87,9 @@ object DeviceBridgeController {
         val minted = mintToken()
         token = minted
 
-        // Stage pimedia CLI + 7 SKILL.md entry files synchronously (<5ms) for all ready layouts,
-        // then unpack heavy presets/registry/SFX asynchronously so cold-start stays instant.
-        runCatching { stageMediaCliAndSkills(appContext, paths) }
+        // Sync the content-addressed system-layer media store (/opt/pi/media & $PREFIX/opt/pi/media).
+        // Steady-state cold launches hit the O(1) stamp check (<0.2ms, 0 APK reads).
+        runCatching { BuiltinMediaStore.ensureStaged(appContext, paths) }
 
         publishTokenFile(appContext, paths, minted)
 
@@ -200,14 +177,14 @@ object DeviceBridgeController {
             if (!isRunning()) {
                 start(appContext)
             } else {
-                // Re-stage CLI & skills for newly provisioned or switched guest systems
+                // Re-sync the immutable media store for newly provisioned or switched guest systems
                 // (e.g., booting Ubuntu first and later installing/switching to Termux).
-                // Fast-paths in <2ms when stamp and wrapper already match.
+                // Steady-state hits the in-process memo in <0.05ms.
                 val paths = PiPaths(
                     filesDir = appContext.filesDir,
                     nativeLibDir = File(appContext.applicationInfo.nativeLibraryDir),
                 )
-                runCatching { stageMediaCliAndSkills(appContext, paths) }
+                runCatching { BuiltinMediaStore.ensureStaged(appContext, paths) }
                 refreshTokenSnapshot(appContext)
             }
         } else {
@@ -280,12 +257,12 @@ object DeviceBridgeController {
         context: Context,
         token: String,
         usableCaps: List<String>,
-        guestAgentDir: String,
+        guestMediaDir: String,
     ): String {
         val store = DeviceCapabilityStore.get(context)
         val extensionEnabled = store.isExtensionEnabled()
         val effectiveCaps = if (extensionEnabled) usableCaps else emptyList()
-        val skillsRoot = "$guestAgentDir/.builtin-skills"
+        val skillsRoot = "$guestMediaDir/skills"
         val explicitSkillPaths = resolveSkillNamesForCapabilities(extensionEnabled, effectiveCaps)
             .map { "$skillsRoot/$it/SKILL.md" }
         return JSONObject().apply {
@@ -305,19 +282,19 @@ object DeviceBridgeController {
 
     private fun publishDisabledTokenFile(context: Context, paths: PiPaths) {
         val writtenPaths = LinkedHashSet<String>()
-        fun writeIfExists(target: File, guestAgentDir: String) {
+        fun writeIfExists(target: File, guestMediaDir: String) {
             if (!writtenPaths.add(target.absolutePath)) return
             if (!target.isFile) return
-            val payload = buildTokenPayload(context, token = "", usableCaps = emptyList(), guestAgentDir = guestAgentDir)
+            val payload = buildTokenPayload(context, token = "", usableCaps = emptyList(), guestMediaDir = guestMediaDir)
             app.pi.packages.PiConfigFiles.write(target, payload, mode600 = true)
         }
-        val activeLayout = paths.layout()
-        writeIfExists(File(paths.agentDir, TOKEN_FILE_NAME), activeLayout.guestAgentDir)
         for (sysLayout in paths.allLayouts()) {
             for (candidate in sysLayout.bridgeTokenFiles()) {
-                writeIfExists(candidate, sysLayout.guestAgentDir)
+                writeIfExists(candidate, sysLayout.guestMediaDir)
             }
         }
+        val activeLayout = paths.layout()
+        writeIfExists(File(paths.agentDir, TOKEN_FILE_NAME), activeLayout.guestMediaDir)
     }
 
     /**
@@ -339,17 +316,17 @@ object DeviceBridgeController {
             }
         }
 
-        val activeLayout = paths.layout()
-        writeTarget(
-            File(paths.agentDir, TOKEN_FILE_NAME),
-            buildTokenPayload(context, token, usableCaps, activeLayout.guestAgentDir),
-        )
         for (sysLayout in paths.allLayouts()) {
-            val payload = buildTokenPayload(context, token, usableCaps, sysLayout.guestAgentDir)
+            val payload = buildTokenPayload(context, token, usableCaps, sysLayout.guestMediaDir)
             for (candidate in sysLayout.bridgeTokenFiles()) {
                 writeTarget(candidate, payload)
             }
         }
+        val activeLayout = paths.layout()
+        writeTarget(
+            File(paths.agentDir, TOKEN_FILE_NAME),
+            buildTokenPayload(context, token, usableCaps, activeLayout.guestMediaDir),
+        )
 
         if (written.isEmpty()) {
             lastReport = "无法写入 token 文件（运行时尚未解包）"
@@ -357,199 +334,12 @@ object DeviceBridgeController {
         return if (written.isEmpty()) "未写入" else written.joinToString(", ")
     }
 
-    private fun stageMediaCliAndSkills(appContext: Context, paths: PiPaths) {
-        val assets = appContext.assets
-        val layoutsToStage = paths.allLayouts().filter { layout ->
-            layout.isRuntimeReady() || layout.hostAgentDir.isDirectory || layout.hostAgentDir.parentFile?.isDirectory == true
-        }
-        if (layoutsToStage.isEmpty()) return
-
-        val pendingHeavyLayouts = ArrayList<ActiveSystemLayout>()
-        for (layout in layoutsToStage) {
-            val skillsRoot = File(layout.hostAgentDir, ".builtin-skills")
-            val stampFile = File(skillsRoot, MEDIA_V4_STAMP_NAME)
-            val stampMatches = stampFile.isFile && runCatching { stampFile.readText().trim() == MEDIA_V4_STAMP_VALUE }.getOrDefault(false)
-
-            // 1. Synchronously ensure pimedia.mjs + fixed-interpreter native CLI wrapper (<2ms).
-            // Always content-verify pimedia.mjs (45 KB, <1ms) so upgrades never leave a stale CLI
-            // behind even if the skills stamp matches.
-            val bridgeDir = File(layout.hostAgentDir, ".bridge")
-            val scriptHostFile = File(bridgeDir, "pimedia.mjs")
-            syncAssetFileIfChanged(assets, "$MEDIA_ASSETS_ROOT/pimedia.mjs", scriptHostFile)
-            if (scriptHostFile.isFile) {
-                runCatching { scriptHostFile.setReadable(true, false) }
-            }
-            val binDir = layout.hostFdFile.parentFile
-            var canonicalWrapper: File? = null
-            if (binDir != null && (binDir.isDirectory || binDir.mkdirs())) {
-                val wrapperFile = File(binDir, "pimedia")
-                canonicalWrapper = wrapperFile
-                val wrapperBody = buildPimediaWrapperScript(layout)
-                val isSymlink = runCatching {
-                    Files.isSymbolicLink(wrapperFile.toPath()) ||
-                        wrapperFile.canonicalFile != File(binDir.canonicalFile, wrapperFile.name)
-                }.getOrDefault(false)
-                val needsWrite = isSymlink ||
-                    !wrapperFile.isFile ||
-                    !wrapperFile.canExecute() ||
-                    runCatching { wrapperFile.readText() != wrapperBody }.getOrDefault(true)
-                if (needsWrite) {
-                    // Unlink first so stale/dangling symlinks from older releases are replaced instead of followed.
-                    runCatching { wrapperFile.delete() }
-                    wrapperFile.writeText(wrapperBody, Charsets.UTF_8)
-                    wrapperFile.setReadable(true, false)
-                    wrapperFile.setExecutable(true, false)
-                }
-            }
-            cleanupLegacyPimediaShadows(layout, canonicalWrapper)
-
-            // 2. Synchronously stage the 5 SKILL.md entry files (<3ms) so discovery never misses them
-            for (skill in CORE_MEDIA_SKILLS) {
-                val dst = File(skillsRoot, "$skill/SKILL.md")
-                if (!stampMatches || !dst.isFile) {
-                    copyAssetFile(assets, "$MEDIA_ASSETS_ROOT/skills/$skill/SKILL.md", dst)
-                }
-            }
-
-            if (!stampMatches) {
-                pendingHeavyLayouts.add(layout)
-            }
-        }
-
-        if (pendingHeavyLayouts.isNotEmpty()) {
-            stageExecutor.submit {
-                for (layout in pendingHeavyLayouts) {
-                    runCatching {
-                        val skillsRoot = File(layout.hostAgentDir, ".builtin-skills")
-                        for (retired in RETIRED_MEDIA_SKILLS) {
-                            File(skillsRoot, retired).deleteRecursively()
-                        }
-                        copyAssetTree(assets, "$MEDIA_ASSETS_ROOT/skills", skillsRoot)
-                        File(skillsRoot, MEDIA_V4_STAMP_NAME).writeText(MEDIA_V4_STAMP_VALUE, Charsets.UTF_8)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun syncAssetFileIfChanged(
-        assets: android.content.res.AssetManager,
-        assetPath: String,
-        destFile: File,
-    ) {
-        runCatching {
-            val expected = assets.open(assetPath).use { it.readBytes() }
-            syncBytesIfChanged(expected, destFile)
-        }
-    }
-
-    internal fun syncBytesIfChanged(expected: ByteArray, destFile: File): Boolean {
-        val matches = destFile.isFile &&
-            destFile.length() == expected.size.toLong() &&
-            runCatching { destFile.readBytes().contentEquals(expected) }.getOrDefault(false)
-        if (matches) return false
-        destFile.parentFile?.mkdirs()
-        val tmp = File(destFile.parentFile, ".${destFile.name}.tmp")
-        FileOutputStream(tmp).use { output ->
-            output.write(expected)
-        }
-        if (!tmp.renameTo(destFile)) {
-            tmp.copyTo(destFile, overwrite = true)
-            tmp.delete()
-        }
-        runCatching { destFile.setReadable(true, false) }
-        return true
-    }
-
-    /**
-     * Removes any stale `pimedia` shadow script/symlink left in legacy directories
-     * (e.g. `~/.pi/agent/bin/pimedia`, `~/.local/bin/pimedia`) that could shadow the
-     * canonical wrapper on `PATH` and expose an outdated CLI or `#!/usr/bin/env node` shebang.
-     */
-    internal fun cleanupLegacyPimediaShadows(layout: ActiveSystemLayout, canonicalWrapper: File?) {
-        val canonicalPath = runCatching { canonicalWrapper?.canonicalPath }.getOrNull()
-        val candidates = listOf(
-            File(layout.hostAgentDir, "bin/pimedia"),
-            File(layout.hostHome, ".local/bin/pimedia"),
-            File(layout.hostHome, "bin/pimedia"),
-        )
-        for (candidate in candidates) {
-            runCatching {
-                val isSymlink = Files.isSymbolicLink(candidate.toPath())
-                if (!candidate.exists() && !isSymlink) return@runCatching
-                val candCanon = runCatching { candidate.canonicalPath }.getOrNull()
-                if (canonicalPath != null && candCanon == canonicalPath) return@runCatching
-                val isLegacyPiScript = if (isSymlink && !candidate.exists()) {
-                    true
-                } else {
-                    val head = candidate.takeIf { it.isFile }?.let { f ->
-                        runCatching {
-                            f.inputStream().use { ins ->
-                                val buf = ByteArray(2048)
-                                val n = ins.read(buf)
-                                if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
-                            }
-                        }.getOrNull()
-                    }.orEmpty()
-                    head.contains("pimedia.mjs") || head.contains("device-bridge.json") || head.contains("Pi Android")
-                }
-                if (isLegacyPiScript) {
-                    candidate.delete()
-                }
-            }
-        }
-    }
-
-    private fun copyAssetFile(assets: android.content.res.AssetManager, assetPath: String, destFile: File) {
-        runCatching {
-            destFile.parentFile?.mkdirs()
-            val tmp = File(destFile.parentFile, ".${destFile.name}.tmp")
-            assets.open(assetPath).use { input ->
-                FileOutputStream(tmp).use { output ->
-                    input.copyTo(output, 16 * 1024)
-                }
-            }
-            if (!tmp.renameTo(destFile)) {
-                tmp.copyTo(destFile, overwrite = true)
-                tmp.delete()
-            }
-        }
-    }
-
-    private fun copyAssetTree(assets: android.content.res.AssetManager, assetDir: String, destDir: File) {
-        val entries = runCatching { assets.list(assetDir) }.getOrNull() ?: return
-        if (entries.isEmpty()) {
-            copyAssetFile(assets, assetDir, destDir)
-            return
-        }
-        destDir.mkdirs()
-        for (child in entries) {
-            val childAsset = "$assetDir/$child"
-            val childDest = File(destDir, child)
-            val grandChildren = runCatching { assets.list(childAsset) }.getOrNull()
-            if (grandChildren != null && grandChildren.isNotEmpty()) {
-                copyAssetTree(assets, childAsset, childDest)
-            } else {
-                copyAssetFile(assets, childAsset, childDest)
-            }
-        }
-    }
-
     internal fun buildPimediaWrapperScript(layout: ActiveSystemLayout): String {
-        val shellPath = when (layout.system) {
-            GuestSystem.Ubuntu -> "/bin/sh"
-            GuestSystem.Termux -> {
-                val prefix = layout.guestNode.substringBeforeLast("/bin/", missingDelimiterValue = "")
-                val hostBinDir = layout.hostFdFile.parentFile
-                val hasHostSh = hostBinDir != null && File(hostBinDir, "sh").exists()
-                val termuxSh = if (prefix.isNotEmpty()) "$prefix/bin/sh" else ""
-                if (termuxSh.isNotEmpty() && (hasHostSh || File(termuxSh).exists())) termuxSh else "/system/bin/sh"
-            }
-        }
-        return buildPimediaWrapperScript(
-            shellPath = shellPath,
-            guestNode = layout.guestNode,
-            guestScriptPath = "${layout.guestAgentDir}/.bridge/pimedia.mjs",
+        val target = BuiltinMediaStore.targetFor(layout)
+        return BuiltinMediaStore.buildPimediaWrapperScript(
+            shellPath = target.shellPath,
+            guestNode = target.guestNode,
+            guestScriptPath = target.guestPimediaScript,
         )
     }
 
@@ -557,7 +347,11 @@ object DeviceBridgeController {
         shellPath: String,
         guestNode: String,
         guestScriptPath: String,
-    ): String = "#!$shellPath\nexec \"$guestNode\" \"$guestScriptPath\" \"\$@\"\n"
+    ): String = BuiltinMediaStore.buildPimediaWrapperScript(
+        shellPath = shellPath,
+        guestNode = guestNode,
+        guestScriptPath = guestScriptPath,
+    )
 
     internal fun buildVanillaCliPiScript(guestCli: String): String =
         "#!/bin/bash\nexec /opt/node/bin/node $guestCli \"\$@\"\n"

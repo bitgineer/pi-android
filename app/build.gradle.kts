@@ -1,3 +1,13 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -38,8 +48,8 @@ android {
         applicationId = "app.pi"
         minSdk = 26
         targetSdk = piTargetSdk
-        versionCode = 26
-        versionName = "0.4.7"
+        versionCode = 27
+        versionName = "0.4.8"
 
         // The bundled runtime is aarch64-only: proot loader, glibc rootfs, Node.
         // One ABI, no `splits`: the APK carries hundreds of prebuilt binaries and
@@ -212,6 +222,93 @@ android {
 
 composeCompiler {
     stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
+}
+
+/**
+ * Generates a deterministic content-addressed manifest (`pi-media-v2/manifest.txt`) from
+ * `src/main/assets/pi-media-v2/` at build time.
+ *
+ * Format:
+ * ```
+ * v1 <16-hex-sha256>
+ * <sorted relative file path 1>
+ * <sorted relative file path 2>
+ * ...
+ * ```
+ *
+ * Notice the filename has no leading dot: AAPT2 drops dotfiles by default during asset
+ * packaging. At runtime, `BuiltinMediaStore` reads this single ~4 KB manifest to detect
+ * changes automatically (no manual version stamps) and flat-extracts the exact file list
+ * without recursive `AssetManager.list()` IPC calls.
+ */
+@CacheableTask
+abstract class GenerateMediaManifestTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val mediaAssetsDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputAssetsDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val srcRoot = mediaAssetsDir.get().asFile
+        val outDir = outputAssetsDir.get().asFile.resolve("pi-media-v2")
+        outDir.mkdirs()
+
+        val relFiles = if (srcRoot.isDirectory) {
+            srcRoot.walkTopDown()
+                .filter { file ->
+                    file.isFile &&
+                        file.name != "manifest.txt" &&
+                        !file.name.startsWith(".")
+                }
+                .map { it.relativeTo(srcRoot).invariantSeparatorsPath }
+                .sorted()
+                .toList()
+        } else {
+            emptyList()
+        }
+
+        val sha = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        for (rel in relFiles) {
+            sha.update(rel.toByteArray(Charsets.UTF_8))
+            sha.update(0)
+            srcRoot.resolve(rel).inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    sha.update(buf, 0, n)
+                }
+            }
+            sha.update(0)
+        }
+        val digestHex = sha.digest().take(8).joinToString("") { "%02x".format(it) }
+        val manifestText = buildString {
+            append("v1 ")
+            append(digestHex)
+            append('\n')
+            for (rel in relFiles) {
+                append(rel)
+                append('\n')
+            }
+        }
+        outDir.resolve("manifest.txt").writeText(manifestText, Charsets.UTF_8)
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val taskProvider = tasks.register<GenerateMediaManifestTask>("generate${capName}MediaManifest") {
+            mediaAssetsDir.set(layout.projectDirectory.dir("src/main/assets/pi-media-v2"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            taskProvider,
+            GenerateMediaManifestTask::outputAssetsDir,
+        )
+    }
 }
 
 dependencies {

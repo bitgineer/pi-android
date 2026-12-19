@@ -530,19 +530,20 @@ class StudioV4EngineTest {
         val ubuntuScript = DeviceBridgeController.buildPimediaWrapperScript(
             shellPath = "/bin/sh",
             guestNode = "/opt/node/bin/node",
-            guestScriptPath = "/root/.pi/agent/.bridge/pimedia.mjs",
+            guestScriptPath = "/opt/pi/media/pimedia.mjs",
         )
         assertTrue(ubuntuScript.startsWith("#!/bin/sh\n"))
-        assertTrue(ubuntuScript.contains("exec \"/opt/node/bin/node\" \"/root/.pi/agent/.bridge/pimedia.mjs\" \"\$@\""))
+        assertTrue(ubuntuScript.contains("exec \"/opt/node/bin/node\" \"/opt/pi/media/pimedia.mjs\" \"\$@\""))
         assertFalse("Must never rely on #!/usr/bin/env", ubuntuScript.contains("/usr/bin/env"))
 
         val termuxScript = DeviceBridgeController.buildPimediaWrapperScript(
-            shellPath = "/data/data/app.pi/files/termux/usr/bin/sh",
-            guestNode = "/data/data/app.pi/files/termux/usr/bin/node",
-            guestScriptPath = "/data/data/app.pi/files/termux/home/.pi/agent/.bridge/pimedia.mjs",
+            shellPath = "/data/data/app.pi/files/tmx/usr/bin/sh",
+            guestNode = "/data/data/app.pi/files/tmx/usr/bin/node",
+            guestScriptPath = "/data/data/app.pi/files/tmx/usr/opt/pi/media/pimedia.mjs",
         )
-        assertTrue(termuxScript.startsWith("#!/data/data/app.pi/files/termux/usr/bin/sh\n"))
-        assertTrue(termuxScript.contains("/termux/usr/bin/node"))
+        assertTrue(termuxScript.startsWith("#!/data/data/app.pi/files/tmx/usr/bin/sh\n"))
+        assertTrue(termuxScript.contains("/tmx/usr/bin/node"))
+        assertTrue(termuxScript.contains("/tmx/usr/opt/pi/media/pimedia.mjs"))
         assertFalse("Termux wrapper must never hardcode /root/", termuxScript.contains("/root/"))
         assertFalse("Must never rely on #!/usr/bin/env", termuxScript.contains("/usr/bin/env"))
 
@@ -855,19 +856,23 @@ class StudioV4EngineTest {
     }
 
     @Test
-    fun `MediaPathResolver allows read-only builtin-skills assets while blocking credentials in both Ubuntu and Termux`() {
-        val ubuntuRoot = "/data/user/0/app.pi/files/rootfs/root"
-        val termuxHome = "/data/user/0/app.pi/files/termux/home"
+    fun `MediaPathResolver allows read-only system opt pi media skills while hermetically blocking all of agentDir`() {
+        val ubuntuRootfs = "/data/user/0/app.pi/files/pi/runtime/rootfs"
+        val termuxRoot = "/data/user/0/app.pi/files/tmx"
+        val ubuntuRoot = "$ubuntuRootfs/root"
+        val termuxHome = "$termuxRoot/home"
         val ubuntuAgent = "$ubuntuRoot/.pi/agent"
         val termuxAgent = "$termuxHome/.pi/agent"
-        val allowed = listOf(ubuntuRoot, termuxHome)
-        val blocked = listOf(ubuntuAgent, termuxAgent)
-        val readOnly = listOf("$ubuntuAgent/.builtin-skills", "$termuxAgent/.builtin-skills")
+        val ubuntuMedia = "$ubuntuRootfs/opt/pi/media"
+        val termuxMedia = "$termuxRoot/usr/opt/pi/media"
+        val allowed = listOf(ubuntuRootfs, termuxRoot)
+        val blocked = listOf(ubuntuAgent, termuxAgent, ubuntuMedia, termuxMedia)
+        val readOnly = listOf("$ubuntuMedia/skills", "$termuxMedia/skills")
 
-        // Bundled SFX & themes under .builtin-skills must be readable in BOTH Ubuntu and Termux
+        // Bundled SFX & themes under system-layer opt/pi/media/skills must be readable in BOTH Ubuntu and Termux
         assertTrue(
             MediaPathResolver.isAllowedReadTarget(
-                "$ubuntuAgent/.builtin-skills/media-audio-sfx/assets/sfx/whoosh.mp3",
+                "$ubuntuMedia/skills/media-audio-sfx/assets/sfx/whoosh.mp3",
                 allowed,
                 blocked,
                 readOnly,
@@ -875,7 +880,7 @@ class StudioV4EngineTest {
         )
         assertTrue(
             MediaPathResolver.isAllowedReadTarget(
-                "$termuxAgent/.builtin-skills/hyperframes/themes/bold.css",
+                "$termuxMedia/skills/hyperframes/themes/bold.css",
                 allowed,
                 blocked,
                 readOnly,
@@ -885,12 +890,16 @@ class StudioV4EngineTest {
         // Normal workspace file stays readable
         assertTrue(MediaPathResolver.isAllowedReadTarget("$termuxHome/video/clip.mp4", allowed, blocked, readOnly))
 
-        // Credentials & bridge configs inside agentDir MUST stay strictly blocked
+        // Immutable media store is blocked for writes (write check has no readOnlyExceptions)
+        assertTrue(MediaPathResolver.isPathBlocked("$ubuntuMedia/skills/hyperframes/SKILL.md", blocked))
+        assertTrue(MediaPathResolver.isPathBlocked("$termuxMedia/pimedia.mjs", blocked))
+
+        // ALL of agentDir (including legacy .builtin-skills) MUST stay hermetically blocked
         assertFalse(MediaPathResolver.isAllowedReadTarget("$ubuntuAgent/auth.json", allowed, blocked, readOnly))
         assertFalse(MediaPathResolver.isAllowedReadTarget("$termuxAgent/device-bridge.json", allowed, blocked, readOnly))
         assertFalse(MediaPathResolver.isAllowedReadTarget("$ubuntuAgent/sessions/s1.jsonl", allowed, blocked, readOnly))
-        // Prefix confusion attack (.builtin-skills-evil) MUST stay blocked
-        assertFalse(MediaPathResolver.isAllowedReadTarget("$termuxAgent/.builtin-skills-evil/secret.txt", allowed, blocked, readOnly))
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$ubuntuAgent/.builtin-skills/hyperframes/SKILL.md", allowed, blocked, readOnly))
+        assertFalse(MediaPathResolver.isAllowedReadTarget("$termuxMedia/skills-evil/secret.txt", allowed, blocked, readOnly))
     }
 
     @Test
@@ -1007,18 +1016,197 @@ class StudioV4EngineTest {
     }
 
     @Test
-    fun `DeviceBridgeController syncBytesIfChanged overwrites stale pimedia bytes and skips identical content`() {
-        val dir = kotlin.io.path.createTempDirectory("pi-sync-test").toFile()
+    fun `AtomicFiles performs atomic writes, skips unchanged bytes, replaces symlinks, and swaps directories with zero symlinks`() {
+        val dir = kotlin.io.path.createTempDirectory("pi-atomic-test").toFile()
         try {
-            val target = File(dir, ".bridge/pimedia.mjs")
-            val oldBytes = "#!/usr/bin/env node\nconsole.log('old');\n".toByteArray(Charsets.UTF_8)
-            val newBytes = "console.log('new v4.5.0');\n".toByteArray(Charsets.UTF_8)
-            target.parentFile!!.mkdirs()
-            target.writeBytes(oldBytes)
+            val target = File(dir, "sub/pimedia.mjs")
+            val v1 = "console.log('v1');\n".toByteArray(Charsets.UTF_8)
+            val v2 = "console.log('v2');\n".toByteArray(Charsets.UTF_8)
 
-            assertTrue("Stale pimedia.mjs must be overwritten", DeviceBridgeController.syncBytesIfChanged(newBytes, target))
-            assertEquals("console.log('new v4.5.0');\n", target.readText(Charsets.UTF_8))
-            assertFalse("Identical bytes must fast-path without rewriting", DeviceBridgeController.syncBytesIfChanged(newBytes, target))
+            assertTrue(app.pi.runtime.AtomicFiles.writeBytesIfChanged(target, v1, worldReadable = true))
+            assertEquals("console.log('v1');\n", target.readText(Charsets.UTF_8))
+            assertFalse(app.pi.runtime.AtomicFiles.writeBytesIfChanged(target, v1, worldReadable = true))
+            assertTrue(app.pi.runtime.AtomicFiles.writeBytesIfChanged(target, v2, executable = true, worldReadable = true))
+            assertEquals("console.log('v2');\n", target.readText(Charsets.UTF_8))
+            assertTrue(target.canExecute())
+
+            // Replacing a pre-existing symlink unlinks the symlink instead of overwriting its target
+            val realSecret = File(dir, "real-secret.txt").apply { writeText("DO_NOT_TOUCH") }
+            val linkWrapper = File(dir, "bin/pimedia").apply { parentFile!!.mkdirs() }
+            java.nio.file.Files.createSymbolicLink(linkWrapper.toPath(), realSecret.toPath())
+            assertTrue(app.pi.runtime.AtomicFiles.writeTextIfChanged(linkWrapper, "#!/bin/sh\necho ok\n", executable = true))
+            assertFalse(java.nio.file.Files.isSymbolicLink(linkWrapper.toPath()))
+            assertEquals("DO_NOT_TOUCH", realSecret.readText(Charsets.UTF_8))
+
+            // Directory swap replaces old tree atomically and returns backup dir for async deletion
+            val liveDir = File(dir, "opt/pi/media").apply { mkdirs() }
+            File(liveDir, "old.txt").writeText("legacy")
+            val stageDir = File(dir, "opt/pi/.media.staging-1").apply { mkdirs() }
+            File(stageDir, "new.txt").writeText("fresh")
+
+            val backup = app.pi.runtime.AtomicFiles.swapDirectory(stageDir, liveDir)
+            assertNotNull("Previous live directory must be returned for async cleanup", backup)
+            assertFalse(File(liveDir, "old.txt").exists())
+            assertEquals("fresh", File(liveDir, "new.txt").readText(Charsets.UTF_8))
+            assertEquals("legacy", File(backup!!, "old.txt").readText(Charsets.UTF_8))
+            assertFalse(stageDir.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `BuiltinMediaStore 3-tier fast path, zero-extract APK bump, atomic retired-skill removal, and self-heal after wipe`() {
+        val dir = kotlin.io.path.createTempDirectory("pi-mediastore-test").toFile()
+        BuiltinMediaStore.invalidate()
+        try {
+            class MemoryAssets(private val entries: Map<String, ByteArray>) : app.pi.engine.HostAssetSource {
+                var readCount = 0
+                override fun list(dir: String): List<String> = emptyList()
+                override fun read(path: String): ByteArray {
+                    readCount++
+                    return entries[path] ?: throw java.io.FileNotFoundException(path)
+                }
+            }
+
+            fun makeAssets(digest: String, files: Map<String, String>): MemoryAssets {
+                val manifest = buildString {
+                    append("v1 ").append(digest).append('\n')
+                    for (k in files.keys.sorted()) append(k).append('\n')
+                }
+                val map = LinkedHashMap<String, ByteArray>()
+                map[BuiltinMediaStore.MANIFEST_ASSET] = manifest.toByteArray(Charsets.UTF_8)
+                for ((k, v) in files) {
+                    map["${BuiltinMediaStore.ASSET_ROOT}/$k"] = v.toByteArray(Charsets.UTF_8)
+                }
+                return MemoryAssets(map)
+            }
+
+            val hostMediaDir = File(dir, "rootfs/opt/pi/media")
+            val hostBinDir = File(dir, "rootfs/usr/local/bin").apply { mkdirs() }
+            val target = BuiltinMediaStore.Target(
+                system = app.pi.runtime.termux.GuestSystem.Ubuntu,
+                hostMediaDir = hostMediaDir,
+                guestMediaDir = "/opt/pi/media",
+                hostCliBinDir = hostBinDir,
+                guestNode = "/opt/node/bin/node",
+                shellPath = "/bin/sh",
+            )
+
+            // 1. Fresh install extracts flat file list and writes atomic wrapper pointing at /opt/pi/media/pimedia.mjs
+            val assetsV1 = makeAssets(
+                digest = "1111222233334444",
+                files = mapOf(
+                    "pimedia.mjs" to "console.log('v1');\n",
+                    "skills/hyperframes/SKILL.md" to "# HyperFrames v1\n",
+                    "skills/retired-skill/SKILL.md" to "# Retired\n",
+                ),
+            )
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.ExtractedAndSwapped,
+                BuiltinMediaStore.syncTarget(target, assetsV1, apkStamp = "1000-27"),
+            )
+            assertTrue(File(hostMediaDir, "skills/retired-skill/SKILL.md").isFile)
+            assertTrue(target.wrapperFile.isFile && target.wrapperFile.canExecute())
+            assertTrue(target.wrapperFile.readText(Charsets.UTF_8).contains("\"/opt/pi/media/pimedia.mjs\""))
+
+            // 2. Tier 0 in-process memo hit: 0 asset reads
+            val readsAfterV1 = assetsV1.readCount
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.MemoHit,
+                BuiltinMediaStore.syncTarget(target, assetsV1, apkStamp = "1000-27"),
+            )
+            assertEquals(readsAfterV1, assetsV1.readCount)
+
+            // 3. Tier 1 fresh process (memo invalidated), same apkStamp: 0 asset reads
+            BuiltinMediaStore.invalidate(app.pi.runtime.termux.GuestSystem.Ubuntu)
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.ApkStampHit,
+                BuiltinMediaStore.syncTarget(target, assetsV1, apkStamp = "1000-27"),
+            )
+            assertEquals(readsAfterV1, assetsV1.readCount)
+
+            // 4. Tier 2 APK upgrade with UNCHANGED manifest digest: reads ONLY manifest.txt (1 read), 0 extractions
+            val readsBeforeBump = assetsV1.readCount
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.DigestUnchanged,
+                BuiltinMediaStore.syncTarget(target, assetsV1, apkStamp = "2000-28"),
+            )
+            assertEquals("Only manifest.txt should be read on unchanged digest", readsBeforeBump + 1, assetsV1.readCount)
+            assertTrue(target.stateFile.readText(Charsets.UTF_8).startsWith("2000-28\n1111222233334444"))
+
+            // 5. Tier 3 APK upgrade with CHANGED digest + removed skill: atomic swap removes retired-skill automatically
+            val orphanStaging = File(hostMediaDir.parentFile, ".media.staging-crash").apply { mkdirs() }
+            File(orphanStaging, "junk").writeText("orphan")
+            val assetsV2 = makeAssets(
+                digest = "aaaabbbbccccdddd",
+                files = mapOf(
+                    "pimedia.mjs" to "console.log('v2');\n",
+                    "skills/hyperframes/SKILL.md" to "# HyperFrames v2\n",
+                ),
+            )
+            val retiredDirs = mutableListOf<File>()
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.ExtractedAndSwapped,
+                BuiltinMediaStore.syncTarget(target, assetsV2, apkStamp = "3000-29") { old ->
+                    retiredDirs += old
+                    old.deleteRecursively()
+                },
+            )
+            assertFalse("Orphan staging dir must be swept", orphanStaging.exists())
+            assertFalse("Removed skill must vanish automatically with zero retired-list debt", File(hostMediaDir, "skills/retired-skill").exists())
+            assertEquals("console.log('v2');\n", File(hostMediaDir, "pimedia.mjs").readText(Charsets.UTF_8))
+            assertEquals("# HyperFrames v2\n", File(hostMediaDir, "skills/hyperframes/SKILL.md").readText(Charsets.UTF_8))
+            assertTrue("Previous tree and orphan must be handed to retireAsync", retiredDirs.size >= 2)
+
+            // 6. Self-heals automatically even if runtime tree is wiped without calling invalidate()
+            hostMediaDir.deleteRecursively()
+            assertEquals(
+                BuiltinMediaStore.SyncOutcome.ExtractedAndSwapped,
+                BuiltinMediaStore.syncTarget(target, assetsV2, apkStamp = "3000-29"),
+            )
+            assertTrue(File(hostMediaDir, "pimedia.mjs").isFile)
+        } finally {
+            BuiltinMediaStore.invalidate()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `TermuxProvisioner canFastRefreshApkOnly approves APK-only upgrade and rejects engine digest change`() {
+        val dir = kotlin.io.path.createTempDirectory("pi-tmx-fast-test").toFile()
+        try {
+            val paths = app.pi.runtime.termux.TermuxPaths(filesDir = File(dir, "files"), cacheDir = File(dir, "cache"))
+            paths.prepareSkeleton()
+            File(paths.bin, "bash").apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
+            File(paths.bin, "sh").apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
+            paths.nodeBinary.apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
+            File(paths.sdkHostDir, app.pi.engine.SdkHostLaunch.BUNDLE_FILE).apply {
+                parentFile!!.mkdirs()
+                writeText("// bundle\n")
+            }
+            File(paths.piEngineDir, "dist/bundle/index.js").apply {
+                parentFile!!.mkdirs()
+                writeText("// engine\n")
+            }
+            paths.stampFile.writeText("v2:prebuilt:abc\n")
+            paths.toolchainStampFile.writeText("v2:prebuilt:abc\n")
+            paths.engineStampFile.writeText("deadbeef12345678\n")
+            paths.readyStampFile.writeText("v2|deadbeef12345678|1000-26\n")
+
+            assertTrue(
+                "Matching pi-engine digest with intact bootstrap/toolchain must take APK-only fast refresh",
+                app.pi.runtime.termux.TermuxProvisioner.canFastRefreshApkOnly(paths, "deadbeef12345678"),
+            )
+            assertFalse(
+                "Changed pi-engine digest must NOT skip engine re-extraction",
+                app.pi.runtime.termux.TermuxProvisioner.canFastRefreshApkOnly(paths, "9999888877776666"),
+            )
+            File(paths.piEngineDir, "dist/bundle/index.js").delete()
+            assertFalse(
+                "Missing engine bundle must NOT take APK-only fast refresh",
+                app.pi.runtime.termux.TermuxProvisioner.canFastRefreshApkOnly(paths, "deadbeef12345678"),
+            )
         } finally {
             dir.deleteRecursively()
         }

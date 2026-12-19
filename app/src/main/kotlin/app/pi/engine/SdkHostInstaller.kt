@@ -65,18 +65,11 @@ class SdkHostInstaller(
         for ((rel, assetPath) in wanted) {
             val dest = File(target, rel)
             val bytes = assets.read(assetPath)
-            if (dest.isFile && dest.length() == bytes.size.toLong() && dest.readBytes().contentEquals(bytes)) {
+            if (app.pi.runtime.AtomicFiles.writeBytesIfChanged(dest, bytes, worldReadable = true)) {
+                written += rel
+            } else {
                 unchanged++
-                continue
             }
-            dest.parentFile?.mkdirs()
-            val staging = File(dest.parentFile, dest.name + ".partial")
-            staging.writeBytes(bytes)
-            if (!staging.renameTo(dest)) {
-                dest.writeBytes(bytes)
-                staging.delete()
-            }
-            written += rel
         }
 
         val removed = mutableListOf<String>()

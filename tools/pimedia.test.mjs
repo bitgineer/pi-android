@@ -349,3 +349,23 @@ test("CLI upstream parity: init, docs, info, multi-timestamp still, --target-siz
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("pimedia resolves co-located skills offline without PIMEDIA_SKILLS_DIR or device-bridge.json", async () => {
+	const emptyHome = await mkdtemp(join(tmpdir(), "pimedia-isolated-home-"));
+	try {
+		const env = {
+			PATH: process.env.PATH || "/usr/bin:/bin",
+			HOME: emptyHome,
+		};
+		const { stdout: themesOut } = await execFileAsync(process.execPath, [PIMEDIA_PATH, "themes", "list", "--json"], { env });
+		const themes = JSON.parse(themesOut);
+		assert.ok(Array.isArray(themes.themes) && themes.themes.length >= 3, "Expected bundled themes from co-located skills/");
+
+		const { stdout: sfxOut } = await execFileAsync(process.execPath, [PIMEDIA_PATH, "sfx", "list", "--json"], { env });
+		const sfx = JSON.parse(sfxOut);
+		assert.ok(Array.isArray(sfx.items) && sfx.items.length >= 10, "Expected bundled SFX from co-located skills/");
+	} finally {
+		await rm(emptyHome, { recursive: true, force: true });
+	}
+});
+

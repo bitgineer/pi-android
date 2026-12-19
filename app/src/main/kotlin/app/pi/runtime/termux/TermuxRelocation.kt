@@ -506,8 +506,11 @@ object TermuxRelocation {
             Acquire::Languages "none";
             DPkg::Options { "--force-confdef"; "--force-confold"; };
         """.trimIndent() + "\n"
-        paths.aptConfFile.parentFile?.mkdirs()
-        paths.aptConfFile.writeText(content)
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = paths.aptConfFile,
+            text = content,
+            worldReadable = true,
+        )
     }
 
     /**
@@ -663,14 +666,22 @@ object TermuxRelocation {
             done
         """.trimIndent() + "\n"
 
-        paths.debRelocateHelper.writeText(helperScript)
-        paths.debRelocateHelper.setExecutable(true, false)
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = paths.debRelocateHelper,
+            text = helperScript,
+            executable = true,
+            worldReadable = true,
+        )
 
         val aptConf = """
             // Auto-relocate upstream Termux .deb packages (files + cache) before dpkg unpacks.
             DPkg::Pre-Install-Pkgs { "$prefix/bin/pi-relocate-deb"; };
         """.trimIndent() + "\n"
-        paths.aptHookConf.writeText(aptConf)
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = paths.aptHookConf,
+            text = aptConf,
+            worldReadable = true,
+        )
     }
 
     private fun rewriteSymlinkIfNeeded(

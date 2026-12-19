@@ -187,18 +187,17 @@ object MediaPathResolver {
     }
 
     /**
-     * Read-only bundled media asset roots (`.builtin-skills` under Ubuntu/Termux agent dirs)
-     * so `pimedia sfx path <name>`, bundled CSS themes, and frame presets can be read by
-     * `studio`, `media_library`, and WebView while credentials (`auth.json`, `device-bridge.json`)
-     * and ALL writes inside `agentDir` remain strictly blocked.
+     * Read-only bundled media asset roots (`opt/pi/media/skills` under Ubuntu rootfs and Termux
+     * `$PREFIX`) so `pimedia sfx path <name>`, bundled CSS themes, and frame presets can be read
+     * by `studio`, `media_library`, and WebView while `~/.pi/agent` remains 100% blocked with
+     * zero exception holes and writes into `opt/pi/media` remain strictly forbidden.
      */
     private fun readOnlyBuiltinSkillRoots(context: Context): List<String> {
         val paths = piPaths(context)
         val out = LinkedHashSet<String>()
         for (dir in listOf(
-            File(paths.agentDir, ".builtin-skills"),
-            File(paths.ubuntuAgentDir, ".builtin-skills"),
-            File(paths.termux.agentDir, ".builtin-skills"),
+            File(paths.rootfs, "opt/pi/media/skills"),
+            File(paths.termux.prefix, "opt/pi/media/skills"),
         )) {
             addExpandedPath(out, dir)
         }
@@ -249,6 +248,9 @@ object MediaPathResolver {
             File(paths.termux.agentDir, "device-bridge.json"),
             paths.termux.bridgeFile,
             File(paths.home, "device-bridge-audit.log"),
+            // Immutable App-managed media store: readable via readOnlyBuiltinSkillRoots, never writable.
+            File(paths.rootfs, "opt/pi/media"),
+            File(paths.termux.prefix, "opt/pi/media"),
         )
         val out = LinkedHashSet<String>()
         for (item in candidates) {
@@ -270,7 +272,7 @@ object MediaPathResolver {
     /**
      * Pure helper for read-only path policy: allows [canonicalPath] when it is within [allowed]
      * and either not in [blocked] OR explicitly inside a read-only exception root such as
-     * `.builtin-skills` (never matching credential files).
+     * `opt/pi/media/skills` (never matching `agentDir` or credential files).
      */
     internal fun isAllowedReadTarget(
         canonicalPath: String,
@@ -284,7 +286,7 @@ object MediaPathResolver {
         return isWithinAllowedRoots(canonicalPath, allowed) && !isPathBlocked(canonicalPath, blocked)
     }
 
-    /** True when [file] resolves inside any protected agent/bridge credential path (excluding read-only `.builtin-skills`). */
+    /** True when [file] resolves inside any protected agent/bridge credential or immutable media store path (excluding read-only `opt/pi/media/skills`). */
     internal fun isSensitiveFile(context: Context, file: File): Boolean {
         val canonical = canonicalOf(file).path
         if (isWithinAllowedRoots(canonical, readOnlyBuiltinSkillRoots(context))) return false

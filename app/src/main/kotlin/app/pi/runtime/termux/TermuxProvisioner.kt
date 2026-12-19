@@ -107,7 +107,9 @@ class TermuxProvisioner(
             repair || isReady(paths) -> RuntimeProvisioner.InstallMode.Update
             else -> RuntimeProvisioner.InstallMode.FirstInstall
         }
-        val expectedStamp = expectedReadyStamp(revision, apkStamp)
+        // Track pi-engine.tgz independently of Ubuntu-only payload bumps (ubuntu-base/node/git/proroot).
+        val engineDigest = RuntimeProvisioner.packagedPayloadDigest(appContext.assets, "pi-engine") ?: revision
+        val expectedStamp = expectedReadyStamp(engineDigest, apkStamp)
 
         if (!rebuild && !repair && isReady(paths)) {
             val currentStamp = runCatching { paths.readyStampFile.readText().trim() }.getOrNull()
@@ -118,6 +120,30 @@ class TermuxProvisioner(
                 }
                 File(paths.projectsRoot, "default").mkdirs()
                 return
+            }
+
+            // O(1) APK-only fast upgrade path: when an APK update only changed UI/bridge/sdk-host
+            // and Termux bootstrap + native toolchain + pi-engine.tgz digest are already intact,
+            // refresh sdk-host in ~2ms without spawning bash/node or flashing the 6-step setup UI.
+            if (canFastRefreshApkOnly(paths, engineDigest)) {
+                paths.prepareSkeleton()
+                runCatching {
+                    SdkHostInstaller(AndroidHostAssetSource(appContext.assets)).install(paths.sdkHostDir)
+                }.onFailure { err ->
+                    throw TermuxProvisionException(
+                        stage = ProvisionStage.SdkHost,
+                        reason = FailureReason.EnginePayload,
+                        message = "同步 Termux SDK Host 失败：${err.message ?: err::class.java.simpleName}",
+                        cause = err,
+                    )
+                }
+                if (!paths.aptConfFile.isFile) {
+                    TermuxRelocation.installAptRelocationHook(paths)
+                }
+                File(paths.projectsRoot, "default").mkdirs()
+                if (writeStampAtomically(paths.readyStampFile, expectedStamp)) {
+                    return
+                }
             }
         }
 
@@ -214,10 +240,10 @@ class TermuxProvisioner(
         // Stage 3: Bundled Pi Core Engine (offline from APK).
         val engineNeedsExtract = rebuild ||
             !File(paths.piEngineDir, "dist/bundle/index.js").isFile ||
-            readStampValue(paths.engineStampFile) != revision
+            readStampValue(paths.engineStampFile) != engineDigest
         if (engineNeedsExtract) {
             emit(3, "部署 Pi 核心引擎到 Termux", "从安装包离线解包 pi-engine.tgz（免重复下载）", 0.2f, ProvisionStage.PiEngine.phaseKey)
-            installBundledPiEngine(revision)
+            installBundledPiEngine(engineDigest)
         } else {
             emit(3, "Pi 核心引擎已就绪", "当前版本与安装包一致", 0.99f, ProvisionStage.PiEngine.phaseKey)
         }
@@ -266,6 +292,7 @@ class TermuxProvisioner(
         if (paths.cacheRoot.exists()) {
             paths.cacheRoot.deleteRecursively()
         }
+        app.pi.bridge.BuiltinMediaStore.invalidate(GuestSystem.Termux)
     }
 
     private fun cleanupStaleScratchFiles() {
@@ -726,11 +753,14 @@ class TermuxProvisioner(
         val prefix = paths.canonicalPrefixPath()
         val node = paths.canonicalNodePath()
         val piWrapper = File(paths.bin, "pi")
-        piWrapper.writeText(
-            """
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = piWrapper,
+            text = """
             #!$prefix/bin/sh
             exec "$node" "$cliPath" "${'$'}@"
             """.trimIndent() + "\n",
+            executable = true,
+            worldReadable = true,
         )
         TermuxRelocation.setPosixMode(piWrapper, "rwxr-xr-x", executable = true)
         writeStampAtomically(paths.engineStampFile, revision)
@@ -798,8 +828,11 @@ class TermuxProvisioner(
     }
 
     private fun writeSourcesList(mirrorUrl: String) {
-        paths.aptSourcesList.parentFile?.mkdirs()
-        paths.aptSourcesList.writeText("deb $mirrorUrl stable main\n")
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = paths.aptSourcesList,
+            text = "deb $mirrorUrl stable main\n",
+            worldReadable = true,
+        )
         val listDir = paths.aptSourcesListDir
         if (listDir.isDirectory) {
             listDir.listFiles { f -> f.isFile && f.name.endsWith(".list") }?.forEach {
@@ -810,13 +843,7 @@ class TermuxProvisioner(
 
     private fun writeStampAtomically(target: File, content: String): Boolean {
         return runCatching {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(content + "\n")
-            if (!tmp.renameTo(target)) {
-                target.writeText(content + "\n")
-                tmp.delete()
-            }
+            app.pi.runtime.AtomicFiles.writeText(target, content + "\n", fsync = true)
             true
         }.getOrDefault(false)
     }
@@ -1068,6 +1095,16 @@ class TermuxProvisioner(
                 TermuxBootstrapInstaller.isInstalled(paths) &&
                 hasNativeToolchain(paths) &&
                 File(paths.sdkHostDir, SdkHostLaunch.BUNDLE_FILE).isFile
+
+        /**
+         * True when an APK upgrade only needs an in-place `sdk-host` refresh and stamp bump,
+         * skipping the 6-step provisioning UI and subprocess self-check.
+         */
+        internal fun canFastRefreshApkOnly(paths: TermuxPaths, expectedEngineDigest: String): Boolean =
+            isReady(paths) &&
+                isToolchainReady(paths) &&
+                File(paths.piEngineDir, "dist/bundle/index.js").isFile &&
+                readStampValue(paths.engineStampFile) == expectedEngineDigest
 
         internal fun expectedReadyStamp(revision: String, apkStamp: String): String =
             "v2|$revision|$apkStamp"

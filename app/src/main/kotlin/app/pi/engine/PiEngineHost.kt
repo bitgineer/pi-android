@@ -820,24 +820,9 @@ class PiEngineHost(private val appContext: Context) {
             val bytes = appContext.assets
                 .open(SCANDIR_FIX_ASSET, android.content.res.AssetManager.ACCESS_BUFFER)
                 .use { it.readBytes() }
-            if (!(target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes))) {
-                target.parentFile?.mkdirs()
-                // Write-then-rename: a half-written module passed to `--import` is a Node startup
-                // failure, and a boot that dies during provisioning would otherwise leave one.
-                val staging = File(target.parentFile, "${target.name}.partial")
-                staging.writeBytes(bytes)
-                if (!staging.renameTo(target)) {
-                    target.writeBytes(bytes)
-                    staging.delete()
-                }
-            }
+            app.pi.runtime.AtomicFiles.writeBytesIfChanged(target, bytes, worldReadable = true)
             runCatching {
-                val tmp = File(stampFile.parentFile, "${stampFile.name}.partial")
-                tmp.writeText(expectedStamp + "\n")
-                if (!tmp.renameTo(stampFile)) {
-                    stampFile.writeText(expectedStamp + "\n")
-                    tmp.delete()
-                }
+                app.pi.runtime.AtomicFiles.writeText(stampFile, expectedStamp + "\n")
             }
             null
         }.getOrElse { error ->
@@ -857,12 +842,7 @@ class PiEngineHost(private val appContext: Context) {
         }
         SdkHostInstaller(AndroidHostAssetSource(appContext.assets)).install(target)
         runCatching {
-            val tmp = File(stampFile.parentFile, "${stampFile.name}.partial")
-            tmp.writeText(expectedStamp + "\n")
-            if (!tmp.renameTo(stampFile)) {
-                stampFile.writeText(expectedStamp + "\n")
-                tmp.delete()
-            }
+            app.pi.runtime.AtomicFiles.writeText(stampFile, expectedStamp + "\n")
         }
         null
     }.getOrElse { error ->
@@ -930,13 +910,34 @@ class PiEngineHost(private val appContext: Context) {
             )
         }
 
-        val androidExtEnabled = app.pi.bridge.DeviceCapabilityStore.get(appContext).isExtensionEnabled()
-        runCatching {
-            DeviceBridgeController.syncLifecycle(appContext)
-        }.onFailure { lastBridgeError = it.message }
+        // Durable boot audit for Termux upgrades (async, never blocks cold start).
+        scope.launch {
+            runCatching {
+                BootAudit.recordIfUpgraded(
+                    persistDir = paths.persist,
+                    apk = apkStamp(),
+                    revision = revision,
+                    payloads = "termux",
+                    reextracted = if (rebuild) "rebuild" else "none",
+                    workspaceRoot = activeLayout.hostProjectsRoot,
+                    agentDir = activeLayout.hostAgentDir,
+                )
+            }
+        }
 
-        val workspace = workspaceProvider()
-        workspace.mkdirs()
+        val androidExtEnabled = app.pi.bridge.DeviceCapabilityStore.get(appContext).isExtensionEnabled()
+        val workspace = coroutineScope {
+            val bridgeJob = async(Dispatchers.IO) {
+                runCatching {
+                    DeviceBridgeController.syncLifecycle(appContext)
+                }.onFailure { lastBridgeError = it.message }
+            }
+            val wsJob = async(Dispatchers.IO) {
+                workspaceProvider().also { it.mkdirs() }
+            }
+            bridgeJob.await()
+            wsJob.await()
+        }
         val guestWorkspace = activeLayout.hostToGuest(workspace)
 
         val engineDir = termuxPaths.piEngineDir
@@ -1055,17 +1056,7 @@ class PiEngineHost(private val appContext: Context) {
     @Volatile
     private var exitWatcherJob: kotlinx.coroutines.Job? = null
 
-    @Volatile
-    private var cachedApkStamp: String? = null
-
-    private fun apkStamp(): String {
-        cachedApkStamp?.let { return it }
-        return runCatching {
-            val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
-            val versionCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
-            "${info.lastUpdateTime}-$versionCode".also { cachedApkStamp = it }
-        }.getOrElse { error -> "读不到：${error::class.java.simpleName}" }
-    }
+    private fun apkStamp(): String = app.pi.runtime.AppApkFingerprint.of(appContext)
 
     /**
      * The per-payload digests currently recorded in `<files>/pi/runtime/.payloads`, as

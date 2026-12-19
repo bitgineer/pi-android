@@ -27,6 +27,8 @@ sealed interface ActiveSystemLayout {
     val hostBridgeFile: File
     val hostEngineDir: File
     val hostFdFile: File
+    val hostMediaDir: File
+    val hostCliBinDir: File
 
     /** Root directory shown as the system root in the file browser (`rootfs` vs `<files>/tmx`). */
     val fileBrowserRoot: File
@@ -41,6 +43,8 @@ sealed interface ActiveSystemLayout {
     val guestPiDir: String
     val guestSdkHostEntry: String
     val guestNodeCompileCache: String
+    val guestMediaDir: String
+    val guestPimediaScript: String get() = "$guestMediaDir/pimedia.mjs"
 
     fun hostToGuest(hostFile: File): String
 
@@ -111,6 +115,8 @@ internal class UbuntuSystemLayout(
     override val hostBridgeFile: File get() = File(paths.rootfs, "root/.pi/device-bridge.json")
     override val hostEngineDir: File get() = File(paths.rootfs, "opt/pi/node_modules/@earendil-works/pi-coding-agent")
     override val hostFdFile: File get() = File(paths.rootfs, "usr/local/bin/fd")
+    override val hostMediaDir: File get() = File(paths.rootfs, "opt/pi/media")
+    override val hostCliBinDir: File get() = File(paths.rootfs, "usr/local/bin")
     override val fileBrowserRoot: File get() = paths.rootfs
 
     override val guestHome: String = "/root"
@@ -123,6 +129,7 @@ internal class UbuntuSystemLayout(
     override val guestPiDir: String = "/opt/pi/node_modules/@earendil-works/pi-coding-agent"
     override val guestSdkHostEntry: String = "/opt/pi/sdk-host/host.bundle.mjs"
     override val guestNodeCompileCache: String = "/tmp/pi-node-compile-cache"
+    override val guestMediaDir: String = "/opt/pi/media"
 
     override fun hostToGuest(hostFile: File): String =
         GuestWorkspacePath.hostToGuest(paths.rootfs, hostFile)
@@ -199,6 +206,8 @@ internal class TermuxSystemLayout(
     override val hostBridgeFile: File get() = termux.bridgeFile
     override val hostEngineDir: File get() = termux.piEngineDir
     override val hostFdFile: File get() = File(termux.bin, "fd")
+    override val hostMediaDir: File get() = File(termux.prefix, "opt/pi/media")
+    override val hostCliBinDir: File get() = termux.bin
     override val fileBrowserRoot: File get() = termux.root
 
     override val guestHome: String get() = termux.canonicalHomePath()
@@ -216,6 +225,7 @@ internal class TermuxSystemLayout(
     override val guestPiDir: String get() = termux.canonicalPiDirPath()
     override val guestSdkHostEntry: String get() = termux.canonicalSdkHostEntryPath()
     override val guestNodeCompileCache: String get() = "${termux.canonicalPrefixPath()}/tmp/pi-node-compile-cache"
+    override val guestMediaDir: String get() = "${termux.canonicalPrefixPath()}/opt/pi/media"
 
     override fun hostToGuest(hostFile: File): String =
         TermuxPaths.normalizeAndroidDataPath(hostFile.absolutePath)

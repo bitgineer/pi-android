@@ -261,11 +261,11 @@ async function findSkillAsset(relPath) {
 			skillDirs.push(p.endsWith("/SKILL.md") ? dirname(dirname(p)) : p);
 		}
 	}
-	const candidates = [
-		...skillDirs.map((d) => join(d, relPath)),
-		join(homedir(), ".pi", "agent", ".builtin-skills", relPath),
-		join("/root/.pi/agent/.builtin-skills", relPath),
-	];
+	// Co-located immutable media store: /opt/pi/media/pimedia.mjs -> /opt/pi/media/skills
+	const scriptDir = dirname(fileURLToPath(import.meta.url));
+	skillDirs.push(join(scriptDir, "skills"));
+	skillDirs.push("/opt/pi/media/skills");
+	const candidates = skillDirs.map((d) => join(d, relPath));
 	for (const p of candidates) {
 		if (existsSync(p)) return p;
 	}

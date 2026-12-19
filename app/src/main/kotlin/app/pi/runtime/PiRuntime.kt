@@ -706,34 +706,7 @@ object ProotCommand {
  *
  * @return true when the target now holds [text].
  */
-private val stampTempSeq = java.util.concurrent.atomic.AtomicLong(0L)
-
 internal fun writeStampAtomically(target: File, text: String): Boolean = runCatching {
-    target.parentFile?.mkdirs()
-    val seq = stampTempSeq.incrementAndGet()
-    val temp = File(target.parentFile, "${target.name}.tmp-${System.nanoTime()}-$seq")
-    try {
-        java.io.FileOutputStream(temp).use { out ->
-            out.write(text.toByteArray(Charsets.UTF_8))
-            out.flush()
-            runCatching { out.fd.sync() }
-        }
-        try {
-            java.nio.file.Files.move(
-                temp.toPath(),
-                target.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            java.nio.file.Files.move(
-                temp.toPath(),
-                target.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-            )
-        }
-        true
-    } finally {
-        runCatching { if (temp.exists()) temp.delete() }
-    }
+    AtomicFiles.writeText(target, text, fsync = true)
+    true
 }.getOrDefault(false)

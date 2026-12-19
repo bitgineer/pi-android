@@ -736,7 +736,7 @@ class DeviceAuditLog(private val file: java.io.File) {
     private fun rotate() {
         val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
         val keep = lines.takeLast(KEEP_LINES)
-        runCatching { file.writeText(keep.joinToString("\n", postfix = "\n")) }
+        runCatching { app.pi.runtime.AtomicFiles.writeText(file, keep.joinToString("\n", postfix = "\n")) }
     }
 
     companion object {

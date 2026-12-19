@@ -853,6 +853,7 @@ class RuntimeProvisioner(
         var stranded: List<File> = emptyList()
         try {
             deleteTreeInsideVolatile(paths.runtime, "重建运行时（显式修复）")
+            app.pi.bridge.BuiltinMediaStore.invalidate(app.pi.runtime.termux.GuestSystem.Ubuntu)
             deleted = true
         } finally {
             // Same order as before this object existed: the skeleton is recreated only
@@ -1977,20 +1978,24 @@ class RuntimeProvisioner(
      */
     private fun configureGuestFiles() {
         val etc = File(paths.rootfs, "etc").also { it.mkdirs() }
-        File(etc, "resolv.conf").writeText(
-            """
+        AtomicFiles.writeText(
+            target = File(etc, "resolv.conf"),
+            text = """
             # Written by pi-android. glibc in a proot cannot reach Android's
             # per-network resolver, so nameservers are pinned here.
             nameserver 223.5.5.5
             nameserver 8.8.8.8
             nameserver 1.1.1.1
             """.trimIndent() + "\n",
+            worldReadable = true,
         )
-        File(etc, "hosts").writeText(
-            """
+        AtomicFiles.writeText(
+            target = File(etc, "hosts"),
+            text = """
             127.0.0.1   localhost
             ::1         localhost ip6-localhost
             """.trimIndent() + "\n",
+            worldReadable = true,
         )
 
         // pi's home inside the guest: the same layout a desktop install has, so
@@ -2229,10 +2234,12 @@ class RuntimeProvisioner(
         if (File(hostEngineRoot, "dist").isDirectory) {
             val bin = File(paths.rootfs, "opt/pi/bin").also { it.mkdirs() }
             val wrapper = File(bin, "pi")
-            wrapper.writeText(
-                app.pi.bridge.DeviceBridgeController.buildVanillaCliPiScript(guestCli),
+            AtomicFiles.writeTextIfChanged(
+                target = wrapper,
+                text = app.pi.bridge.DeviceBridgeController.buildVanillaCliPiScript(guestCli),
+                executable = true,
+                worldReadable = true,
             )
-            wrapper.setExecutable(true, false)
             guestSymlink("/usr/local/bin/pi", "/opt/pi/bin/pi")
         }
     }
@@ -2316,8 +2323,12 @@ class RuntimeProvisioner(
         if (link.exists() || java.nio.file.Files.isSymbolicLink(linkPath)) link.delete()
         if (createLink(link, guestTarget) == null) return
         val wrapped = runCatching {
-            link.writeText("#!/bin/sh\nexec $guestTarget \"\$@\"\n")
-            link.setExecutable(true, false)
+            AtomicFiles.writeText(
+                target = link,
+                text = "#!/bin/sh\nexec $guestTarget \"\$@\"\n",
+                executable = true,
+                worldReadable = true,
+            )
             true
         }.getOrDefault(false)
         if (wrapped) {
@@ -2493,6 +2504,21 @@ class RuntimeProvisioner(
                     value.length == REVISION_LENGTH && value.all { it.isDigit() || it in 'a'..'f' }
                 }
                 ?: RUNTIME_REVISION
+
+        /**
+         * Per-payload 16-hex SHA-256 digest written by `tools/fetch-runtime.mjs` into
+         * `assets/runtime-payloads/<payloadName>.digest` (e.g. `"pi-engine"`), or `null` if absent.
+         * Allows Termux to track `pi-engine.tgz` independently of Ubuntu-only payload bumps.
+         */
+        fun packagedPayloadDigest(assets: AssetManager, payloadName: String): String? =
+            runCatching {
+                assets.open("$PAYLOAD_META_DIR/$payloadName.digest", AssetManager.ACCESS_BUFFER).use {
+                    it.readBytes().decodeToString().trim()
+                }
+            }.getOrNull()
+                ?.takeIf { value ->
+                    value.length == DIGEST_LENGTH && value.all { it.isDigit() || it in 'a'..'f' }
+                }
 
         /**
          * The suffix every payload archive in `assets/runtime/` carries.
