@@ -390,22 +390,47 @@ void main() {
 
                     fun waitAssetsReady(targetView: WebView) {
                         if (readySignaled.get() || released.get()) return
-                        postMainDelayed(2500L) { signalReady() }
+                        postMainDelayed(10_000L) {
+                            if (!readySignaled.get() && !released.get()) {
+                                loadError.compareAndSet(
+                                    null,
+                                    IllegalStateException("WebView assets/fonts/buildReady timed out after 10s"),
+                                )
+                                signalReady()
+                            }
+                        }
                         targetView.evaluateJavascript(
-                            "(function(){try{window.__piStudioWaitReady&&window.__piStudioWaitReady();}catch(e){}})();",
+                            "(function(){try{window.__piStudioWaitReady&&window.__piStudioWaitReady();}catch(e){window.__hfStartupError=String(e&&e.message||e);}})();",
                         ) {
                             var tries = 0
                             fun pollOnce() {
-                                if (readySignaled.get() || released.get() || renderProcessDead.get() || tries >= 50) {
+                                if (readySignaled.get() || released.get() || renderProcessDead.get()) {
+                                    signalReady()
+                                    return
+                                }
+                                if (tries >= 240) {
+                                    loadError.compareAndSet(
+                                        null,
+                                        IllegalStateException("WebView assets/fonts/buildReady did not settle within 10s"),
+                                    )
                                     signalReady()
                                     return
                                 }
                                 tries++
-                                targetView.evaluateJavascript("window.__piStudioAssetsReady === true ? '1' : '0'") { res ->
-                                    if (res?.contains("1") == true) {
-                                        postMainDelayed(16L) { signalReady() }
-                                    } else {
-                                        postMainDelayed(40L) { pollOnce() }
+                                targetView.evaluateJavascript(
+                                    "(function(){if(window.__hfStartupError)return 'ERR:'+String(window.__hfStartupError);return window.__piStudioAssetsReady===true?'1':'0';})()",
+                                ) { res ->
+                                    val cleaned = res?.trim()?.removeSurrounding("\"").orEmpty()
+                                    when {
+                                        cleaned.startsWith("ERR:") -> {
+                                            loadError.compareAndSet(
+                                                null,
+                                                IllegalStateException("Composition startup error: ${cleaned.removePrefix("ERR:")}"),
+                                            )
+                                            signalReady()
+                                        }
+                                        cleaned == "1" -> postMainDelayed(16L) { signalReady() }
+                                        else -> postMainDelayed(40L) { pollOnce() }
                                     }
                                 }
                             }
@@ -747,16 +772,24 @@ void main() {
                 }
 
                 private fun waitJsFrame(targetMs: Long) {
-                    if (renderProcessDead.get() || released.get()) return
-                    val wv = webViewRef.get() ?: return
+                    if (released.get()) return
+                    if (renderProcessDead.get()) {
+                        throw VideoFrameProcessingException("WebView render process exited during frame seek at ${targetMs}ms")
+                    }
+                    val wv = webViewRef.get()
+                        ?: throw VideoFrameProcessingException("WebView unavailable during frame seek at ${targetMs}ms")
                     val jsLatch = CountDownLatch(1)
                     val unchangedRef = AtomicBoolean(false)
+                    val frameError = AtomicReference<Throwable?>(null)
                     if (!useBitmapAlphaOverlay && frameAvailable.getAndSet(false)) {
                         // Drain any stale OES frame on the GL thread BEFORE issuing next seek
                         runCatching { surfaceTexture.updateTexImage() }
                     }
                     postMainDelayed(0L) {
                         if (renderProcessDead.get() || released.get()) {
+                            if (renderProcessDead.get()) {
+                                frameError.compareAndSet(null, IllegalStateException("WebView render process exited at ${targetMs}ms"))
+                            }
                             jsLatch.countDown()
                             return@postMainDelayed
                         }
@@ -772,6 +805,9 @@ void main() {
                             val hasAsyncWork = directive.statusCode == 2
                             fun finishRenderTick(useFullBand: Boolean) {
                                 if (released.get() || renderProcessDead.get()) {
+                                    if (renderProcessDead.get()) {
+                                        frameError.compareAndSet(null, IllegalStateException("WebView render process exited at ${targetMs}ms"))
+                                    }
                                     jsLatch.countDown()
                                     return
                                 }
@@ -799,7 +835,7 @@ void main() {
                                     jsLatch.countDown()
                                 } else {
                                     // Hardware VirtualDisplay: wait for Chromium compositor commit via official
-                                    // WebView.postVisualStateCallback (with 35ms watchdog) instead of redundant VSync!
+                                    // WebView.postVisualStateCallback (with 150ms watchdog) instead of redundant VSync.
                                     val committed = AtomicBoolean(false)
                                     fun onCommitted() {
                                         if (committed.compareAndSet(false, true)) {
@@ -807,7 +843,7 @@ void main() {
                                         }
                                     }
                                     wv.invalidate()
-                                    postMainDelayed(35L) { onCommitted() }
+                                    postMainDelayed(150L) { onCommitted() }
                                     try {
                                         wv.postVisualStateCallback(
                                             visualStateSeq.incrementAndGet(),
@@ -827,8 +863,19 @@ void main() {
                             } else {
                                 var tries = 0
                                 fun pollAsync() {
-                                    if (released.get() || renderProcessDead.get() || tries >= 25) {
-                                        finishRenderTick(useFullBand = true)
+                                    if (released.get() || renderProcessDead.get()) {
+                                        if (renderProcessDead.get()) {
+                                            frameError.compareAndSet(null, IllegalStateException("WebView render process exited during async seek at ${targetMs}ms"))
+                                        }
+                                        jsLatch.countDown()
+                                        return
+                                    }
+                                    if (tries >= 500) {
+                                        frameError.compareAndSet(
+                                            null,
+                                            IllegalStateException("Async hf-seek waitUntil() timed out after 5s at ${targetMs}ms"),
+                                        )
+                                        jsLatch.countDown()
                                         return
                                     }
                                     tries++
@@ -844,13 +891,24 @@ void main() {
                             }
                         }
                     }
-                    jsLatch.await(2000, TimeUnit.MILLISECONDS)
+                    val jsCompleted = jsLatch.await(6000, TimeUnit.MILLISECONDS)
+                    frameError.get()?.let { err ->
+                        throw VideoFrameProcessingException("WebView frame seek failed at ${targetMs}ms: ${err.message}", err)
+                    }
+                    if (!jsCompleted) {
+                        throw VideoFrameProcessingException("WebView frame seek timed out after 6s at ${targetMs}ms")
+                    }
+                    if (renderProcessDead.get()) {
+                        throw VideoFrameProcessingException("WebView render process exited after frame seek at ${targetMs}ms")
+                    }
                     if (useBitmapAlphaOverlay) {
                         uploadBitmapTo2dTextureIfDirty()
                     } else if (!unchangedRef.get()) {
                         synchronized(frameLock) {
                             if (!frameAvailable.get()) {
-                                frameLock.wait(40)
+                                // Wakes immediately (2-15ms) via SurfaceTexture.onFrameAvailable;
+                                // 200ms ceiling prevents heavy blur/SVG frames from grabbing stale textures.
+                                frameLock.wait(200)
                             }
                         }
                         frameAvailable.set(false)
@@ -1106,12 +1164,26 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       return ctx.measureText(String(text || '')).width;
     }
     var hfApi = window.__hyperframes || {};
+    var __piFrameSources = [];
     if (typeof hfApi.getVariables !== 'function') {
       hfApi.getVariables = function(){
-        var src = window.__hyperframesVars;
+        var src = window.__hfVariables || window.__hyperframesVars;
         return (src && typeof src === 'object') ? Object.assign({}, src) : {};
       };
     }
+    if (typeof hfApi.registerFrameSource !== 'function') {
+      hfApi.registerFrameSource = function(source){
+        if (!source || typeof source.seek !== 'function') return function(){};
+        __piFrameSources.push(source);
+        return function(){
+          var idx = __piFrameSources.indexOf(source);
+          if (idx >= 0) __piFrameSources.splice(idx, 1);
+          try { if (typeof source.dispose === 'function') source.dispose(); } catch(e){}
+        };
+      };
+    }
+    window.__hfHasFrameSources = function(){ return __piFrameSources.length > 0; };
+    window.__piGetFrameSources = function(){ return __piFrameSources; };
     if (typeof hfApi.fitTextFontSize !== 'function') {
       hfApi.fitTextFontSize = function(text, opts){
         opts = opts || {};
@@ -1161,7 +1233,16 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
         }
       }
     } catch(e){}
+    try {
+      var fsrcs = window.__piGetFrameSources ? window.__piGetFrameSources() : [];
+      for (var fi = 0; fi < fsrcs.length; fi++) {
+        if (fsrcs[fi] && fsrcs[fi].ready && typeof fsrcs[fi].ready.then === 'function') {
+          tasks.push(fsrcs[fi].ready.catch(function(){}));
+        }
+      }
+    } catch(e){}
     Promise.all(tasks).catch(function(){}).then(function(){
+      window.__renderReady = true;
       window.__piStudioAssetsReady = true;
     });
   };
@@ -1301,10 +1382,13 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
   }
   function computeVisualFrameSig(clipSig){
     try {
-      // Never skip when imperative pixel buffers or SMIL/Lottie/Anime engines are present
+      // Never skip when imperative pixel buffers, SMIL/Lottie/Anime, or registered frame sources are present
       if (document.querySelector('canvas, animate, animateTransform, animateMotion')) return null;
       if (Array.isArray(window.__hfLottie) && window.__hfLottie.length > 0) return null;
+      if (window.lottie && typeof window.lottie.getRegisteredAnimations === 'function' && window.lottie.getRegisteredAnimations().length > 0) return null;
       if (Array.isArray(window.__hfAnime) && window.__hfAnime.length > 0) return null;
+      if (window.anime && Array.isArray(window.anime.running) && window.anime.running.length > 0) return null;
+      if (window.__hfHasFrameSources && window.__hfHasFrameSources()) return null;
       if (__piDomObserver) {
         drainDomMutations(__piDomObserver.takeRecords());
       }
@@ -1327,6 +1411,8 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
   window.__piStudioSeek = function(ms){
     window.__piStudioTimeMs = ms;
     var sec = ms / 1000.0;
+    window.__hfThreeTime = sec;
+    window.__hfTypegpuTime = sec;
     var pendingPromises = [];
     var clipSig = syncTimedClips(sec);
     // CRITICAL: If a timed clip/badge/stamp just became visible (display:none -> visible),
@@ -1363,29 +1449,49 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       }
     } catch(e){}
     try {
-      if (Array.isArray(window.__hfLottie)) {
-        for (var li = 0; li < window.__hfLottie.length; li++) {
-          var lp = window.__hfLottie[li];
-          if (!lp) continue;
-          if (typeof lp.goToAndStop === 'function') {
-            lp.goToAndStop(ms, false);
-          } else if (typeof lp.setFrame === 'function') {
-            var total = Number(lp.totalFrames || 0);
-            var dur = Number(lp.duration || 0);
-            if (total > 0 && dur > 0) {
-              var frac = lp.loop ? ((sec % dur) / dur) : Math.min(1, Math.max(0, sec / dur));
-              lp.setFrame(frac * (total - 1));
-            }
+      var lotties = [];
+      if (Array.isArray(window.__hfLottie)) lotties = lotties.concat(window.__hfLottie);
+      if (window.lottie && typeof window.lottie.getRegisteredAnimations === 'function') {
+        var reg = window.lottie.getRegisteredAnimations();
+        if (Array.isArray(reg)) {
+          for (var rli = 0; rli < reg.length; rli++) {
+            if (lotties.indexOf(reg[rli]) < 0) lotties.push(reg[rli]);
+          }
+        }
+      }
+      for (var li = 0; li < lotties.length; li++) {
+        var lp = lotties[li];
+        if (!lp) continue;
+        if (typeof lp.goToAndStop === 'function') {
+          lp.goToAndStop(ms, false);
+        } else if (typeof lp.setFrame === 'function') {
+          var total = Number(lp.totalFrames || 0);
+          var dur = Number(lp.duration || 0);
+          if (total > 0 && dur > 0) {
+            var frac = lp.loop ? ((sec % dur) / dur) : Math.min(1, Math.max(0, sec / dur));
+            lp.setFrame(frac * (total - 1));
           }
         }
       }
     } catch(e){}
     try {
-      if (Array.isArray(window.__hfAnime)) {
-        for (var ai = 0; ai < window.__hfAnime.length; ai++) {
-          var an = window.__hfAnime[ai];
-          if (an && typeof an.seek === 'function') an.seek(ms);
+      var animes = [];
+      if (Array.isArray(window.__hfAnime)) animes = animes.concat(window.__hfAnime);
+      if (window.anime && Array.isArray(window.anime.running)) {
+        for (var rai = 0; rai < window.anime.running.length; rai++) {
+          if (animes.indexOf(window.anime.running[rai]) < 0) animes.push(window.anime.running[rai]);
         }
+      }
+      for (var ai = 0; ai < animes.length; ai++) {
+        var an = animes[ai];
+        if (an && typeof an.seek === 'function') an.seek(ms);
+      }
+    } catch(e){}
+    try {
+      var fsrcs = window.__piGetFrameSources ? window.__piGetFrameSources() : [];
+      for (var fsi = 0; fsi < fsrcs.length; fsi++) {
+        var pfs = fsrcs[fsi].seek(sec);
+        if (pfs && typeof pfs.then === 'function') pendingPromises.push(pfs);
       }
     } catch(e){}
     try {

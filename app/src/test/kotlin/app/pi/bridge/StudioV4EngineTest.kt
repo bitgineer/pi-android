@@ -1688,5 +1688,26 @@ class StudioV4EngineTest {
         assertTrue(parsed[1].message.contains("#reveal"))
         assertTrue(parsed[1].message.contains("左超出 48px"))
     }
-}
 
+    @Test
+    fun `deterministic clock shim implements upstream HyperFrames runtime protocol hooks`() {
+        val shimmed = StudioGpuEffects.injectDeterministicClockShim(
+            html = "<!doctype html><html><head></head><body><div data-composition-id=\"c\">hi</div></body></html>",
+            authoredW = 1080,
+            authoredH = 1920,
+            renderW = 1080,
+            renderH = 1920,
+            transparentBg = true,
+            disableWillChange = false,
+            reportDirtyBand = false,
+        )
+        assertTrue(shimmed.contains("hfApi.registerFrameSource"))
+        assertTrue(shimmed.contains("window.__hfHasFrameSources"))
+        assertTrue(shimmed.contains("window.lottie.getRegisteredAnimations"))
+        assertTrue(shimmed.contains("window.anime.running"))
+        assertTrue(shimmed.contains("window.__hfThreeTime = sec"))
+        assertTrue(shimmed.contains("window.__hfTypegpuTime = sec"))
+        assertTrue(shimmed.contains("window.__hfVariables || window.__hyperframesVars"))
+        assertTrue(shimmed.contains("window.__renderReady = true"))
+    }
+}

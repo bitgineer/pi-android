@@ -439,7 +439,7 @@ object StudioTimelineIr {
                 LintIssue(
                     severity = "warning",
                     rule = "use-hyperframes-for-visual-effects",
-                    message = "已移除手搓 GL 调色预设（data-grade / data-color-grading）；请在 HyperFrames HTML 中使用标准 CSS filter / mix-blend-mode 或 SVG 滤镜实现视觉风格。",
+                    message = "已移除手搓 GL 调色预设（data-grade / data-color-grading）；纯 HTML 工程可直接使用 CSS filter，带 <video> 的 Tier 2 工程请通过独立半透明色彩/暗角/光晕叠加层元素实现画面氛围。",
                 ),
             )
         }
@@ -1100,7 +1100,7 @@ object StudioTimelineIr {
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
         doc.head().append(
-            "<style data-pi-vars=\"1\">:root{$cssVars}</style><script data-pi-vars=\"1\">window.__hyperframesVars=$jsonVars;</script>",
+            "<style data-pi-vars=\"1\">:root{$cssVars}</style><script data-pi-vars=\"1\">window.__hyperframesVars=$jsonVars;window.__hfVariables=$jsonVars;</script>",
         )
     }
 }
