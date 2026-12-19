@@ -969,10 +969,43 @@ class StudioV4EngineTest {
     }
 
     @Test
-    fun `Tier 2 transparent video overlay uses true-alpha software surface and auto-transparentizes video ancestors`() {
-        // 1. Hardware VirtualDisplay squashes alpha to 1.0, so transparent video overlays MUST use software ARGB surface
-        assertTrue(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = true))
-        assertFalse(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = false))
+    fun `Tier 2 transparent video overlay prefers hardware GPU when VirtualDisplay preserves alpha and auto-transparentizes video ancestors`() {
+        // 1. Hardware-first GPU VirtualDisplay when alpha is preserved or unprobed; software fallback ONLY when OEM probe returns false
+        assertFalse(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = true, virtualDisplaySupportsAlpha = true))
+        assertFalse(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = true, virtualDisplaySupportsAlpha = null))
+        assertTrue(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = true, virtualDisplaySupportsAlpha = false))
+        assertFalse(StudioGpuEffects.shouldUseSoftwareAlphaSurface(transparentBackground = false, virtualDisplaySupportsAlpha = false))
+
+        // 1b. GPU FBO 4x4 alpha self-probe pixel validator
+        val transparentRgba = ByteArray(4 * 4 * 4) // all 0 -> alpha=0 everywhere
+        assertTrue(StudioGpuEffects.isAlphaBufferTransparent(transparentRgba))
+        val opaqueBlackRgba = ByteArray(4 * 4 * 4) { idx -> if (idx % 4 == 3) 0xFF.toByte() else 0 }
+        assertFalse(StudioGpuEffects.isAlphaBufferTransparent(opaqueBlackRgba))
+        assertFalse(StudioGpuEffects.isAlphaBufferTransparent(ByteArray(0)))
+
+        // 1c. Seek directive parser & dirty vertical band union for software fallback acceleration
+        val unchangedDir = StudioGpuEffects.parseSeekFrameDirective("\"3\"", 1920)
+        assertEquals(3, unchangedDir.statusCode)
+        val bandDir = StudioGpuEffects.parseSeekFrameDirective("\"1:1380:1820\"", 1920)
+        assertEquals(1, bandDir.statusCode)
+        assertEquals(1380, bandDir.bandTop)
+        assertEquals(1820, bandDir.bandBottom)
+        // Union of previous and current subtitle bands
+        val unionBand = StudioGpuEffects.computeDirtyVerticalBand(1401, 1701, 1450, 1750, 1920)
+        assertEquals(1400, unionBand[0])
+        assertEquals(1750, unionBand[1])
+        // Transition from subtitle to empty frame must clear the old subtitle band
+        val clearOld = StudioGpuEffects.computeDirtyVerticalBand(1400, 1700, -1, -1, 1920)
+        assertEquals(1400, clearOld[0])
+        assertEquals(1700, clearOld[1])
+        // Consecutive empty frames require zero clearing/raster/upload
+        val bothEmpty = StudioGpuEffects.computeDirtyVerticalBand(-1, -1, -1, -1, 1920)
+        assertEquals(0, bothEmpty[0])
+        assertEquals(0, bothEmpty[1])
+        // Band covering >=85% snaps cleanly to full frame
+        val nearlyFull = StudioGpuEffects.computeDirtyVerticalBand(0, 1700, 0, 1700, 1920)
+        assertEquals(0, nearlyFull[0])
+        assertEquals(1920, nearlyFull[1])
 
         // 2. Clock shim injects transparent root CSS + video hiding + transparentizeVideoAncestors when transparentBg=true
         val shimmedOverlay = StudioGpuEffects.injectDeterministicClockShim(
@@ -1528,7 +1561,8 @@ class StudioV4EngineTest {
             disableWillChange = true,
         )
         assertTrue("Software alpha overlay must neutralize will-change to prevent 64% horizontal squish", swShim.contains("will-change:auto!important"))
-        assertTrue("Must observe document.documentElement via MutationObserver for stationary frame skip", swShim.contains("__piDomObserver.observe(document.documentElement"))
+        assertTrue("Software mode must enable dirty vertical band reporting", swShim.contains("var __piReportDirtyBand = true;"))
+        assertTrue("Must observe document.documentElement via MutationObserver with attributeOldValue for no-op filtering", swShim.contains("attributeOldValue: true"))
         assertTrue("Must drain MutationObserver synchronously via takeRecords()", swShim.contains("__piDomObserver.takeRecords()"))
         assertTrue("Must compute visual frame signature for zero-cost stationary reuse", swShim.contains("computeVisualFrameSig"))
         val flushIdx = swShim.indexOf("if (clipSig !== __piLastClipSig)")
@@ -1545,6 +1579,7 @@ class StudioV4EngineTest {
             disableWillChange = false,
         )
         assertFalse("Hardware Presentation path must not inject will-change override", hwShim.contains("will-change:auto!important"))
+        assertTrue("Hardware Presentation path must skip dirty-band JS walk", hwShim.contains("var __piReportDirtyBand = false;"))
     }
 
     @Test

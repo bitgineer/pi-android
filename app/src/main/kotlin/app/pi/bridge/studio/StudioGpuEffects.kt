@@ -59,8 +59,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicIntegerArray
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -120,6 +122,25 @@ void main() {
     gl_FragColor = vec4(outRgb, max(base.a, a));
 }
 """
+
+    private const val OES_PROBE_FRAG_SHADER = """
+#version 100
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES uOverlaySampler;
+uniform mat4 uOverlayMatrix;
+varying vec2 vTexSamplingCoord;
+void main() {
+    vec2 ovUv = (uOverlayMatrix * vec4(vTexSamplingCoord, 0.0, 1.0)).xy;
+    gl_FragColor = texture2D(uOverlaySampler, clamp(ovUv, 0.0, 1.0));
+}
+"""
+
+    // Process-wide cached result of the 1ms GPU FBO alpha self-probe on this device's SurfaceFlinger:
+    // true  = VirtualDisplay + translucent Presentation preserves alpha=0 -> 100% zero-copy GPU OES!
+    // false = OEM SurfaceFlinger forces opaque VirtualDisplay -> safe Software Bitmap + Dirty-Band path.
+    @Volatile
+    private var cachedVirtualDisplayPreservesAlpha: Boolean? = null
 
     private fun createOesTextureId(): Int {
         val ids = IntArray(1)
@@ -202,10 +223,17 @@ void main() {
                 private val frameLock = Object()
                 private val bitmapLock = Any()
                 private var overlayBitmap: Bitmap? = null
-                private var overlayCanvas: Canvas? = null
+                private var overlayBitmapMaxW = 0
+                private var overlayBitmapMaxH = 0
                 private var overlayTexUploadedW = 0
                 private var overlayTexUploadedH = 0
+                private var dirtyUploadTop = 0
+                private var dirtyUploadHeight = 0
                 private var bitmapDirty = false
+                private var hasRenderedOverlayFrame = false
+                private var lastVisibleBandTop = -1
+                private var lastVisibleBandBottom = -1
+                private val visualStateSeq = AtomicLong(0L)
                 private val renderProcessDead = AtomicBoolean(false)
                 private val webViewRef = AtomicReference<WebView?>(null)
                 private val virtualDisplayRef = AtomicReference<VirtualDisplay?>(null)
@@ -252,16 +280,90 @@ void main() {
                     return Size(renderW, renderH)
                 }
 
-                private fun ensureOverlayBitmapLocked(w: Int, h: Int): Bitmap {
+                private fun ensureOverlayBitmapLocked(maxW: Int, maxH: Int, targetH: Int): Bitmap {
+                    val safeH = targetH.coerceIn(1, maxH)
                     val cur = overlayBitmap
-                    if (cur != null && !cur.isRecycled && cur.width == w && cur.height == h) {
+                    if (cur != null && !cur.isRecycled && overlayBitmapMaxW == maxW && overlayBitmapMaxH == maxH) {
+                        if (cur.width != maxW || cur.height != safeH) {
+                            cur.reconfigure(maxW, safeH, Bitmap.Config.ARGB_8888)
+                        }
                         return cur
                     }
                     runCatching { cur?.recycle() }
-                    val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val created = Bitmap.createBitmap(maxW, maxH, Bitmap.Config.ARGB_8888)
+                    overlayBitmapMaxW = maxW
+                    overlayBitmapMaxH = maxH
+                    if (safeH != maxH) {
+                        created.reconfigure(maxW, safeH, Bitmap.Config.ARGB_8888)
+                    }
                     overlayBitmap = created
-                    overlayCanvas = Canvas(created)
                     return created
+                }
+
+                /**
+                 * 1ms GPU FBO self-probe (runs at most ONCE per process on the Media3 GL thread):
+                 * renders a blank transparent VirtualDisplay OES frame into a 4×4 RGBA FBO (cleared
+                 * to opaque magenta first so any draw failure safely returns false) and reads back 64 bytes.
+                 */
+                private fun probeOesAlphaTransparent(): Boolean {
+                    val prevFbo = IntArray(1)
+                    val prevViewport = IntArray(4)
+                    val prevBlend = GLES20.glIsEnabled(GLES20.GL_BLEND)
+                    GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0)
+                    GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, prevViewport, 0)
+
+                    val fboIds = IntArray(1)
+                    val texIds = IntArray(1)
+                    var probeProgram: GlProgram? = null
+                    return try {
+                        GLES20.glGenTextures(1, texIds, 0)
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+                        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 4, 4, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+
+                        GLES20.glGenFramebuffers(1, fboIds, 0)
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
+                        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, texIds[0], 0)
+                        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                            return false
+                        }
+
+                        GLES20.glViewport(0, 0, 4, 4)
+                        GLES20.glDisable(GLES20.GL_BLEND)
+                        // Clear to opaque magenta (alpha=255) so a missing draw NEVER false-positives!
+                        GLES20.glClearColor(1f, 0f, 1f, 1f)
+                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+                        probeProgram = GlProgram(VERTEX_SHADER, OES_PROBE_FRAG_SHADER).apply {
+                            setBufferAttribute(
+                                "aFramePosition",
+                                GlUtil.getNormalizedCoordinateBounds(),
+                                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE,
+                            )
+                        }
+                        probeProgram.use()
+                        probeProgram.setSamplerTexIdUniform("uOverlaySampler", oesTexId, 0)
+                        probeProgram.setFloatsUniform("uOverlayMatrix", stMatrix)
+                        probeProgram.bindAttributesAndUniforms()
+                        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                        val pixelBuf = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder())
+                        GLES20.glReadPixels(0, 0, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuf)
+                        val bytes = ByteArray(4 * 4 * 4)
+                        pixelBuf.rewind()
+                        pixelBuf.get(bytes)
+                        isAlphaBufferTransparent(bytes)
+                    } catch (_: Throwable) {
+                        false
+                    } finally {
+                        runCatching { probeProgram?.delete() }
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0])
+                        GLES20.glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3])
+                        if (prevBlend) GLES20.glEnable(GLES20.GL_BLEND) else GLES20.glDisable(GLES20.GL_BLEND)
+                        if (fboIds[0] != 0) runCatching { GLES20.glDeleteFramebuffers(1, fboIds, 0) }
+                        if (texIds[0] != 0) runCatching { GLES20.glDeleteTextures(1, texIds, 0) }
+                    }
                 }
 
                 private fun initOffscreenWebView(ctx: Context, w: Int, h: Int) {
@@ -269,6 +371,8 @@ void main() {
                     val readyLatch = CountDownLatch(1)
                     val loadError = AtomicReference<Throwable?>(null)
                     val readySignaled = AtomicBoolean(false)
+                    val probePhase = AtomicBoolean(false)
+                    val probePageLatch = CountDownLatch(1)
                     val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
                     // Strip <video>/<audio> src & poster when Media3 owns those streams so Chromium never
                     // fetches video bytes or competes for hardware MediaCodec decoder slots!
@@ -348,17 +452,39 @@ void main() {
                                         null,
                                         IllegalStateException("WebView render process exited (didCrash=${detail?.didCrash() == true})"),
                                     )
+                                    probePageLatch.countDown()
                                     signalReady()
                                     return true
                                 }
 
                                 override fun onPageCommitVisible(view: WebView?, url: String?) {
-                                    // Safety net if a slow subresource delays onPageFinished
+                                    if (probePhase.get()) return
                                     val tv = view ?: return
                                     postMainDelayed(1200L) { waitAssetsReady(tv) }
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (probePhase.get()) {
+                                        if (view != null) {
+                                            postMainDelayed(120L) { probePageLatch.countDown() }
+                                            try {
+                                                view.invalidate()
+                                                view.postVisualStateCallback(
+                                                    visualStateSeq.incrementAndGet(),
+                                                    object : WebView.VisualStateCallback() {
+                                                        override fun onComplete(requestId: Long) {
+                                                            probePageLatch.countDown()
+                                                        }
+                                                    },
+                                                )
+                                            } catch (_: Throwable) {
+                                                probePageLatch.countDown()
+                                            }
+                                        } else {
+                                            probePageLatch.countDown()
+                                        }
+                                        return
+                                    }
                                     val tv = view ?: run {
                                         signalReady()
                                         return
@@ -368,12 +494,11 @@ void main() {
                             }
                         }
 
+                    // Step 1: Hardware-first VirtualDisplay + Presentation setup on UI thread
+                    val setupLatch = CountDownLatch(1)
+                    val needsAlphaProbe = AtomicBoolean(false)
                     postMainDelayed(0L) {
                         try {
-                            // Android VirtualDisplay + SurfaceFlinger composites onto an opaque black
-                            // backing (alpha = 1.0 everywhere), obliterating underlying Media3 <video>.
-                            // Whenever transparentBackground is true (or Presentation is unavailable),
-                            // use guaranteed true-alpha ARGB_8888 Bitmap -> GL_TEXTURE_2D compositing!
                             val preferAlphaBitmap = shouldUseSoftwareAlphaSurface(transparentBackground)
                             val dm = if (preferAlphaBitmap) null else ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                             val vd = dm?.createVirtualDisplay(
@@ -395,16 +520,22 @@ void main() {
                                 virtualDisplayRef.set(vd)
                                 val displayCtx = presContext.createDisplayContext(vd.display)
                                 val hwWv = createConfiguredWebView(displayCtx, software = false)
-                                val pres = object : android.app.Presentation(presContext, vd.display) {
+                                val pres = object : android.app.Presentation(
+                                    presContext,
+                                    vd.display,
+                                    android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
+                                ) {
                                     override fun onCreate(savedInstanceState: android.os.Bundle?) {
                                         super.onCreate(savedInstanceState)
                                         window?.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
                                         window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
                                         window?.setBackgroundDrawableResource(android.R.color.transparent)
+                                        window?.decorView?.setBackgroundColor(Color.TRANSPARENT)
                                         setContentView(hwWv, android.view.ViewGroup.LayoutParams(w, h))
                                     }
                                 }
                                 presentationRef.set(pres)
+                                synchronized(frameLock) { frameAvailable.set(false) }
                                 wv = try {
                                     pres.show()
                                     hwWv
@@ -426,20 +557,105 @@ void main() {
                                 }
                             }
                             webViewRef.set(wv)
-                            val preparedHtml = injectDeterministicClockShim(
-                                html = strippedHtml,
-                                authoredW = authoredWidth,
-                                authoredH = authoredHeight,
-                                renderW = w,
-                                renderH = h,
-                                transparentBg = transparentBackground,
-                                disableWillChange = useBitmapAlphaOverlay,
-                            )
-                            wv.loadDataWithBaseURL(baseUrl, preparedHtml, "text/html", "UTF-8", null)
+
+                            // If first transparent render in process on Hardware VirtualDisplay, run 1ms GPU alpha probe.
+                            // A 2x2 corner dot guarantees a non-empty Chromium damage rect (so SurfaceTexture ALWAYS
+                            // delivers a frame) while sitting far outside the 4x4 FBO GL_NEAREST sample points (12.5%+).
+                            if (transparentBackground && !useBitmapAlphaOverlay && cachedVirtualDisplayPreservesAlpha == null) {
+                                needsAlphaProbe.set(true)
+                                probePhase.set(true)
+                                synchronized(frameLock) { frameAvailable.set(false) }
+                                wv.loadDataWithBaseURL(
+                                    baseUrl,
+                                    "<!doctype html><html><head><style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent!important;}</style></head><body><div style=\"position:fixed;left:0;top:0;width:2px;height:2px;background:#0f0;\"></div></body></html>",
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            } else {
+                                val preparedHtml = injectDeterministicClockShim(
+                                    html = strippedHtml,
+                                    authoredW = authoredWidth,
+                                    authoredH = authoredHeight,
+                                    renderW = w,
+                                    renderH = h,
+                                    transparentBg = transparentBackground,
+                                    disableWillChange = useBitmapAlphaOverlay,
+                                    reportDirtyBand = useBitmapAlphaOverlay,
+                                )
+                                wv.loadDataWithBaseURL(baseUrl, preparedHtml, "text/html", "UTF-8", null)
+                            }
                         } catch (t: Throwable) {
                             loadError.set(t)
                             signalReady()
+                        } finally {
+                            setupLatch.countDown()
                         }
+                    }
+
+                    setupLatch.await(5, TimeUnit.SECONDS)
+
+                    // Step 2 (one-time per process): Execute 1ms GPU alpha self-probe on the GL thread
+                    if (needsAlphaProbe.get() && loadError.get() == null && !released.get()) {
+                        probePageLatch.await(1000, TimeUnit.MILLISECONDS)
+                        postMainDelayed(0L) { runCatching { webViewRef.get()?.invalidate() } }
+                        synchronized(frameLock) {
+                            if (!frameAvailable.get()) {
+                                frameLock.wait(250)
+                            }
+                        }
+                        val gotFrame = frameAvailable.getAndSet(false)
+                        val supportsAlpha = if (gotFrame) {
+                            runCatching {
+                                surfaceTexture.updateTexImage()
+                                surfaceTexture.getTransformMatrix(stMatrix)
+                                probeOesAlphaTransparent()
+                            }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                        cachedVirtualDisplayPreservesAlpha = supportsAlpha
+                        probePhase.set(false)
+
+                        val loadActualLatch = CountDownLatch(1)
+                        postMainDelayed(0L) {
+                            try {
+                                val targetWv = if (!supportsAlpha) {
+                                    // OEM SurfaceFlinger forces opaque VirtualDisplay -> safe Software Bitmap fallback
+                                    useBitmapAlphaOverlay = true
+                                    runCatching { presentationRef.getAndSet(null)?.dismiss() }
+                                    runCatching { webViewRef.getAndSet(null)?.let { it.stopLoading(); it.onPause(); it.destroy() } }
+                                    runCatching { virtualDisplayRef.getAndSet(null)?.release() }
+                                    createConfiguredWebView(create160DpiContext(ctx), software = true).also { swWv ->
+                                        layoutSoftwareWebView(swWv, w, h)
+                                        webViewRef.set(swWv)
+                                    }
+                                } else {
+                                    webViewRef.get()
+                                }
+                                if (targetWv != null) {
+                                    val preparedHtml = injectDeterministicClockShim(
+                                        html = strippedHtml,
+                                        authoredW = authoredWidth,
+                                        authoredH = authoredHeight,
+                                        renderW = w,
+                                        renderH = h,
+                                        transparentBg = transparentBackground,
+                                        disableWillChange = useBitmapAlphaOverlay,
+                                        reportDirtyBand = useBitmapAlphaOverlay,
+                                    )
+                                    targetWv.loadDataWithBaseURL(baseUrl, preparedHtml, "text/html", "UTF-8", null)
+                                } else {
+                                    signalReady()
+                                }
+                            } catch (t: Throwable) {
+                                loadError.set(t)
+                                signalReady()
+                            } finally {
+                                loadActualLatch.countDown()
+                            }
+                        }
+                        loadActualLatch.await(5, TimeUnit.SECONDS)
                     }
 
                     val loaded = readyLatch.await(15, TimeUnit.SECONDS)
@@ -475,7 +691,8 @@ void main() {
                         synchronized(bitmapLock) {
                             runCatching { overlayBitmap?.recycle() }
                             overlayBitmap = null
-                            overlayCanvas = null
+                            overlayBitmapMaxW = 0
+                            overlayBitmapMaxH = 0
                         }
                         releaseLatch.countDown()
                     }
@@ -489,16 +706,24 @@ void main() {
                     wv.layout(0, 0, w, h)
                 }
 
-                private fun paintWebViewToBitmap(wv: WebView) {
+                private fun paintWebViewToBitmap(wv: WebView, bandTop: Int, bandBottom: Int) {
+                    val safeTop = bandTop.coerceIn(0, (renderH - 1).coerceAtLeast(0))
+                    val safeBottom = bandBottom.coerceIn(safeTop + 1, renderH)
+                    val bandH = safeBottom - safeTop
                     synchronized(bitmapLock) {
-                        val bmp = ensureOverlayBitmapLocked(renderW, renderH)
-                        val canvas = overlayCanvas ?: return
+                        val bmp = ensureOverlayBitmapLocked(renderW, renderH, bandH)
                         if (transparentBackground) {
                             bmp.eraseColor(Color.TRANSPARENT)
                         } else {
                             bmp.eraseColor(Color.BLACK)
                         }
+                        val canvas = Canvas(bmp)
+                        if (safeTop > 0) {
+                            canvas.translate(0f, -safeTop.toFloat())
+                        }
                         wv.draw(canvas)
+                        dirtyUploadTop = safeTop
+                        dirtyUploadHeight = bandH
                         bitmapDirty = true
                     }
                 }
@@ -509,8 +734,8 @@ void main() {
                         val bmp = overlayBitmap ?: return
                         if (bmp.isRecycled) return
                         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlay2dTexId)
-                        if (overlayTexUploadedW == bmp.width && overlayTexUploadedH == bmp.height) {
-                            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bmp)
+                        if (overlayTexUploadedW == renderW && overlayTexUploadedH == renderH) {
+                            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, dirtyUploadTop, bmp)
                         } else {
                             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
                             overlayTexUploadedW = bmp.width
@@ -526,8 +751,9 @@ void main() {
                     val wv = webViewRef.get() ?: return
                     val jsLatch = CountDownLatch(1)
                     val unchangedRef = AtomicBoolean(false)
-                    synchronized(frameLock) {
-                        frameAvailable.set(false)
+                    if (!useBitmapAlphaOverlay && frameAvailable.getAndSet(false)) {
+                        // Drain any stale OES frame on the GL thread BEFORE issuing next seek
+                        runCatching { surfaceTexture.updateTexImage() }
                     }
                     postMainDelayed(0L) {
                         if (renderProcessDead.get() || released.get()) {
@@ -536,40 +762,79 @@ void main() {
                         }
                         val js = "window.__piStudioSeek ? window.__piStudioSeek($targetMs) : '1';"
                         wv.evaluateJavascript(js) { rawRes ->
-                            val statusCode = rawRes?.trim()?.removeSurrounding("\"")?.toIntOrNull() ?: 1
-                            if (statusCode == 3 && (overlayTexUploadedW > 0 || !useBitmapAlphaOverlay)) {
+                            val directive = parseSeekFrameDirective(rawRes, renderH)
+                            if (directive.statusCode == 3 && hasRenderedOverlayFrame && (overlayTexUploadedW > 0 || !useBitmapAlphaOverlay)) {
                                 // Overlay DOM/animations did not change since previous frame — zero-cost GPU reuse!
                                 unchangedRef.set(true)
                                 jsLatch.countDown()
                                 return@evaluateJavascript
                             }
-                            val hasAsyncWork = statusCode == 2
-                            fun finishRenderTick() {
+                            val hasAsyncWork = directive.statusCode == 2
+                            fun finishRenderTick(useFullBand: Boolean) {
                                 if (released.get() || renderProcessDead.get()) {
                                     jsLatch.countDown()
                                     return
                                 }
                                 if (useBitmapAlphaOverlay) {
-                                    runCatching { paintWebViewToBitmap(wv) }
+                                    val firstUpload = overlayTexUploadedW != renderW || overlayTexUploadedH != renderH
+                                    if (firstUpload || useFullBand) {
+                                        runCatching { paintWebViewToBitmap(wv, 0, renderH) }
+                                        lastVisibleBandTop = 0
+                                        lastVisibleBandBottom = renderH
+                                    } else {
+                                        val dirty = computeDirtyVerticalBand(
+                                            prevTop = lastVisibleBandTop,
+                                            prevBottom = lastVisibleBandBottom,
+                                            currTop = directive.bandTop,
+                                            currBottom = directive.bandBottom,
+                                            totalHeight = renderH,
+                                        )
+                                        lastVisibleBandTop = directive.bandTop
+                                        lastVisibleBandBottom = directive.bandBottom
+                                        if (dirty[1] > dirty[0]) {
+                                            runCatching { paintWebViewToBitmap(wv, dirty[0], dirty[1]) }
+                                        }
+                                    }
+                                    hasRenderedOverlayFrame = true
                                     jsLatch.countDown()
                                 } else {
+                                    // Hardware VirtualDisplay: wait for Chromium compositor commit via official
+                                    // WebView.postVisualStateCallback (with 35ms watchdog) instead of redundant VSync!
+                                    val committed = AtomicBoolean(false)
+                                    fun onCommitted() {
+                                        if (committed.compareAndSet(false, true)) {
+                                            jsLatch.countDown()
+                                        }
+                                    }
                                     wv.invalidate()
-                                    wv.postOnAnimation { jsLatch.countDown() }
+                                    postMainDelayed(35L) { onCommitted() }
+                                    try {
+                                        wv.postVisualStateCallback(
+                                            visualStateSeq.incrementAndGet(),
+                                            object : WebView.VisualStateCallback() {
+                                                override fun onComplete(requestId: Long) {
+                                                    onCommitted()
+                                                }
+                                            },
+                                        )
+                                    } catch (_: Throwable) {
+                                        onCommitted()
+                                    }
                                 }
                             }
                             if (!hasAsyncWork) {
-                                finishRenderTick()
+                                finishRenderTick(useFullBand = false)
                             } else {
                                 var tries = 0
                                 fun pollAsync() {
                                     if (released.get() || renderProcessDead.get() || tries >= 25) {
-                                        finishRenderTick()
+                                        finishRenderTick(useFullBand = true)
                                         return
                                     }
                                     tries++
                                     wv.evaluateJavascript("window.__piStudioSeekPending === 0 ? '1' : '0'") { doneStr ->
                                         if (doneStr?.contains("1") == true) {
-                                            finishRenderTick()
+                                            finishRenderTick(useFullBand = true)
                                         } else {
                                             postMainDelayed(10L) { pollAsync() }
                                         }
@@ -585,13 +850,15 @@ void main() {
                     } else if (!unchangedRef.get()) {
                         synchronized(frameLock) {
                             if (!frameAvailable.get()) {
-                                frameLock.wait(90)
+                                frameLock.wait(40)
                             }
                         }
+                        frameAvailable.set(false)
                         runCatching {
                             surfaceTexture.updateTexImage()
                             surfaceTexture.getTransformMatrix(stMatrix)
                         }
+                        hasRenderedOverlayFrame = true
                     }
                 }
 
@@ -700,8 +967,70 @@ void main() {
         return OverlayEffect(ImmutableList.of<TextureOverlay>(overlay))
     }
 
-    internal fun shouldUseSoftwareAlphaSurface(transparentBackground: Boolean): Boolean =
-        transparentBackground
+    internal fun isAlphaBufferTransparent(rgbaBytes: ByteArray): Boolean {
+        if (rgbaBytes.size < 4 || rgbaBytes.size % 4 != 0) return false
+        var i = 3
+        while (i < rgbaBytes.size) {
+            if ((rgbaBytes[i].toInt() and 0xFF) > 8) return false
+            i += 4
+        }
+        return true
+    }
+
+    internal data class SeekFrameDirective(
+        val statusCode: Int,
+        val bandTop: Int,
+        val bandBottom: Int,
+    )
+
+    internal fun parseSeekFrameDirective(rawEvalResult: String?, totalHeight: Int): SeekFrameDirective {
+        val cleaned = rawEvalResult?.trim()?.removeSurrounding("\"").orEmpty()
+        if (cleaned.isEmpty()) return SeekFrameDirective(1, 0, totalHeight)
+        if (!cleaned.contains(':')) {
+            val code = cleaned.toIntOrNull() ?: 1
+            return SeekFrameDirective(code, 0, totalHeight)
+        }
+        val parts = cleaned.split(':')
+        val code = parts[0].toIntOrNull() ?: 1
+        val top = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val bottom = parts.getOrNull(2)?.toIntOrNull() ?: totalHeight
+        return SeekFrameDirective(code, top, bottom)
+    }
+
+    internal fun computeDirtyVerticalBand(
+        prevTop: Int,
+        prevBottom: Int,
+        currTop: Int,
+        currBottom: Int,
+        totalHeight: Int,
+    ): IntArray {
+        val h = totalHeight.coerceAtLeast(1)
+        val hasPrev = prevTop >= 0 && prevBottom > prevTop
+        val hasCurr = currTop >= 0 && currBottom > currTop
+        if (!hasPrev && !hasCurr) return intArrayOf(0, 0)
+        val rawTop = when {
+            hasPrev && hasCurr -> min(prevTop, currTop)
+            hasPrev -> prevTop
+            else -> currTop
+        }.coerceIn(0, h - 1)
+        val rawBottom = when {
+            hasPrev && hasCurr -> max(prevBottom, currBottom)
+            hasPrev -> prevBottom
+            else -> currBottom
+        }.coerceIn(rawTop + 1, h)
+        val alignedTop = (rawTop and 1.inv()).coerceIn(0, h - 1)
+        val alignedBottom = ((rawBottom + 1) and 1.inv()).coerceIn(alignedTop + 1, h)
+        return if ((alignedBottom - alignedTop) * 100 >= h * 85) {
+            intArrayOf(0, h)
+        } else {
+            intArrayOf(alignedTop, alignedBottom)
+        }
+    }
+
+    internal fun shouldUseSoftwareAlphaSurface(
+        transparentBackground: Boolean,
+        virtualDisplaySupportsAlpha: Boolean? = cachedVirtualDisplayPreservesAlpha,
+    ): Boolean = transparentBackground && virtualDisplaySupportsAlpha == false
 
     internal fun injectDeterministicClockShim(
         html: String,
@@ -711,6 +1040,7 @@ void main() {
         renderH: Int,
         transparentBg: Boolean,
         disableWillChange: Boolean = transparentBg,
+        reportDirtyBand: Boolean = disableWillChange,
     ): String {
         val sx = renderW.toDouble() / authoredW.coerceAtLeast(1).toDouble()
         val sy = renderH.toDouble() / authoredH.coerceAtLeast(1).toDouble()
@@ -735,6 +1065,7 @@ void main() {
             ""
         }
         val transparentBgFlag = if (transparentBg) "true" else "false"
+        val reportDirtyBandFlag = if (reportDirtyBand) "true" else "false"
         val shim = """
 <style data-pi-studio-shim="1">
 html{margin:0;padding:0;width:${renderW}px;height:${renderH}px;overflow:hidden;$bgCss}
@@ -744,6 +1075,8 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
 <script data-pi-studio-shim="1">
 (function(){
   var __piTransparentBg = $transparentBgFlag;
+  var __piReportDirtyBand = $reportDirtyBandFlag;
+  var __piRenderH = $renderH;
   var __piPaintedOnce = false;
   var __piLastClipSig = null;
   var __piLastVisualSig = null;
@@ -886,23 +1219,85 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
   function drainDomMutations(records){
     if (!records || records.length === 0) return;
     if (__piSilencingMedia) return;
-    __piDomRev += records.length;
+    var effectiveChanges = 0;
     var hasNewMedia = false;
     for (var i = 0; i < records.length; i++) {
-      var added = records[i].addedNodes;
-      if (!added || added.length === 0) continue;
-      for (var j = 0; j < added.length; j++) {
-        var nd = added[j];
-        if (nd && nd.nodeType === 1) {
-          if (nd.tagName === 'VIDEO' || nd.tagName === 'AUDIO' || (nd.querySelector && nd.querySelector('video,audio'))) {
-            hasNewMedia = true;
-            break;
+      var rec = records[i];
+      if (rec.type === 'attributes') {
+        var curVal = (rec.target && rec.target.getAttribute) ? rec.target.getAttribute(rec.attributeName) : null;
+        if (curVal === rec.oldValue) continue;
+        effectiveChanges++;
+      } else if (rec.type === 'characterData') {
+        if (rec.target && rec.target.nodeValue === rec.oldValue) continue;
+        effectiveChanges++;
+      } else {
+        var added = rec.addedNodes;
+        var removed = rec.removedNodes;
+        if ((!added || added.length === 0) && (!removed || removed.length === 0)) continue;
+        effectiveChanges++;
+        if (added && added.length > 0 && !hasNewMedia) {
+          for (var j = 0; j < added.length; j++) {
+            var nd = added[j];
+            if (nd && nd.nodeType === 1) {
+              if (nd.tagName === 'VIDEO' || nd.tagName === 'AUDIO' || (nd.querySelector && nd.querySelector('video,audio'))) {
+                hasNewMedia = true;
+                break;
+              }
+            }
           }
         }
       }
-      if (hasNewMedia) break;
     }
+    if (effectiveChanges > 0) __piDomRev += effectiveChanges;
     if (hasNewMedia) silenceDomMedia();
+  }
+  function computeVisibleVerticalBand(){
+    try {
+      if (document.querySelector('svg filter')) return '0:' + __piRenderH;
+      var els = document.querySelectorAll('body *');
+      var minY = 1e9, maxY = -1e9;
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'META' || tag === 'LINK' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') continue;
+        var cs = window.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        var op = parseFloat(cs.opacity);
+        if (!isNaN(op) && op <= 0.002) continue;
+        if (cs.backdropFilter && cs.backdropFilter !== 'none') return '0:' + __piRenderH;
+        if (cs.filter && cs.filter !== 'none') return '0:' + __piRenderH;
+        var hasPaint = (tag === 'IMG' || tag === 'SVG' || tag === 'CANVAS');
+        if (!hasPaint) {
+          var bg = cs.backgroundColor;
+          if ((bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') || (cs.backgroundImage && cs.backgroundImage !== 'none') || (cs.boxShadow && cs.boxShadow !== 'none') || parseFloat(cs.borderTopWidth) > 0 || parseFloat(cs.borderBottomWidth) > 0 || parseFloat(cs.borderLeftWidth) > 0 || parseFloat(cs.borderRightWidth) > 0) {
+            hasPaint = true;
+          } else {
+            var bef = window.getComputedStyle(el, '::before');
+            var aft = window.getComputedStyle(el, '::after');
+            if ((bef && bef.content && bef.content !== 'none' && bef.content !== 'normal') || (aft && aft.content && aft.content !== 'none' && aft.content !== 'normal')) {
+              hasPaint = true;
+            }
+          }
+          if (!hasPaint) {
+            for (var c = el.firstChild; c; c = c.nextSibling) {
+              if (c.nodeType === 3 && c.nodeValue && c.nodeValue.trim().length > 0) { hasPaint = true; break; }
+            }
+          }
+        }
+        if (!hasPaint) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 && r.height <= 0) continue;
+        if (r.top < minY) minY = r.top;
+        if (r.bottom > maxY) maxY = r.bottom;
+      }
+      if (maxY <= minY) return '-1:-1';
+      var pad = 64;
+      var top = Math.max(0, Math.floor(minY - pad));
+      var bot = Math.min(__piRenderH, Math.ceil(maxY + pad));
+      return top + ':' + bot;
+    } catch(e) {
+      return '0:' + __piRenderH;
+    }
   }
   function computeVisualFrameSig(clipSig){
     try {
@@ -1040,6 +1435,9 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     __piLastClipSig = clipSig;
     __piLastVisualSig = visualSig;
     try { if (document.body) void document.body.offsetHeight; } catch(e){}
+    if (__piReportDirtyBand) {
+      return '1:' + computeVisibleVerticalBand();
+    }
     return '1';
   };
   function transparentizeVideoAncestors(){
@@ -1092,7 +1490,9 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
           childList: true,
           subtree: true,
           attributes: true,
-          characterData: true
+          attributeOldValue: true,
+          characterData: true,
+          characterDataOldValue: true
         });
       }
     } catch(e){}
