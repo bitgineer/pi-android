@@ -62,6 +62,9 @@ class PiEngineService : Service() {
     @Volatile
     private var foregroundStarted: Boolean = false
 
+    @Volatile
+    private var lastForegroundType: Int = 0
+
     private val wakeLockLock = Any()
     private val notifyLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -117,16 +120,18 @@ class PiEngineService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun desiredForegroundType(): Int = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && activeMediaJob != null ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        else -> 0
+    }
+
     private fun startForegroundWithNotification() {
         val active = desiredWorkActive || activeMediaJob != null
         if (active) acquireWakeLock() else releaseWakeLock()
-        val type = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && activeMediaJob != null ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            else -> 0
-        }
+        val type = desiredForegroundType()
         val rendered = renderCurrentState()
         val notification = buildNotification(rendered)
         ServiceCompat.startForeground(
@@ -135,6 +140,7 @@ class PiEngineService : Service() {
             notification,
             type,
         )
+        lastForegroundType = type
         synchronized(notifyLock) {
             lastPostedKey = rendered.key
             lastPostedCategory = rendered.categoryKey()
@@ -378,6 +384,22 @@ class PiEngineService : Service() {
     private fun applyCombinedState(immediate: Boolean = false) {
         val active = desiredWorkActive || activeMediaJob != null
         if (active) acquireWakeLock() else releaseWakeLock()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            foregroundStarted &&
+            desiredForegroundType() != lastForegroundType
+        ) {
+            val promoteOrDemote = {
+                if (foregroundStarted && instance === this) {
+                    runCatching { startForegroundWithNotification() }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                promoteOrDemote()
+            } else {
+                mainHandler.post(promoteOrDemote)
+            }
+            return
+        }
         updateNotification(immediate = immediate)
     }
 

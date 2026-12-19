@@ -114,6 +114,7 @@ object StudioTimelineIr {
         val authoredHeight: Int = 1920,
         val fps: Int = 30,
         val durationMs: Long = 3000L,
+        val hasExplicitDuration: Boolean = true,
         val container: String = "mp4",
         val hasExplicitContainer: Boolean = false,
         val videoMime: String? = null,
@@ -247,11 +248,24 @@ object StudioTimelineIr {
 
         val outObjEarly = overrides?.optJSONObject("output")
         val compRoot = doc.selectFirst("[data-composition-id]") ?: doc.body()
+        val htmlEl = doc.selectFirst("html")
         val compId = compRoot?.attr("data-composition-id")?.ifBlank { "root" } ?: "root"
-        val authoredW = parsePositiveInt(compRoot?.attr("data-width"))
-            ?: parsePositiveInt(optNonNullString(overrides, "width")) ?: 1080
-        val authoredH = parsePositiveInt(compRoot?.attr("data-height"))
-            ?: parsePositiveInt(optNonNullString(overrides, "height")) ?: 1920
+        fun attrAcrossRoots(attrName: String): String? {
+            val direct = compRoot?.attr(attrName)?.trim().orEmpty()
+            if (direct.isNotEmpty()) return direct
+            val bodyVal = doc.body()?.attr(attrName)?.trim().orEmpty()
+            if (bodyVal.isNotEmpty()) return bodyVal
+            return htmlEl?.attr(attrName)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val cssInferredSize = inferCssCanvasSize(doc, compRoot)
+        val authoredW = parsePositiveInt(attrAcrossRoots("data-width"))
+            ?: parsePositiveInt(optNonNullString(overrides, "width"))
+            ?: cssInferredSize?.first
+            ?: 1080
+        val authoredH = parsePositiveInt(attrAcrossRoots("data-height"))
+            ?: parsePositiveInt(optNonNullString(overrides, "height"))
+            ?: cssInferredSize?.second
+            ?: 1920
         val outW = alignEven(
             outObjEarly?.optInt("width", 0)?.takeIf { it > 0 }
                 ?: overrides?.optInt("width", 0)?.takeIf { it > 0 }
@@ -274,24 +288,31 @@ object StudioTimelineIr {
         }
         val fps = (outObjEarly?.optInt("fps", 0)?.takeIf { it > 0 }
             ?: overrides?.optInt("fps", 0)?.takeIf { it > 0 }
-            ?: parsePositiveInt(compRoot?.attr("data-fps"))
+            ?: parsePositiveInt(attrAcrossRoots("data-fps"))
             ?: 30).coerceIn(1, 120)
 
-        var declaredDurMs = parseDurationMs(compRoot?.attr("data-duration")) ?: 0L
+        var declaredDurMs = parseDurationMs(
+            compRoot?.attr("data-duration")?.takeIf { it.isNotBlank() }
+                ?: doc.body()?.attr("data-duration")?.takeIf { it.isNotBlank() }
+                ?: htmlEl?.attr("data-duration")?.takeIf { it.isNotBlank() },
+        ) ?: 0L
 
         // Scene / clip slots
         val sceneSlots = ArrayList<SceneSlotIr>()
         var sceneCursor = 0L
-        for (el in doc.select("[data-scene-id],[data-clip-id],.clip[data-start]")) {
+        for (el in doc.select("[data-scene-id],[data-clip-id],.clip[data-start],[data-start][data-duration],[data-start][data-end]")) {
             if (el == compRoot) continue
             val sid = el.attr("data-scene-id")
                 .ifBlank { el.attr("data-clip-id") }
                 .ifBlank { el.id() }
                 .ifBlank { "scene_${sceneSlots.size}" }
             val startMs = parseDurationMs(el.attr("data-start")) ?: sceneCursor
-            val durMs = parseDurationMs(el.attr("data-duration")) ?: 3000L
+            val explicitEndMs = parseDurationMs(el.attr("data-end"))
+            val durMs = parseDurationMs(el.attr("data-duration"))
+                ?: explicitEndMs?.let { (it - startMs).coerceAtLeast(1L) }
+                ?: 3000L
             sceneSlots.add(SceneSlotIr(sid, startMs, durMs))
-            sceneCursor = max(sceneCursor, startMs + durMs)
+            sceneCursor = max(sceneCursor, explicitEndMs ?: (startMs + durMs))
         }
 
         // Extract <video> elements for Media3 hardware decode (supports parent .clip timing inheritance)
@@ -505,8 +526,9 @@ object StudioTimelineIr {
         val outObj = overrides?.optJSONObject("output")
         val explicitOverrideDurMs = (optPositiveLong(outObj, "durationMs")
             ?: optPositiveLong(overrides, "durationMs"))
-        val finalDurationMs = explicitOverrideDurMs
-            ?: max(declaredDurMs, sceneCursor).let { if (it <= 0L) 5000L else it }
+        val computedDurMs = explicitOverrideDurMs ?: max(declaredDurMs, sceneCursor)
+        val hasExplicitDuration = computedDurMs > 0L
+        val finalDurationMs = if (computedDurMs > 0L) computedDurMs else 5000L
 
         val rawContainer = optNonNullString(outObj, "container") ?: optNonNullString(overrides, "container")
         val container = rawContainer.orEmpty().ifBlank { "mp4" }.lowercase(Locale.US)
@@ -531,6 +553,7 @@ object StudioTimelineIr {
             authoredHeight = authoredH,
             fps = fps,
             durationMs = finalDurationMs,
+            hasExplicitDuration = hasExplicitDuration,
             container = container,
             hasExplicitContainer = !rawContainer.isNullOrBlank(),
             videoMime = normVideoMime,
@@ -960,12 +983,55 @@ object StudioTimelineIr {
         return doc.outerHtml()
     }
 
+    private fun inferCssCanvasSize(doc: Document, compRoot: Element?): Pair<Int, Int>? {
+        fun extractPxPair(css: String): Pair<Int, Int>? {
+            if (css.isBlank()) return null
+            val wMatch = Regex("""(?:^|[;{\s])width\s*:\s*(\d{3,4}(?:\.\d+)?)px\b""", RegexOption.IGNORE_CASE).find(css)
+            val hMatch = Regex("""(?:^|[;{\s])height\s*:\s*(\d{3,4}(?:\.\d+)?)px\b""", RegexOption.IGNORE_CASE).find(css)
+            val w = wMatch?.groupValues?.get(1)?.toDoubleOrNull()?.roundToInt() ?: return null
+            val h = hMatch?.groupValues?.get(1)?.toDoubleOrNull()?.roundToInt() ?: return null
+            return if (w in 128..4096 && h in 128..4096) w to h else null
+        }
+        extractPxPair(compRoot?.attr("style").orEmpty())?.let { return it }
+        extractPxPair(doc.body()?.attr("style").orEmpty())?.let { return it }
+        val styles = doc.select("style:not([data-pi-vars=1])").joinToString("\n") { it.data() }
+        if (styles.isNotBlank()) {
+            val blockRe = Regex(
+                """(?:^|[}\s])(html|body|#root|#stage|\.stage|#composition|\[data-composition-id[^\]]*\])[^{]*\{([^}]*)\}""",
+                RegexOption.IGNORE_CASE,
+            )
+            for (m in blockRe.findAll(styles)) {
+                extractPxPair(m.groupValues[2])?.let { return it }
+            }
+        }
+        return null
+    }
+
     internal fun parseDurationMs(raw: String?): Long? {
         val s = raw?.trim()?.lowercase(Locale.US) ?: return null
         if (s.isEmpty()) return null
+        if (s.contains(':')) {
+            val parts = s.split(':')
+            if (parts.size == 2) {
+                val mins = parts[0].trim().toDoubleOrNull()
+                val secs = parts[1].trim().toDoubleOrNull()
+                if (mins != null && secs != null && mins.isFinite() && secs.isFinite() && mins >= 0.0 && secs >= 0.0) {
+                    return ((mins * 60.0 + secs) * 1000.0).roundToLong()
+                }
+            } else if (parts.size == 3) {
+                val hrs = parts[0].trim().toDoubleOrNull()
+                val mins = parts[1].trim().toDoubleOrNull()
+                val secs = parts[2].trim().toDoubleOrNull()
+                if (hrs != null && mins != null && secs != null && hrs >= 0.0 && mins >= 0.0 && secs >= 0.0) {
+                    return ((hrs * 3600.0 + mins * 60.0 + secs) * 1000.0).roundToLong()
+                }
+            }
+            return null
+        }
         return when {
             s.endsWith("ms") -> s.removeSuffix("ms").trim().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.roundToLong()
             s.endsWith("s") -> s.removeSuffix("s").trim().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 1000.0).roundToLong() }
+            s.endsWith("m") -> s.removeSuffix("m").trim().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 60_000.0).roundToLong() }
             else -> s.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 1000.0).roundToLong() }
         }
     }

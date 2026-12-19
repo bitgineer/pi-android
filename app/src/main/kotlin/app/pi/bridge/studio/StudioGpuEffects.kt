@@ -358,6 +358,7 @@ void main() {
                         false
                     } finally {
                         runCatching { probeProgram?.delete() }
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
                         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0])
                         GLES20.glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3])
                         if (prevBlend) GLES20.glEnable(GLES20.GL_BLEND) else GLES20.glDisable(GLES20.GL_BLEND)
@@ -485,7 +486,9 @@ void main() {
                                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                                     if (probePhase.get()) return
                                     val tv = view ?: return
-                                    postMainDelayed(1200L) { waitAssetsReady(tv) }
+                                    // Safety fallback ONLY if an external subresource stalls onPageFinished;
+                                    // 5s avoids racing ahead of stylesheet / @font-face parsing.
+                                    postMainDelayed(5000L) { waitAssetsReady(tv) }
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -892,6 +895,7 @@ void main() {
                         }
                     }
                     val jsCompleted = jsLatch.await(6000, TimeUnit.MILLISECONDS)
+                    if (released.get()) return
                     frameError.get()?.let { err ->
                         throw VideoFrameProcessingException("WebView frame seek failed at ${targetMs}ms: ${err.message}", err)
                     }
@@ -1211,16 +1215,40 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
   })();
   window.__piStudioWaitReady = function(){
     if (window.__piStudioAssetsReady) return;
+    function bounded(p, ms){
+      return Promise.race([
+        Promise.resolve(p).catch(function(){}),
+        new Promise(function(resolve){ setTimeout(resolve, ms); })
+      ]);
+    }
     var tasks = [];
     try {
-      if (document.fonts && document.fonts.ready) tasks.push(document.fonts.ready);
+      if (document.fonts) {
+        // CSS @font-face is lazy: fonts used only by timed/hidden clips or non-default weights stay
+        // 'unloaded' at t=0, causing document.fonts.ready to resolve early while font-display:block
+        // paints blank text for the first 0.5s on cold start. Eagerly load every declared FontFace!
+        var fontLoads = [];
+        if (typeof document.fonts.forEach === 'function') {
+          document.fonts.forEach(function(face){
+            try {
+              if (face && face.status !== 'loaded' && typeof face.load === 'function') {
+                fontLoads.push(bounded(face.load(), 6000));
+              }
+            } catch(e){}
+          });
+        }
+        var fontsSettled = Promise.all(fontLoads).then(function(){
+          return document.fonts.ready ? bounded(document.fonts.ready, 6000) : undefined;
+        });
+        tasks.push(fontsSettled);
+      }
     } catch(e){}
     try {
       var imgs = document.querySelectorAll('img');
       for (var i = 0; i < imgs.length; i++) {
         var im = imgs[i];
         if (!im.complete && typeof im.decode === 'function') {
-          tasks.push(im.decode().catch(function(){}));
+          tasks.push(bounded(im.decode(), 6000));
         }
       }
     } catch(e){}
@@ -1229,7 +1257,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
         var bkeys = Object.keys(window.__hf.buildReady);
         for (var j = 0; j < bkeys.length; j++) {
           var bp = window.__hf.buildReady[bkeys[j]];
-          if (bp && typeof bp.then === 'function') tasks.push(bp.catch(function(){}));
+          if (bp && typeof bp.then === 'function') tasks.push(bounded(bp, 8000));
         }
       }
     } catch(e){}
@@ -1237,7 +1265,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       var fsrcs = window.__piGetFrameSources ? window.__piGetFrameSources() : [];
       for (var fi = 0; fi < fsrcs.length; fi++) {
         if (fsrcs[fi] && fsrcs[fi].ready && typeof fsrcs[fi].ready.then === 'function') {
-          tasks.push(fsrcs[fi].ready.catch(function(){}));
+          tasks.push(bounded(fsrcs[fi].ready, 8000));
         }
       }
     } catch(e){}
@@ -1522,6 +1550,11 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     try { if (window.__hyperframes && typeof window.__hyperframes.seek === 'function') window.__hyperframes.seek(ms); } catch(e){}
     try { if (typeof window.__hyperframesSeek === 'function') window.__hyperframesSeek(ms); } catch(e){}
     try { if (typeof window.seekTo === 'function') window.seekTo(sec); } catch(e){}
+    try {
+      if (document.fonts && document.fonts.status === 'loading' && document.fonts.ready) {
+        pendingPromises.push(document.fonts.ready);
+      }
+    } catch(e){}
     if (pendingPromises.length > 0) {
       __piPaintedOnce = true;
       __piLastClipSig = clipSig;

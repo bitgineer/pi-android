@@ -1709,5 +1709,60 @@ class StudioV4EngineTest {
         assertTrue(shimmed.contains("window.__hfTypegpuTime = sec"))
         assertTrue(shimmed.contains("window.__hfVariables || window.__hyperframesVars"))
         assertTrue(shimmed.contains("window.__renderReady = true"))
+        assertTrue(shimmed.contains("document.fonts.forEach"))
+        assertTrue(shimmed.contains("face.load()"))
+        assertTrue(shimmed.contains("document.fonts.status === 'loading'"))
+    }
+
+    @Test
+    fun `studio still honors exact timeMs without clamping to 5000ms fallback and infers landscape CSS canvas dimensions`() {
+        val htmlNoDuration = """
+            <!doctype html>
+            <html>
+            <head><style>body { width: 1920px; height: 1080px; margin: 0; }</style></head>
+            <body><div id="stage"><h1>1932 / THE EMU WAR</h1></div></body>
+            </html>
+        """.trimIndent()
+        val irNoDur = StudioTimelineIr.compileHyperFramesHtml(htmlNoDuration)
+        assertEquals(1920, irNoDur.width)
+        assertEquals(1080, irNoDur.height)
+        assertFalse("Omitted data-duration must set hasExplicitDuration=false", irNoDur.hasExplicitDuration)
+
+        val (t8, w8) = PiStudioEngine.resolveStillTimeMs(8000L, irNoDur)
+        val (t22, w22) = PiStudioEngine.resolveStillTimeMs(22_000L, irNoDur)
+        val (t30, w30) = PiStudioEngine.resolveStillTimeMs(30_000L, irNoDur)
+        assertEquals(8000L, t8)
+        assertEquals(22_000L, t22)
+        assertEquals(30_000L, t30)
+        assertNull(w8)
+        assertNull(w22)
+        assertNull(w30)
+
+        // Even if a pure-HTML page declared a shorter data-duration, explicit still timeMs is honored with a warning
+        val htmlShort = """
+            <!doctype html>
+            <html data-width="1920" data-height="1080" data-duration="0:05">
+            <body><div>short</div></body>
+            </html>
+        """.trimIndent()
+        val irShort = StudioTimelineIr.compileHyperFramesHtml(htmlShort)
+        assertEquals(1920, irShort.width)
+        assertEquals(1080, irShort.height)
+        assertEquals(5000L, irShort.durationMs)
+        assertTrue(irShort.hasExplicitDuration)
+        val (tHtmlBeyond, warnBeyond) = PiStudioEngine.resolveStillTimeMs(22_000L, irShort)
+        assertEquals(22_000L, tHtmlBeyond)
+        assertNotNull(warnBeyond)
+
+        // Video timeline with explicit duration still clamps cleanly to EOF so video decode never fails
+        val videoIr = StudioTimelineIr.TimelineIr(
+            durationMs = 10_000L,
+            hasExplicitDuration = true,
+            videoClips = listOf(StudioTimelineIr.VideoClipIr("v0", "clip.mp4", durationMs = 10_000L)),
+        )
+        val (tVid, warnVid) = PiStudioEngine.resolveStillTimeMs(15_000L, videoIr)
+        assertEquals(10_000L, tVid)
+        assertNotNull(warnVid)
     }
 }
+

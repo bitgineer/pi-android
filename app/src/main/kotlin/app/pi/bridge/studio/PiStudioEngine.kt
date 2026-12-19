@@ -261,11 +261,11 @@ object PiStudioEngine {
             }
             val finalDur = when {
                 hasExplicitTopDur -> scaledIr.durationMs
-                scaledIr.sourceKind == "hyperframes_html" -> max(scaledIr.durationMs, cursor).coerceAtLeast(100L)
+                scaledIr.sourceKind == "hyperframes_html" && scaledIr.hasExplicitDuration -> max(scaledIr.durationMs, cursor).coerceAtLeast(100L)
                 else -> cursor.coerceAtLeast(100L)
             }
-            scaledIr.copy(videoClips = updatedClips, durationMs = finalDur)
-        } else if (scaledIr.audioTracks.isNotEmpty() && !hasExplicitTopDur && scaledIr.sourceKind == "timeline") {
+            scaledIr.copy(videoClips = updatedClips, durationMs = finalDur, hasExplicitDuration = true)
+        } else if (scaledIr.audioTracks.isNotEmpty() && !hasExplicitTopDur && (scaledIr.sourceKind == "timeline" || !scaledIr.hasExplicitDuration)) {
             var maxAudioEnd = 0L
             val updatedAudio = ArrayList<StudioTimelineIr.AudioTrackIr>(scaledIr.audioTracks.size)
             for (track in scaledIr.audioTracks) {
@@ -280,7 +280,11 @@ object PiStudioEngine {
                 updatedAudio.add(track.copy(durationMs = effectiveDur))
             }
             val finalDur = if (maxAudioEnd > 0L) maxAudioEnd else scaledIr.durationMs
-            scaledIr.copy(audioTracks = updatedAudio, durationMs = finalDur)
+            scaledIr.copy(
+                audioTracks = updatedAudio,
+                durationMs = finalDur,
+                hasExplicitDuration = scaledIr.hasExplicitDuration || maxAudioEnd > 0L,
+            )
         } else {
             scaledIr
         }
@@ -724,10 +728,34 @@ object PiStudioEngine {
         out
     }.getOrDefault(emptyList())
 
+    internal fun resolveStillTimeMs(
+        requestedTimeMs: Long,
+        ir: StudioTimelineIr.TimelineIr,
+    ): Pair<Long, String?> {
+        val safeReq = requestedTimeMs.coerceAtLeast(0L)
+        if (ir.videoClips.isNotEmpty() && ir.hasExplicitDuration && ir.durationMs > 0L) {
+            val clamped = safeReq.coerceIn(0L, ir.durationMs)
+            val warn = if (safeReq > ir.durationMs) {
+                "请求的 timeMs (${safeReq}ms) 超出视频时长 (${ir.durationMs}ms)，已钳制到末尾帧。"
+            } else {
+                null
+            }
+            return clamped to warn
+        }
+        // Pure HTML / JS / GSAP compositions (or any composition without declared data-duration):
+        // ALWAYS honor the exact requested timestamp instead of silently clamping to a 5000ms fallback!
+        val warn = if (ir.hasExplicitDuration && ir.durationMs > 0L && safeReq > ir.durationMs) {
+            "请求的 timeMs (${safeReq}ms) 超出声明时长 (${ir.durationMs}ms)，已按请求时间点抓帧。"
+        } else {
+            null
+        }
+        return safeReq to warn
+    }
+
     fun still(context: Context, spec: JSONObject): JSONObject {
         val compiled = compileAndPlan(context, spec, previewMode = false)
         val ir = compiled.ir
-        val timeMs = spec.optLong("timeMs", 0L).coerceIn(0L, max(0L, ir.durationMs))
+        val (timeMs, stillTimeWarning) = resolveStillTimeMs(spec.optLong("timeMs", 0L), ir)
         val format = spec.optString("format", "png").trim().lowercase(Locale.US)
         val ext = when (format) {
             "jpg", "jpeg" -> "jpg"
@@ -779,7 +807,7 @@ object PiStudioEngine {
             .put("height", ir.height)
             .put("timeMs", timeMs)
             .put("format", ext)
-        attachWarnings(result, ir, compiled.plan, emptyList())
+        attachWarnings(result, ir, compiled.plan, listOfNotNull(stillTimeWarning))
         return result
     }
 
@@ -1267,7 +1295,7 @@ object PiStudioEngine {
                             }
                             fun pollAssets() {
                                 if (disposed.get()) return
-                                if (assetTries >= 35) {
+                                if (assetTries >= 150) {
                                     seekAndGrab()
                                     return
                                 }
@@ -1300,8 +1328,9 @@ object PiStudioEngine {
                         }
 
                         override fun onPageCommitVisible(view: WebView?, url: String?) {
-                            // Safety fallback if an external subresource stalls onPageFinished
-                            postMainDelayed(900L) { triggerCapture() }
+                            // Safety fallback ONLY if an external subresource stalls onPageFinished;
+                            // 4.5s avoids cutting off local stylesheet / @font-face loading on cold start.
+                            postMainDelayed(4500L) { triggerCapture() }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
