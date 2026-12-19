@@ -91,7 +91,9 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import app.pi.bridge.AppFileExport
 import app.pi.bridge.MediaLibraryEngine
 import app.pi.bridge.media.MediaAnalyzerEngine
@@ -270,7 +272,24 @@ internal fun PiInlineMediaCard(
                 val bmp = if (!isAudio) {
                     runCatching {
                         val sampleUs = if (dur > 400L) minOf((dur * 1000L) / 4L, 600_000L) else 0L
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            val params = MediaMetadataRetriever.BitmapParams().apply {
+                                preferredConfig = Bitmap.Config.ARGB_8888
+                            }
+                            retriever.getScaledFrameAtTime(
+                                sampleUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                720,
+                                480,
+                                params,
+                            ) ?: retriever.getScaledFrameAtTime(
+                                0L,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                720,
+                                480,
+                                params,
+                            )
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                             retriever.getScaledFrameAtTime(
                                 sampleUs,
                                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
@@ -734,7 +753,9 @@ internal fun PiMediaPlayerSurface(
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(if (isAudioOnly) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
-            ExoPlayer.Builder(context.applicationContext)
+            val renderersFactory = DefaultRenderersFactory(context.applicationContext)
+                .setEnableDecoderFallback(true)
+            ExoPlayer.Builder(context.applicationContext, renderersFactory)
                 .setAudioAttributes(audioAttrs, true)
                 .setHandleAudioBecomingNoisy(true)
                 .build()
@@ -917,6 +938,7 @@ internal fun PiMediaPlayerSurface(
             if (activePlayer.isPlaying) {
                 activePlayer.pause()
             } else {
+                (activePlayer as? ExoPlayer)?.setSeekParameters(SeekParameters.DEFAULT)
                 if (activePlayer.playbackState == Player.STATE_ENDED) activePlayer.seekTo(0L)
                 activePlayer.play()
             }
@@ -929,6 +951,7 @@ internal fun PiMediaPlayerSurface(
         val activePlayer = player ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         runCatching {
+            (activePlayer as? ExoPlayer)?.setSeekParameters(SeekParameters.DEFAULT)
             val dur = activePlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
             val target = (activePlayer.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
             activePlayer.seekTo(target)
@@ -942,6 +965,7 @@ internal fun PiMediaPlayerSurface(
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         runCatching {
             if (activePlayer.isPlaying) activePlayer.pause()
+            (activePlayer as? ExoPlayer)?.setSeekParameters(SeekParameters.EXACT)
             val dur = activePlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
             val target = (activePlayer.currentPosition + direction * frameStepMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
             activePlayer.seekTo(target)
@@ -1250,7 +1274,10 @@ internal fun PiMediaPlayerSurface(
                     },
                     onValueChangeFinished = {
                         val target = (scrubFraction * safeDur).toLong().coerceIn(0L, safeDur)
-                        runCatching { player?.seekTo(target) }
+                        runCatching {
+                            (player as? ExoPlayer)?.setSeekParameters(SeekParameters.DEFAULT)
+                            player?.seekTo(target)
+                        }
                         positionMs = target
                         isScrubbing = false
                     },

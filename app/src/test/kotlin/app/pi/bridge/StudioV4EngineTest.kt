@@ -7,6 +7,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.transformer.Composition
 import app.pi.bridge.media.AudioDspMath
 import app.pi.bridge.media.MediaAnalyzerEngine
 import app.pi.bridge.media.PiMuxerFactory
@@ -997,7 +998,7 @@ class StudioV4EngineTest {
             </head>
             <body>
               <div id="root" data-composition-id="demo" data-width="1080" data-height="1920" data-duration="5s">
-                <video id="v1" src="/w/a.mp4" data-start="0s" data-media-start="1.5s" data-duration="4s" data-volume="80" style="transform:scale(1.1);"></video>
+                <video id="v1" src="/w/a.mp4" data-start="0s" data-media-start="1.5s" data-duration="4s" data-volume="80" style="transform:scale(1.1);clip-path:circle(40%);"></video>
                 <audio id="bgm" src="/w/bgm.mp3" data-start="0s" data-media-start="2s" data-volume="loud"></audio>
                 <div class="title">Hello</div>
               </div>
@@ -1178,6 +1179,7 @@ class StudioV4EngineTest {
         try {
             val paths = app.pi.runtime.termux.TermuxPaths(filesDir = File(dir, "files"), cacheDir = File(dir, "cache"))
             paths.prepareSkeleton()
+            paths.bin.mkdirs()
             File(paths.bin, "bash").apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
             File(paths.bin, "sh").apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
             paths.nodeBinary.apply { writeText("#!/bin/sh\n"); setExecutable(true, false) }
@@ -1301,4 +1303,355 @@ class StudioV4EngineTest {
         }
         assertTrue("Downsampled timeline must preserve bucket peak maxima", sawPeak)
     }
+
+    @Test
+    fun `stripManagedMediaSrcForOverlay removes duplicate video and audio decoding while preserving DOM layout`() {
+        val raw = """
+            <html><body>
+              <div id="root" data-composition-id="demo" data-width="1080" data-height="1920" data-duration="5s">
+                <video id="v1" class="hero" src="/sdcard/clip.mp4" poster="thumb.jpg" autoplay style="width:100%"><source src="fallback.mp4" type="video/mp4"></video>
+                <audio id="bgm" src="/sdcard/bgm.mp3" autoplay loop><source src="bgm.ogg"></audio>
+                <div class="caption">Title</div>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(raw, stripVideo = true, stripAudio = true)
+        val doc = org.jsoup.Jsoup.parse(stripped)
+        val videoEl = doc.selectFirst("video#v1")
+        assertNotNull("Video DOM node must remain in overlay HTML", videoEl)
+        assertFalse("Overlay <video> must not retain src attribute", videoEl!!.hasAttr("src"))
+        assertFalse("Overlay <video> must not retain poster attribute", videoEl.hasAttr("poster"))
+        assertFalse("Overlay <video> must not retain autoplay attribute", videoEl.hasAttr("autoplay"))
+        assertTrue("Overlay <video> must not retain <source> children", videoEl.select("source").isEmpty())
+        assertEquals("/sdcard/clip.mp4", videoEl.attr("data-pi-original-src"))
+        assertEquals("none", videoEl.attr("preload"))
+        assertTrue("Video class preserved", videoEl.hasClass("hero"))
+        assertTrue("Video inline style preserved", videoEl.attr("style").contains("width:100%"))
+
+        val audioEl = doc.selectFirst("audio#bgm")
+        assertNotNull("Audio DOM node must remain in overlay HTML", audioEl)
+        assertFalse("Overlay <audio> must not retain src attribute", audioEl!!.hasAttr("src"))
+        assertFalse("Overlay <audio> must not retain autoplay attribute", audioEl.hasAttr("autoplay"))
+        assertTrue("Overlay <audio> must not retain <source> children", audioEl.select("source").isEmpty())
+        assertEquals("/sdcard/bgm.mp3", audioEl.attr("data-pi-original-src"))
+        assertEquals("none", audioEl.attr("preload"))
+        assertEquals("Title", doc.selectFirst(".caption")?.text())
+    }
+
+    @Test
+    fun `formatRenderError unwraps root cause and selectActiveClipsAtTime picks active and boundary clips`() {
+        val root = IllegalStateException("Muxer timed out waiting for video sample")
+        val wrapped = RuntimeException("Muxer error", root)
+        val formatted = PiStudioEngine.formatRenderError(wrapped)
+        assertTrue("Expected top message in '$formatted'", formatted.contains("Muxer error"))
+        assertTrue("Expected root cause in '$formatted'", formatted.contains("IllegalStateException"))
+        assertTrue("Expected root detail in '$formatted'", formatted.contains("timed out waiting for video sample"))
+
+        val clips = listOf(
+            StudioTimelineIr.VideoClipIr(id = "c1", src = "a.mp4", timelineStartMs = 0L, durationMs = 2_000L, zIndex = 0),
+            StudioTimelineIr.VideoClipIr(id = "c2", src = "b.mp4", timelineStartMs = 2_000L, durationMs = 3_000L, zIndex = 0),
+            StudioTimelineIr.VideoClipIr(id = "pip", src = "pip.mp4", timelineStartMs = 1_000L, durationMs = 2_000L, zIndex = 2),
+        )
+        assertEquals(listOf("c1"), PiStudioEngine.selectActiveClipsAtTime(clips, 500L, 5_000L).map { it.id })
+        assertEquals(listOf("c1", "pip"), PiStudioEngine.selectActiveClipsAtTime(clips, 1_500L, 5_000L).map { it.id })
+        assertEquals(listOf("c2", "pip"), PiStudioEngine.selectActiveClipsAtTime(clips, 2_500L, 5_000L).map { it.id })
+        // Boundary timestamp at exact totalDurationMs shows tail clip
+        assertEquals(listOf("c2"), PiStudioEngine.selectActiveClipsAtTime(clips, 5_000L, 5_000L).map { it.id })
+    }
+
+    @Test
+    fun `effectiveClipDurationMs uses probed duration when durationMs omitted and recommendParallelWorkers stays 1`() {
+        val probe12s = probe1080p(durationMs = 12_000L)
+        // Explicit durationMs wins
+        val explicitClip = StudioTimelineIr.VideoClipIr(id = "c1", src = "a.mp4", durationMs = 4_500L)
+        assertEquals(4_500L, PiStudioEngine.effectiveClipDurationMs(explicitClip, probe12s))
+        // outMs - inMs adjusted by speed
+        val trimmedClip = StudioTimelineIr.VideoClipIr(id = "c2", src = "a.mp4", inMs = 2_000L, outMs = 10_000L, speed = 2.0f)
+        assertEquals(4_000L, PiStudioEngine.effectiveClipDurationMs(trimmedClip, probe12s))
+        // Probed duration used when durationMs & outMs are omitted (never truncated to 3000ms)
+        val probedClip = StudioTimelineIr.VideoClipIr(id = "c3", src = "a.mp4", inMs = 2_000L, speed = 1.0f)
+        assertEquals(10_000L, PiStudioEngine.effectiveClipDurationMs(probedClip, probe12s))
+        // Fallback 3000ms only when no explicit duration, no outMs, and no valid probe
+        val unprobedClip = StudioTimelineIr.VideoClipIr(id = "c4", src = "a.mp4")
+        assertEquals(3_000L, PiStudioEngine.effectiveClipDurationMs(unprobedClip, null))
+
+        // Always single safe hardware worker (no fragile multi-WebView parallel split)
+        assertEquals(
+            1,
+            StudioSmartPlanner.recommendParallelWorkers(
+                videoMime = MimeTypes.VIDEO_H264,
+                width = 1080,
+                height = 1920,
+                durationMs = 60_000L,
+                tier = StudioTimelineIr.RenderTier.TIER_2_HYPERFRAMES_OES,
+            ),
+        )
+    }
+
+    @Test
+    fun `assignVideoOverlayLanes keeps sequential clips in one lane and separates overlapping PiP by zIndex`() {
+        val sequential = listOf(
+            StudioTimelineIr.VideoClipIr(id = "a", src = "a.mp4", timelineStartMs = 0L, durationMs = 2000L, zIndex = 0),
+            StudioTimelineIr.VideoClipIr(id = "b", src = "b.mp4", timelineStartMs = 2000L, durationMs = 2000L, zIndex = 0),
+        )
+        val seqLanes = PiStudioEngine.assignVideoOverlayLanes(sequential, emptyList())
+        assertEquals(1, seqLanes.size)
+        assertEquals(listOf("a", "b"), seqLanes[0].map { it.clip.id })
+
+        val pip = listOf(
+            StudioTimelineIr.VideoClipIr(id = "top", src = "top.mp4", timelineStartMs = 500L, durationMs = 2000L, zIndex = 3),
+            StudioTimelineIr.VideoClipIr(id = "base", src = "base.mp4", timelineStartMs = 0L, durationMs = 4000L, zIndex = 0),
+            StudioTimelineIr.VideoClipIr(id = "mid", src = "mid.mp4", timelineStartMs = 1000L, durationMs = 1500L, zIndex = 1),
+        )
+        val pipLanes = PiStudioEngine.assignVideoOverlayLanes(pip, emptyList())
+        assertEquals(3, pipLanes.size)
+        assertEquals("base", pipLanes[0][0].clip.id)
+        assertEquals("mid", pipLanes[1][0].clip.id)
+        assertEquals("top", pipLanes[2][0].clip.id)
+    }
+
+    @Test
+    fun `computeOverlayNdcGeometry and rectToMedia3OverlaySettings map normalized rects to OpenGL NDC without double-scaling`() {
+        val full = PiStudioEngine.computeOverlayNdcGeometry(null, alpha = 1f)
+        assertEquals(0f, full.ndcX, 1e-4f)
+        assertEquals(0f, full.ndcY, 1e-4f)
+        assertEquals(1f, full.scaleX, 1e-4f)
+        assertEquals(1f, full.scaleY, 1e-4f)
+        assertEquals(1f, full.alpha, 1e-4f)
+        assertEquals(1f, PiStudioEngine.rectToMedia3OverlaySettings(null, alpha = 1f).alphaScale, 1e-4f)
+
+        // Top-left quarter: x=0..0.5 (cx=0.25 -> ndcX=-0.5), y=0..0.5 (cy=0.25 -> ndcY=+0.5)
+        val topLeftRect = StudioTimelineIr.NormalizedRect(x = 0f, y = 0f, w = 0.5f, h = 0.5f)
+        val topLeft = PiStudioEngine.computeOverlayNdcGeometry(topLeftRect, alpha = 0.75f, scaleToRect = false)
+        assertEquals(-0.5f, topLeft.ndcX, 1e-4f)
+        assertEquals(0.5f, topLeft.ndcY, 1e-4f)
+        assertEquals(1f, topLeft.scaleX, 1e-4f)
+        assertEquals(1f, topLeft.scaleY, 1e-4f)
+        assertEquals(0.75f, topLeft.alpha, 1e-4f)
+        assertEquals(0.75f, PiStudioEngine.rectToMedia3OverlaySettings(topLeftRect, alpha = 0.75f).alphaScale, 1e-4f)
+
+        // Bottom-right quarter with explicit scaleToRect=true
+        val bottomRightRect = StudioTimelineIr.NormalizedRect(x = 0.5f, y = 0.5f, w = 0.5f, h = 0.5f)
+        val bottomRight = PiStudioEngine.computeOverlayNdcGeometry(bottomRightRect, alpha = 1.5f, scaleToRect = true)
+        assertEquals(0.5f, bottomRight.ndcX, 1e-4f)
+        assertEquals(-0.5f, bottomRight.ndcY, 1e-4f)
+        assertEquals(0.5f, bottomRight.scaleX, 1e-4f)
+        assertEquals(0.5f, bottomRight.scaleY, 1e-4f)
+        assertEquals(1f, bottomRight.alpha, 1e-4f)
+        assertEquals(1f, PiStudioEngine.rectToMedia3OverlaySettings(bottomRightRect, alpha = 1.5f, scaleToRect = true).alphaScale, 1e-4f)
+    }
+
+    @Test
+    fun `resolveCompositionHdrMode preserves pure HDR and tone-maps mixed HDR plus SDR or HTML`() {
+        val baseIr = StudioTimelineIr.TimelineIr(
+            compositionId = "hdr-test",
+            width = 1920,
+            height = 1080,
+            fps = 30,
+            durationMs = 5000L,
+            videoClips = listOf(StudioTimelineIr.VideoClipIr(id = "v1", src = "hdr.mp4", durationMs = 5000L)),
+            hasHtmlGraphics = false,
+        )
+        val sdrProbe = probe1080p(colorTransfer = C.COLOR_TRANSFER_SDR)
+        val hlgProbe = probe1080p(colorTransfer = C.COLOR_TRANSFER_HLG)
+        val pqProbe = probe1080p(colorTransfer = C.COLOR_TRANSFER_ST2084)
+
+        // Pure SDR -> KEEP_HDR (no tone-map overhead)
+        assertEquals(
+            Composition.HDR_MODE_KEEP_HDR,
+            PiStudioEngine.resolveCompositionHdrMode(baseIr, listOf(sdrProbe), hasMultiLaneOverlay = false),
+        )
+        // Pure HLG HDR video -> KEEP_HDR (preserves 10-bit HDR end-to-end)
+        assertEquals(
+            Composition.HDR_MODE_KEEP_HDR,
+            PiStudioEngine.resolveCompositionHdrMode(baseIr, listOf(hlgProbe), hasMultiLaneOverlay = false),
+        )
+        // HDR + HTML overlay -> OpenGL tone-map to SDR
+        assertEquals(
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            PiStudioEngine.resolveCompositionHdrMode(baseIr.copy(hasHtmlGraphics = true), listOf(hlgProbe), hasMultiLaneOverlay = false),
+        )
+        // HDR + multi-lane PiP compositor -> OpenGL tone-map to SDR (required by DefaultVideoCompositor)
+        assertEquals(
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            PiStudioEngine.resolveCompositionHdrMode(baseIr, listOf(pqProbe), hasMultiLaneOverlay = true),
+        )
+        // Mixed HDR + SDR clip -> OpenGL tone-map to SDR
+        assertEquals(
+            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
+            PiStudioEngine.resolveCompositionHdrMode(baseIr, listOf(hlgProbe, sdrProbe), hasMultiLaneOverlay = false),
+        )
+    }
+
+    @Test
+    fun `computeStaticFadeAlpha and computeHsvHistogramRgba match exact math contracts`() {
+        assertEquals(0f, StudioGpuEffects.computeStaticFadeAlpha(0L, 4000L, 1000L, 1000L), 1e-4f)
+        assertEquals(0.5f, StudioGpuEffects.computeStaticFadeAlpha(500L, 4000L, 1000L, 1000L), 1e-4f)
+        assertEquals(1f, StudioGpuEffects.computeStaticFadeAlpha(2000L, 4000L, 1000L, 1000L), 1e-4f)
+        assertEquals(0.5f, StudioGpuEffects.computeStaticFadeAlpha(3500L, 4000L, 1000L, 1000L), 1e-4f)
+        assertEquals(0f, StudioGpuEffects.computeStaticFadeAlpha(4000L, 4000L, 1000L, 1000L), 1e-4f)
+
+        // Verify zero-copy RGBA ByteBuffer histogram matches ARGB IntArray histogram bit-for-bit
+        val argb = intArrayOf(
+            0xFFFF0000.toInt(), // red
+            0xFF00FF00.toInt(), // green
+            0xFF0000FF.toInt(), // blue
+            0xFFFFFFFF.toInt(), // white
+            0xFF102030.toInt(), // dark blue-gray
+        )
+        val rgbaBuf = ByteBuffer.allocateDirect(argb.size * 4)
+        for (px in argb) {
+            rgbaBuf.put(((px ushr 16) and 0xFF).toByte())
+            rgbaBuf.put(((px ushr 8) and 0xFF).toByte())
+            rgbaBuf.put((px and 0xFF).toByte())
+            rgbaBuf.put(((px ushr 24) and 0xFF).toByte())
+        }
+        rgbaBuf.rewind()
+        val (hArgb, lArgb) = AudioDspMath.computeHsvHistogram(argb)
+        val (hRgba, lRgba) = AudioDspMath.computeHsvHistogramRgba(rgbaBuf, argb.size)
+        assertEquals(lArgb, lRgba, 1e-9)
+        for (i in hArgb.indices) {
+            assertEquals("Bin $i mismatch", hArgb[i], hRgba[i], 1e-9)
+        }
+    }
+
+    @Test
+    fun `injectDeterministicClockShim neutralizes will-change in software mode, flushes layout before animations, and computes stationary frame signatures`() {
+        val html = "<html><head><style>.anim{will-change:transform,opacity;}</style></head><body><div class=\"anim\">字幕</div></body></html>"
+        val swShim = StudioGpuEffects.injectDeterministicClockShim(
+            html = html,
+            authoredW = 1080,
+            authoredH = 1920,
+            renderW = 1080,
+            renderH = 1920,
+            transparentBg = true,
+            disableWillChange = true,
+        )
+        assertTrue("Software alpha overlay must neutralize will-change to prevent 64% horizontal squish", swShim.contains("will-change:auto!important"))
+        assertTrue("Must observe document.documentElement via MutationObserver for stationary frame skip", swShim.contains("__piDomObserver.observe(document.documentElement"))
+        assertTrue("Must drain MutationObserver synchronously via takeRecords()", swShim.contains("__piDomObserver.takeRecords()"))
+        assertTrue("Must compute visual frame signature for zero-cost stationary reuse", swShim.contains("computeVisualFrameSig"))
+        val flushIdx = swShim.indexOf("if (clipSig !== __piLastClipSig)")
+        val getAnimsIdx = swShim.indexOf("if (document.getAnimations)", startIndex = flushIdx.coerceAtLeast(0))
+        assertTrue("Layout flush on clip reveal must happen BEFORE document.getAnimations() seek", flushIdx in 1 until getAnimsIdx)
+
+        val hwShim = StudioGpuEffects.injectDeterministicClockShim(
+            html = html,
+            authoredW = 1080,
+            authoredH = 1920,
+            renderW = 1080,
+            renderH = 1920,
+            transparentBg = false,
+            disableWillChange = false,
+        )
+        assertFalse("Hardware Presentation path must not inject will-change override", hwShim.contains("will-change:auto!important"))
+    }
+
+    @Test
+    fun `StudioSmartPlanner parses H264 SPS chroma subsampling and rejects yuv444p before 30s render failure`() {
+        // Synthetic ITU-T H.264 Table 7-1 Annex-B SPS payloads (00 00 00 01 67 <profile> <constraints> <level> <exp-golomb>)
+        val sps420 = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 100, 0x00, 0x28, 0xA8.toByte())
+        val sps422 = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 122, 0x00, 0x28, 0xB8.toByte())
+        val sps444 = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 244.toByte(), 0x00, 0x28, 0x91.toByte())
+        val sps10bit = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 110, 0x00, 0x28, 0xA6.toByte())
+
+        val info420 = StudioSmartPlanner.parseAvcSpsInfo(sps420)
+        assertNotNull(info420)
+        assertEquals(100, info420!!.profileIdc)
+        assertEquals("4:2:0", info420.chromaSubsampling)
+        assertEquals(8, info420.bitDepthLuma)
+
+        val info422 = StudioSmartPlanner.parseAvcSpsInfo(sps422)
+        assertNotNull(info422)
+        assertEquals("4:2:2", info422!!.chromaSubsampling)
+        assertEquals(8, info422.bitDepthLuma)
+
+        val info444 = StudioSmartPlanner.parseAvcSpsInfo(sps444)
+        assertNotNull(info444)
+        assertEquals(244, info444!!.profileIdc)
+        assertEquals("4:4:4", info444.chromaSubsampling)
+        assertEquals(8, info444.bitDepthLuma)
+
+        val info10 = StudioSmartPlanner.parseAvcSpsInfo(sps10bit)
+        assertNotNull(info10)
+        assertEquals("4:2:0", info10!!.chromaSubsampling)
+        assertEquals(10, info10.bitDepthLuma)
+
+        // Decoder preflight evaluator
+        val (ok444, issue444) = StudioSmartPlanner.evaluateVideoDecoderSupport(
+            videoMime = "video/avc",
+            profile = 64, // AVCProfileHigh444
+            chromaSubsampling = "4:4:4",
+            bitDepth = 8,
+            width = 1080,
+            height = 1920,
+        )
+        assertFalse("yuv444p must fail preflight check", ok444)
+        assertTrue("Expected clear yuv444p diagnosis: $issue444", issue444.orEmpty().contains("yuv444p"))
+
+        val (ok420, issue420) = StudioSmartPlanner.evaluateVideoDecoderSupport(
+            videoMime = "video/avc",
+            profile = 8, // AVCProfileHigh
+            chromaSubsampling = "4:2:0",
+            bitDepth = 8,
+            width = 1080,
+            height = 1920,
+            deviceSupportedProfiles = setOf(1, 2, 8),
+            deviceSupportsSize = true,
+        )
+        assertTrue("Standard H.264 4:2:0 must pass preflight: $issue420", ok420)
+        assertNull(issue420)
+
+        val (okTooBig, issueTooBig) = StudioSmartPlanner.evaluateVideoDecoderSupport(
+            videoMime = "video/avc",
+            profile = 8,
+            chromaSubsampling = "4:2:0",
+            bitDepth = 8,
+            width = 8192,
+            height = 4320,
+            deviceSupportedProfiles = setOf(8),
+            deviceSupportsSize = false,
+        )
+        assertFalse("Oversized video must fail preflight", okTooBig)
+        assertTrue(issueTooBig.orEmpty().contains("8192×4320"))
+    }
+
+    @Test
+    fun `formatRenderError collapses giant CodecInfo dumps and parseLayoutAuditIssuesJson catches collapsed and clipped text`() {
+        val noisyCause = IllegalStateException(
+            "Invalid to call at Released state CodecInfo{configFormat=MediaFormat{mime=video/avc, width=1080, height=1920, profile=64, color-format=2135033992, extra=1234567890}, name=c2.qti.avc.decoder}",
+        )
+        val exportErr = androidx.media3.transformer.ExportException.createForAssetLoader(
+            noisyCause,
+            androidx.media3.transformer.ExportException.ERROR_CODE_DECODING_FAILED,
+        )
+        val badProbe = probe1080p().copy(
+            chromaSubsampling = "4:4:4",
+            decoderSupported = false,
+            decoderIssue = "源视频为 H.264 High 4:4:4 (yuv444p)，Android 硬件与内置解码器均不支持（仅支持 4:2:0 / yuv420p）。",
+        )
+        val formatted = PiStudioEngine.formatRenderError(exportErr, listOf(badProbe))
+        assertTrue("Must include error code 3002: $formatted", formatted.contains("3002"))
+        assertTrue("Must surface yuv444p diagnosis prominently: $formatted", formatted.contains("yuv444p"))
+        assertTrue("Must include actionable yuv420p fix: $formatted", formatted.contains("yuv420p"))
+        assertTrue("Must collapse verbose CodecInfo dump: $formatted", !formatted.contains("extra=1234567890"))
+
+        // Layout audit JSON parsing (exact JSON-encoded string returned by WebView.evaluateJavascript)
+        val rawAuditJson = org.json.JSONObject.quote(
+            """[
+                {"severity":"error","rule":"layout-collapsed-element","selector":"#tag3","timeMs":1500,"text":"核心卖点","width":0,"height":42},
+                {"severity":"error","rule":"element-clipped-out-of-bounds","selector":"#reveal","timeMs":2400,"text":"超长标题被截断","ovLeft":48,"ovRight":0,"ovTop":0,"ovBottom":0}
+            ]""",
+        )
+        val parsed = PiStudioEngine.parseLayoutAuditIssuesJson(rawAuditJson, authoredW = 1080, authoredH = 1920)
+        assertEquals(2, parsed.size)
+        assertEquals("layout-collapsed-element", parsed[0].rule)
+        assertEquals("error", parsed[0].severity)
+        assertTrue(parsed[0].message.contains("#tag3"))
+        assertEquals("element-clipped-out-of-bounds", parsed[1].rule)
+        assertEquals("error", parsed[1].severity)
+        assertTrue(parsed[1].message.contains("#reveal"))
+        assertTrue(parsed[1].message.contains("左超出 48px"))
+    }
 }
+

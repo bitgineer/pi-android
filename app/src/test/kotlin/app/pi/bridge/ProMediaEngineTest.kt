@@ -27,13 +27,11 @@ import kotlin.math.sqrt
  * Analysis, Multi-Container Muxer, and Live Draft routing stack:
  * - ITU-R BS.1770-4 LUFS & gating
  * - 4x Kaiser-sinc True-Peak oversampler
- * - LR4 3-band crossover math
  * - Cooley-Tukey FFT + Spectral-Flux BPM detector
  * - VAD + AudioMetricsAnalyzerProcessor
- * - W3C CSS cubic-bezier / spring / bounce easing
  * - HSV Bhattacharyya scene cut + flash rejection
  * - Multi-container PiMuxerFactory
- * - MediaAnalyzerEngine batch contact sheet & timeline strip helpers
+ * - MediaAnalyzerEngine batch contact sheet & clip range validation
  */
 @OptIn(UnstableApi::class)
 class ProMediaEngineTest {
@@ -151,7 +149,7 @@ class ProMediaEngineTest {
         assertEquals(-17.35, res.integratedLufs, 0.05)
     }
 
-    // --------------------------------- 2. 4x Oversampled True-Peak & LR4 ----
+    // ----------------------------------------- 2. 4x Oversampled True-Peak ----
 
     @Test
     fun `4x Kaiser-sinc polyphase TruePeakOversampler detects +3dB inter-sample peaks`() {
@@ -170,29 +168,6 @@ class ProMediaEngineTest {
         assertEquals(0.7071, maxSamplePeak, 0.001)
         assertTrue("Expected true peak > 0.98 for fs/4 pi/4 wave, got $maxTruePeak", maxTruePeak > 0.98)
         assertTrue("True peak must be bounded near 1.0, got $maxTruePeak", maxTruePeak < 1.05)
-    }
-
-    @Test
-    fun `LinkwitzRiley3Band 4th-order crossover sums flat across low, mid, crossover, and high bands`() {
-        val sr = 48000.0
-        for (freq in doubleArrayOf(80.0, 250.0, 1000.0, 3200.0, 9000.0)) {
-            val xover = AudioDspMath.LinkwitzRiley3Band(sr, 250.0, 3200.0)
-            val bands = DoubleArray(3)
-            val n = 24000
-            var inSq = 0.0
-            var outSq = 0.0
-            for (i in 0 until n) {
-                val x = 0.5 * sin(2.0 * PI * freq * i / sr)
-                xover.split(x, bands)
-                val sum = bands[0] + bands[1] + bands[2]
-                if (i >= 4800) {
-                    inSq += x * x
-                    outSq += sum * sum
-                }
-            }
-            val diffDb = abs(AudioDspMath.linearToDb(sqrt(outSq / inSq)))
-            assertTrue("LR4 sum at ${freq}Hz must be flat within 0.4dB, got ${diffDb}dB", diffDb < 0.4)
-        }
     }
 
     // ----------------- 3. FFT, Spectral-Flux BPM, VAD & Metrics Processor -----
@@ -259,33 +234,7 @@ class ProMediaEngineTest {
         assertTrue("Second speech around 3000..4200ms: ${report.speechRanges[1]}", report.speechRanges[1].endMs in 4100L..4350L)
     }
 
-    // -------------------- 4. W3C CSS Cubic-Bezier, Spring & Bounce Easing -----
-
-    @Test
-    fun `W3C CSS cubic_bezier, spring, and bounce easing solvers match standard curves`() {
-        assertTrue(AudioDspMath.isValidEasingSpec("linear"))
-        assertTrue(AudioDspMath.isValidEasingSpec("ease_in_out"))
-        assertTrue(AudioDspMath.isValidEasingSpec("spring"))
-        assertTrue(AudioDspMath.isValidEasingSpec("bounce"))
-        assertTrue(AudioDspMath.isValidEasingSpec("cubic_bezier(0.25, 0.1, 0.25, 1.0)"))
-        assertFalse(AudioDspMath.isValidEasingSpec("cubic_bezier(1.5, 0.1, 0.25, 1.0)"))
-        assertFalse(AudioDspMath.isValidEasingSpec("unknown_curve"))
-
-        assertEquals(0.0, AudioDspMath.evaluateEasing(0.0, "cubic_bezier(0.25, 0.1, 0.25, 1.0)"), 1e-6)
-        assertEquals(1.0, AudioDspMath.evaluateEasing(1.0, "cubic_bezier(0.25, 0.1, 0.25, 1.0)"), 1e-6)
-        assertEquals(0.8024, AudioDspMath.evaluateEasing(0.5, "cubic_bezier(0.25, 0.1, 0.25, 1.0)"), 0.008)
-
-        assertEquals(0.0, AudioDspMath.evaluateEasing(0.0, "spring"), 1e-6)
-        assertEquals(1.0, AudioDspMath.evaluateEasing(1.0, "spring"), 1e-6)
-        val springPeak = (1..99).maxOf { AudioDspMath.evaluateEasing(it / 100.0, "spring") }
-        assertTrue("Spring must overshoot > 1.0, peak=$springPeak", springPeak > 1.02)
-
-        assertEquals(0.0, AudioDspMath.evaluateEasing(0.0, "bounce"), 1e-6)
-        assertEquals(1.0, AudioDspMath.evaluateEasing(1.0, "bounce"), 1e-6)
-        assertTrue((0..100).all { AudioDspMath.evaluateEasing(it / 100.0, "bounce") in -1e-6..1.0001 })
-    }
-
-    // ------------------- 5. HSV Bhattacharyya Scene Cut + Flash Rejection -----
+    // ------------------- 4. HSV Bhattacharyya Scene Cut + Flash Rejection -----
 
     @Test
     fun `HSV Bhattacharyya detector finds exact scene cuts and rejects single-frame flashes`() {
@@ -377,5 +326,21 @@ class ProMediaEngineTest {
         assertTrue(MediaAnalyzerEngine.isLikelyImageSource("content://media/external/images/media/42", "image/jpeg"))
         assertFalse(MediaAnalyzerEngine.isLikelyImageSource("/sdcard/DCIM/VID_001.mp4", null))
         assertFalse(MediaAnalyzerEngine.isLikelyImageSource("content://media/external/video/media/42", "video/mp4"))
+    }
+
+    @Test
+    fun `MediaAnalyzerEngine validateClipRange rejects inverted ranges and allows valid ranges`() {
+        MediaAnalyzerEngine.validateClipRange(-1L, -1L)
+        MediaAnalyzerEngine.validateClipRange(0L, 5000L)
+        MediaAnalyzerEngine.validateClipRange(2000L, -1L)
+        for ((s, e) in listOf(5000L to 5000L, 6000L to 2000L)) {
+            var threw = false
+            try {
+                MediaAnalyzerEngine.validateClipRange(s, e)
+            } catch (ex: DeviceActionException) {
+                threw = ex.denial.code == DeviceDenial.BAD_REQUEST
+            }
+            assertTrue("Expected BAD_REQUEST for startMs=$s endMs=$e", threw)
+        }
     }
 }

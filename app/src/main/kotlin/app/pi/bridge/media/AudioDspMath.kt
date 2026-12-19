@@ -1,6 +1,5 @@
 package app.pi.bridge.media
 
-import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -14,21 +13,17 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sinh
 import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * Pure JVM, zero-Android-dependency international-standard DSP and easing math library:
- *  - W3C CSS `cubic-bezier(x1, y1, x2, y2)` solver + spring/bounce curves
- *  - Robert Bristow-Johnson (RBJ) Audio EQ Cookbook Transposed Direct Form II Biquads
- *  - 4th-order Linkwitz-Riley (LR4) 3-band flat-magnitude crossover
+ * Pure JVM, zero-Android-dependency international-standard media analysis math library:
+ *  - Robert Bristow-Johnson (RBJ) Audio EQ Cookbook Transposed Direct Form II Biquads (HP/LP for VAD)
  *  - ITU-R BS.1770-5 / EBU R128 K-weighting (exact 14-digit Table 1/2 + arbitrary SR) + gated LUFS + EBU Tech 3342 LRA
  *  - ITU-R BS.1770-5 Annex 2 4× oversampled 48-tap polyphase FIR True-Peak detector
  *  - Iterative Radix-2 Cooley-Tukey FFT + Hann Spectral Flux onset & autocorrelation BPM detector
  *  - Dual-threshold hysteresis Silence / Speech interval detector + peak/RMS waveform downsampler
- *  - Overlap-Add STFT Wiener / Ephraim-Malah stationary noise reducer
- *  - Jezar's classic Freeverb (8 comb + 4 allpass per stereo channel, sample-rate scaled)
+ *  - HSV color histogram Bhattacharyya scene-cut detector
  */
 object AudioDspMath {
 
@@ -40,148 +35,11 @@ object AudioDspMath {
     fun linearToDb(linear: Double): Double =
         if (linear <= SILENCE_LINEAR) MIN_DB else 20.0 * log10(linear)
 
-    // --------------------------------------------------------- Easing Curves ----
-
-    /**
-     * Evaluates named easings or CSS `cubic_bezier(x1,y1,x2,y2)` on `t in [0, 1]`.
-     * Note: `spring` and `bounce` may slightly overshoot [0, 1] for tactile feel unless clamped by caller.
-     */
-    fun evaluateEasing(rawT: Double, easingSpec: String): Double {
-        val t = rawT.coerceIn(0.0, 1.0)
-        val norm = easingSpec.trim().lowercase(Locale.US)
-        if (norm.isEmpty() || norm == "linear") return t
-        return when (norm) {
-            "ease" -> evaluateCubicBezier(t, 0.25, 0.1, 0.25, 1.0)
-            "ease_in", "ease-in" -> t * t
-            "ease_out", "ease-out" -> 1.0 - (1.0 - t) * (1.0 - t)
-            "ease_in_out", "ease-in-out" ->
-                if (t < 0.5) 2.0 * t * t else 1.0 - (-2.0 * t + 2.0).let { it * it } / 2.0
-            "ease_in_cubic" -> t * t * t
-            "ease_out_cubic" -> 1.0 - (1.0 - t).let { it * it * it }
-            "ease_in_out_cubic" ->
-                if (t < 0.5) 4.0 * t * t * t else 1.0 - (-2.0 * t + 2.0).let { it * it * it } / 2.0
-            "spring" -> {
-                if (t <= 0.0) 0.0
-                else if (t >= 1.0) 1.0
-                else 1.0 - exp(-6.0 * t) * cos(12.0 * t)
-            }
-            "bounce" -> evaluateBounceOut(t)
-            else -> {
-                val bezier = parseCubicBezier(norm)
-                if (bezier != null) {
-                    evaluateCubicBezier(t, bezier[0], bezier[1], bezier[2], bezier[3])
-                } else {
-                    // Fallback to standard ease_in_out for unknown labels
-                    if (t < 0.5) 2.0 * t * t else 1.0 - (-2.0 * t + 2.0).let { it * it } / 2.0
-                }
-            }
-        }
-    }
-
-    fun isValidEasingSpec(easingSpec: String): Boolean {
-        val norm = easingSpec.trim().lowercase(Locale.US)
-        if (norm in setOf(
-                "linear", "ease", "ease_in", "ease-in", "ease_out", "ease-out",
-                "ease_in_out", "ease-in-out", "ease_in_cubic", "ease_out_cubic",
-                "ease_in_out_cubic", "spring", "bounce",
-            )
-        ) return true
-        return parseCubicBezier(norm) != null
-    }
-
-    fun parseCubicBezier(spec: String): DoubleArray? {
-        val trimmed = spec.trim().lowercase(Locale.US)
-        val inner = when {
-            trimmed.startsWith("cubic_bezier(") && trimmed.endsWith(")") ->
-                trimmed.substring("cubic_bezier(".length, trimmed.length - 1)
-            trimmed.startsWith("cubic-bezier(") && trimmed.endsWith(")") ->
-                trimmed.substring("cubic-bezier(".length, trimmed.length - 1)
-            else -> return null
-        }
-        val parts = inner.split(',').map { it.trim().toDoubleOrNull() }
-        if (parts.size != 4 || parts.any { it == null || it.isNaN() || it.isInfinite() }) return null
-        val x1 = parts[0]!!
-        val y1 = parts[1]!!
-        val x2 = parts[2]!!
-        val y2 = parts[3]!!
-        if (x1 < 0.0 || x1 > 1.0 || x2 < 0.0 || x2 > 1.0) return null
-        return doubleArrayOf(x1, y1, x2, y2)
-    }
-
-    /**
-     * Exact W3C CSS cubic-bezier solver using Newton-Raphson with bisection fallback.
-     * Guarantees monotonic convergence for all `x1, x2 in [0, 1]`.
-     */
-    fun evaluateCubicBezier(x: Double, x1: Double, y1: Double, x2: Double, y2: Double): Double {
-        if (x <= 0.0) return 0.0
-        if (x >= 1.0) return 1.0
-        if (abs(x1 - y1) < 1e-9 && abs(x2 - y2) < 1e-9) return x
-
-        val cx = 3.0 * x1
-        val bx = 3.0 * (x2 - x1) - cx
-        val ax = 1.0 - cx - bx
-
-        val cy = 3.0 * y1
-        val by = 3.0 * (y2 - y1) - cy
-        val ay = 1.0 - cy - by
-
-        fun sampleX(u: Double): Double = ((ax * u + bx) * u + cx) * u
-        fun sampleY(u: Double): Double = ((ay * u + by) * u + cy) * u
-        fun sampleDerivX(u: Double): Double = (3.0 * ax * u + 2.0 * bx) * u + cx
-
-        // Newton-Raphson
-        var u = x
-        for (i in 0 until 8) {
-            val err = sampleX(u) - x
-            if (abs(err) < 1e-7) return sampleY(u)
-            val d = sampleDerivX(u)
-            if (abs(d) < 1e-7) break
-            u = (u - err / d).coerceIn(0.0, 1.0)
-        }
-        // Bisection fallback for steep/flat tangents
-        var lo = 0.0
-        var hi = 1.0
-        u = x
-        for (i in 0 until 24) {
-            val sx = sampleX(u)
-            if (abs(sx - x) < 1e-7) break
-            if (sx < x) lo = u else hi = u
-            u = 0.5 * (lo + hi)
-        }
-        return sampleY(u)
-    }
-
-    private fun evaluateBounceOut(t: Double): Double {
-        val n1 = 7.5625
-        val d1 = 2.75
-        return when {
-            t < 1.0 / d1 -> n1 * t * t
-            t < 2.0 / d1 -> {
-                val u = t - 1.5 / d1
-                n1 * u * u + 0.75
-            }
-            t < 2.5 / d1 -> {
-                val u = t - 2.25 / d1
-                n1 * u * u + 0.9375
-            }
-            else -> {
-                val u = t - 2.625 / d1
-                n1 * u * u + 0.984375
-            }
-        }
-    }
-
     // --------------------------------------------------- RBJ Audio EQ Biquad ----
 
     enum class BiquadType {
         HIGHPASS,
         LOWPASS,
-        BANDPASS,
-        NOTCH,
-        PEAK,
-        LOWSHELF,
-        HIGHSHELF,
-        ALLPASS,
     }
 
     data class BiquadCoeffs(
@@ -199,7 +57,6 @@ object AudioDspMath {
         type: BiquadType,
         sampleRate: Double,
         freqHz: Double,
-        gainDb: Double = 0.0,
         q: Double = 0.7071067811865476,
     ): BiquadCoeffs {
         val fs = sampleRate.coerceAtLeast(8000.0)
@@ -209,82 +66,24 @@ object AudioDspMath {
         val cosW0 = cos(w0)
         val sinW0 = sin(w0)
         val alpha = sinW0 / (2.0 * safeQ)
-        val a = 10.0.pow(gainDb / 40.0)
 
-        var b0: Double
-        var b1: Double
-        var b2: Double
-        var a0: Double
-        var a1: Double
-        var a2: Double
+        val b0: Double
+        val b1: Double
+        val b2: Double
+        val a0 = 1.0 + alpha
+        val a1 = -2.0 * cosW0
+        val a2 = 1.0 - alpha
 
         when (type) {
             BiquadType.LOWPASS -> {
                 b0 = (1.0 - cosW0) * 0.5
                 b1 = 1.0 - cosW0
                 b2 = (1.0 - cosW0) * 0.5
-                a0 = 1.0 + alpha
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha
             }
             BiquadType.HIGHPASS -> {
                 b0 = (1.0 + cosW0) * 0.5
                 b1 = -(1.0 + cosW0)
                 b2 = (1.0 + cosW0) * 0.5
-                a0 = 1.0 + alpha
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha
-            }
-            BiquadType.BANDPASS -> {
-                // Constant 0 dB peak gain bandpass
-                b0 = alpha
-                b1 = 0.0
-                b2 = -alpha
-                a0 = 1.0 + alpha
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha
-            }
-            BiquadType.NOTCH -> {
-                b0 = 1.0
-                b1 = -2.0 * cosW0
-                b2 = 1.0
-                a0 = 1.0 + alpha
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha
-            }
-            BiquadType.PEAK -> {
-                b0 = 1.0 + alpha * a
-                b1 = -2.0 * cosW0
-                b2 = 1.0 - alpha * a
-                a0 = 1.0 + alpha / a
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha / a
-            }
-            BiquadType.LOWSHELF -> {
-                val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
-                b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)
-                b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)
-                b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)
-                a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
-                a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0)
-                a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
-            }
-            BiquadType.HIGHSHELF -> {
-                val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
-                b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)
-                b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)
-                b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha)
-                a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha
-                a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0)
-                a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha
-            }
-            BiquadType.ALLPASS -> {
-                b0 = 1.0 - alpha
-                b1 = -2.0 * cosW0
-                b2 = 1.0 + alpha
-                a0 = 1.0 + alpha
-                a1 = -2.0 * cosW0
-                a2 = 1.0 - alpha
             }
         }
         return BiquadCoeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
@@ -309,54 +108,6 @@ object AudioDspMath {
         fun reset() {
             z1 = 0.0
             z2 = 0.0
-        }
-    }
-
-    // ----------------------------------------- Linkwitz-Riley 4th-Order Crossover ----
-
-    /**
-     * True 4th-order Linkwitz-Riley (LR4) 3-band crossover per channel.
-     * Cascades two 2nd-order Butterworth filters (Q = 1/sqrt(2)) per split plus an all-pass phase
-     * compensator on the low band at `highCrossHz`, yielding a mathematically flat 0 dB sum
-     * across the entire audio band with zero phase cancellation.
-     */
-    class LinkwitzRiley3Band(
-        sampleRate: Double,
-        lowCrossHz: Double = 250.0,
-        highCrossHz: Double = 3200.0,
-    ) {
-        private val butterworthQ = 0.7071067811865476
-        private val lowLp1 = BiquadState(designRbjBiquad(BiquadType.LOWPASS, sampleRate, lowCrossHz, 0.0, butterworthQ))
-        private val lowLp2 = BiquadState(designRbjBiquad(BiquadType.LOWPASS, sampleRate, lowCrossHz, 0.0, butterworthQ))
-        private val lowPhaseAp = BiquadState(designRbjBiquad(BiquadType.ALLPASS, sampleRate, highCrossHz, 0.0, butterworthQ))
-
-        private val midHighHp1 = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, sampleRate, lowCrossHz, 0.0, butterworthQ))
-        private val midHighHp2 = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, sampleRate, lowCrossHz, 0.0, butterworthQ))
-
-        private val midLp1 = BiquadState(designRbjBiquad(BiquadType.LOWPASS, sampleRate, highCrossHz, 0.0, butterworthQ))
-        private val midLp2 = BiquadState(designRbjBiquad(BiquadType.LOWPASS, sampleRate, highCrossHz, 0.0, butterworthQ))
-
-        private val highHp1 = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, sampleRate, highCrossHz, 0.0, butterworthQ))
-        private val highHp2 = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, sampleRate, highCrossHz, 0.0, butterworthQ))
-
-        /** Splits sample [x] into `[low, mid, high]` in [out]. */
-        fun split(x: Double, out: DoubleArray) {
-            val lowRaw = lowLp2.process(lowLp1.process(x))
-            // All-pass aligns low-band phase with the second LR4 split at highCrossHz.
-            val low = lowPhaseAp.process(lowRaw)
-            val midHigh = midHighHp2.process(midHighHp1.process(x))
-            val mid = midLp2.process(midLp1.process(midHigh))
-            val high = highHp2.process(highHp1.process(midHigh))
-            out[0] = low
-            out[1] = mid
-            out[2] = high
-        }
-
-        fun reset() {
-            lowLp1.reset(); lowLp2.reset(); lowPhaseAp.reset()
-            midHighHp1.reset(); midHighHp2.reset()
-            midLp1.reset(); midLp2.reset()
-            highHp1.reset(); highHp2.reset()
         }
     }
 
@@ -936,10 +687,10 @@ object AudioDspMath {
     ) {
         private val frameSamples = (sampleRate / 50).coerceAtLeast(1) // 20ms analysis window
         private val fs = sampleRate.coerceAtLeast(8_000).toDouble()
-        private val lowFilter = BiquadState(designRbjBiquad(BiquadType.LOWPASS, fs, 250.0, 0.0, 0.7071))
-        private val voiceHp = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, fs, 300.0, 0.0, 0.7071))
-        private val voiceLp = BiquadState(designRbjBiquad(BiquadType.LOWPASS, fs, min(3400.0, fs * 0.42), 0.0, 0.7071))
-        private val highFilter = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, fs, min(3800.0, fs * 0.44), 0.0, 0.7071))
+        private val lowFilter = BiquadState(designRbjBiquad(BiquadType.LOWPASS, fs, 250.0, 0.7071))
+        private val voiceHp = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, fs, 300.0, 0.7071))
+        private val voiceLp = BiquadState(designRbjBiquad(BiquadType.LOWPASS, fs, min(3400.0, fs * 0.42), 0.7071))
+        private val highFilter = BiquadState(designRbjBiquad(BiquadType.HIGHPASS, fs, min(3800.0, fs * 0.44), 0.7071))
 
         private var sumSq = 0.0
         private var lowSq = 0.0
@@ -1258,209 +1009,6 @@ object AudioDspMath {
         }
     }
 
-    // -------------------------- Overlap-Add STFT Wiener Stationary Denoiser ----
-
-    /**
-     * Overlap-Add (50% Hann) STFT stationary noise reducer using Ephraim-Malah decision-directed
-     * a-priori SNR estimation + Wiener spectral gain with soft floor (suppresses musical noise).
-     */
-    class WienerDenoiserChannel(
-        val fftSize: Int = 512,
-        val strength: Double = 0.75,
-        val floorGain: Double = 0.08,
-    ) {
-        private val hopSize = fftSize / 2
-        private val bins = fftSize / 2 + 1
-        private val window = DoubleArray(fftSize) { i -> sqrt(0.5 * (1.0 - cos(2.0 * PI * i / fftSize))) }
-        private val inputBuf = DoubleArray(fftSize)
-        private val overlapBuf = DoubleArray(fftSize)
-        private val re = DoubleArray(fftSize)
-        private val im = DoubleArray(fftSize)
-
-        private val noisePsd = DoubleArray(bins)
-        private val prevGain = DoubleArray(bins) { 1.0 }
-        private val prevPostSnr = DoubleArray(bins) { 1.0 }
-        private var noiseInitialized = false
-        private var framesSeen = 0
-
-        /** Processes exactly one [hopSize] frame of input samples and writes [hopSize] output samples. */
-        fun processHop(input: DoubleArray, inputOffset: Int, output: DoubleArray, outputOffset: Int, isNoiseProfileFrame: Boolean = false) {
-            // Shift input buffer by hopSize and copy new samples
-            System.arraycopy(inputBuf, hopSize, inputBuf, 0, hopSize)
-            System.arraycopy(input, inputOffset, inputBuf, hopSize, hopSize)
-
-            for (i in 0 until fftSize) {
-                re[i] = inputBuf[i] * window[i]
-                im[i] = 0.0
-            }
-            fftInPlace(re, im, inverse = false)
-
-            val alphaDd = 0.96 // decision-directed smoothing (Ephraim-Malah)
-            val oversub = 1.0 + 1.8 * strength.coerceIn(0.0, 1.0)
-            val minG = (1.0 - strength.coerceIn(0.0, 1.0) * (1.0 - floorGain)).coerceIn(floorGain, 1.0)
-
-            var framePower = 0.0
-            for (k in 0 until bins) {
-                framePower += re[k] * re[k] + im[k] * im[k]
-            }
-
-            // Initialize or adapt noise PSD on quiet frames or explicit noise-sample window
-            if (!noiseInitialized) {
-                for (k in 0 until bins) {
-                    noisePsd[k] = (re[k] * re[k] + im[k] * im[k]).coerceAtLeast(1e-12)
-                }
-                noiseInitialized = true
-            } else if (isNoiseProfileFrame || framesSeen < 6) {
-                val blend = if (isNoiseProfileFrame) 0.25 else 0.35
-                for (k in 0 until bins) {
-                    val p = re[k] * re[k] + im[k] * im[k]
-                    noisePsd[k] = (1.0 - blend) * noisePsd[k] + blend * p
-                }
-            } else {
-                // Slow minimum-statistics tracking on low-energy frames
-                var noiseTotal = 0.0
-                for (k in 0 until bins) noiseTotal += noisePsd[k]
-                if (framePower < noiseTotal * 1.65) {
-                    for (k in 0 until bins) {
-                        val p = re[k] * re[k] + im[k] * im[k]
-                        noisePsd[k] = 0.96 * noisePsd[k] + 0.04 * p
-                    }
-                }
-            }
-            framesSeen++
-
-            for (k in 0 until bins) {
-                val p = re[k] * re[k] + im[k] * im[k]
-                val nEst = (noisePsd[k] * oversub).coerceAtLeast(1e-12)
-                val postSnr = (p / nEst).coerceIn(0.0, 1000.0)
-                val priorSnr = (alphaDd * prevGain[k] * prevGain[k] * prevPostSnr[k] +
-                    (1.0 - alphaDd) * max(postSnr - 1.0, 0.0)).coerceAtLeast(0.0)
-                val wiener = priorSnr / (1.0 + priorSnr)
-                val gain = (0.35 * prevGain[k] + 0.65 * wiener).coerceIn(minG, 1.0)
-                prevGain[k] = gain
-                prevPostSnr[k] = postSnr
-
-                re[k] *= gain
-                im[k] *= gain
-                if (k in 1 until fftSize / 2) {
-                    val mirror = fftSize - k
-                    re[mirror] *= gain
-                    im[mirror] *= gain
-                }
-            }
-
-            fftInPlace(re, im, inverse = true)
-
-            for (i in 0 until fftSize) {
-                overlapBuf[i] += re[i] * window[i]
-            }
-            System.arraycopy(overlapBuf, 0, output, outputOffset, hopSize)
-            System.arraycopy(overlapBuf, hopSize, overlapBuf, 0, hopSize)
-            overlapBuf.fill(0.0, hopSize, fftSize)
-        }
-
-        fun reset() {
-            inputBuf.fill(0.0)
-            overlapBuf.fill(0.0)
-            noisePsd.fill(0.0)
-            prevGain.fill(1.0)
-            prevPostSnr.fill(1.0)
-            noiseInitialized = false
-            framesSeen = 0
-        }
-    }
-
-    // ----------------------------------------- Jezar's Classic Freeverb Core ----
-
-    /**
-     * Jezar's public-domain Freeverb stereo algorithmic reverb (8 parallel Schroeder-Moorer
-     * lowpass-feedback comb filters + 4 series allpass diffusers per channel, scaled cleanly for any
-     * sample rate relative to the 44.1 kHz reference tuning).
-     */
-    class FreeverbStereo(
-        sampleRate: Int,
-        roomSize: Double = 0.55,
-        damping: Double = 0.45,
-        wet: Double = 0.25,
-        dry: Double = 0.85,
-        width: Double = 1.0,
-    ) {
-        private class Comb(size: Int) {
-            private val buf = DoubleArray(size.coerceAtLeast(1))
-            private var idx = 0
-            private var filterStore = 0.0
-
-            fun process(input: Double, feedback: Double, damp1: Double, damp2: Double): Double {
-                val out = buf[idx]
-                filterStore = out * damp2 + filterStore * damp1
-                // Flush denormals
-                if (abs(filterStore) < 1e-18) filterStore = 0.0
-                buf[idx] = input + filterStore * feedback
-                idx = (idx + 1) % buf.size
-                return out
-            }
-
-            fun reset() {
-                buf.fill(0.0); idx = 0; filterStore = 0.0
-            }
-        }
-
-        private class Allpass(size: Int) {
-            private val buf = DoubleArray(size.coerceAtLeast(1))
-            private var idx = 0
-
-            fun process(input: Double): Double {
-                val bufOut = buf[idx]
-                val out = -input + bufOut
-                buf[idx] = input + bufOut * 0.5
-                idx = (idx + 1) % buf.size
-                return out
-            }
-
-            fun reset() {
-                buf.fill(0.0); idx = 0
-            }
-        }
-
-        private val scale = sampleRate.toDouble() / 44100.0
-        private val combTuning = intArrayOf(1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617)
-        private val allpassTuning = intArrayOf(556, 441, 341, 225)
-        private val stereoSpread = 23
-
-        private val combL = Array(combTuning.size) { i -> Comb((combTuning[i] * scale).roundToInt()) }
-        private val combR = Array(combTuning.size) { i -> Comb(((combTuning[i] + stereoSpread) * scale).roundToInt()) }
-        private val apL = Array(allpassTuning.size) { i -> Allpass((allpassTuning[i] * scale).roundToInt()) }
-        private val apR = Array(allpassTuning.size) { i -> Allpass(((allpassTuning[i] + stereoSpread) * scale).roundToInt()) }
-
-        private val feedback = (roomSize.coerceIn(0.0, 1.0) * 0.28 + 0.70)
-        private val damp1 = damping.coerceIn(0.0, 1.0) * 0.4
-        private val damp2 = 1.0 - damp1
-        private val wet1 = wet.coerceIn(0.0, 1.0) * 1.5 * (width.coerceIn(0.0, 1.0) * 0.5 + 0.5)
-        private val wet2 = wet.coerceIn(0.0, 1.0) * 1.5 * ((1.0 - width.coerceIn(0.0, 1.0)) * 0.5)
-        private val dryGain = dry.coerceIn(0.0, 2.0)
-
-        fun processStereo(inL: Double, inR: Double, outLR: DoubleArray) {
-            val mono = (inL + inR) * 0.015
-            var accL = 0.0
-            var accR = 0.0
-            for (i in combL.indices) {
-                accL += combL[i].process(mono, feedback, damp1, damp2)
-                accR += combR[i].process(mono, feedback, damp1, damp2)
-            }
-            for (i in apL.indices) {
-                accL = apL[i].process(accL)
-                accR = apR[i].process(accR)
-            }
-            outLR[0] = accL * wet1 + accR * wet2 + inL * dryGain
-            outLR[1] = accR * wet1 + accL * wet2 + inR * dryGain
-        }
-
-        fun reset() {
-            combL.forEach { it.reset() }; combR.forEach { it.reset() }
-            apL.forEach { it.reset() }; apR.forEach { it.reset() }
-        }
-    }
-
     // --------------------------------------- HSV Color Histogram Scene Cuts ----
 
     data class SceneShot(
@@ -1502,6 +1050,42 @@ object AudioDspMath {
             lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
         }
         val inv = 1.0 / argb.size.toDouble()
+        for (i in bins.indices) bins[i] *= inv
+        return bins to (lumaSum * inv)
+    }
+
+    /**
+     * Zero-copy variant of [computeHsvHistogram] operating directly on an RGBA_8888 [java.nio.ByteBuffer]
+     * produced by Media3's GPU `ByteBufferGlEffect` (no intermediate `Bitmap` or `IntArray` copy).
+     */
+    fun computeHsvHistogramRgba(rgba: java.nio.ByteBuffer, pixelCount: Int): Pair<DoubleArray, Double> {
+        val bins = DoubleArray(128)
+        if (pixelCount <= 0 || rgba.capacity() < pixelCount * 4) return bins to 0.0
+        var lumaSum = 0.0
+        var off = 0
+        for (i in 0 until pixelCount) {
+            val r = (rgba.get(off).toInt() and 0xFF) / 255.0
+            val g = (rgba.get(off + 1).toInt() and 0xFF) / 255.0
+            val b = (rgba.get(off + 2).toInt() and 0xFF) / 255.0
+            off += 4
+            val mx = max(r, max(g, b))
+            val mn = min(r, min(g, b))
+            val delta = mx - mn
+            val h = when {
+                delta < 1e-6 -> 0.0
+                mx == r -> ((g - b) / delta + (if (g < b) 6.0 else 0.0)) / 6.0
+                mx == g -> ((b - r) / delta + 2.0) / 6.0
+                else -> ((r - g) / delta + 4.0) / 6.0
+            }
+            val s = if (mx < 1e-6) 0.0 else delta / mx
+            val v = mx
+            val hBin = (h * 8.0).toInt().coerceIn(0, 7)
+            val sBin = (s * 4.0).toInt().coerceIn(0, 3)
+            val vBin = (v * 4.0).toInt().coerceIn(0, 3)
+            bins[(hBin shl 4) or (sBin shl 2) or vBin] += 1.0
+            lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        val inv = 1.0 / pixelCount.toDouble()
         for (i in bins.indices) bins[i] *= inv
         return bins to (lumaSum * inv)
     }

@@ -89,13 +89,18 @@ test("buildStudioBody sets ONLY projectDir for directories, ONLY htmlPath for HT
 		assert.equal(dirBody.durationMs, 5000);
 		assert.equal(dirBody.useCache, false);
 
-		// 2. HTML target sets ONLY htmlPath
+		// 2. HTML target sets ONLY htmlPath (also accepts --time / --time-ms aliases for --at)
 		const htmlBody = await buildStudioBody(htmlFile, { at: "1500ms", codec: "h265", save: true });
 		assert.equal(htmlBody.htmlPath, htmlFile);
 		assert.equal(htmlBody.projectDir, undefined);
 		assert.equal(htmlBody.timeMs, 1500);
 		assert.equal(htmlBody.videoMime, "video/hevc");
 		assert.equal(htmlBody.saveToGallery, true);
+
+		const timeAliasBody = await buildStudioBody(htmlFile, { time: "2.5s" });
+		assert.equal(timeAliasBody.timeMs, 2500);
+		const timeMsAliasBody = await buildStudioBody(htmlFile, { "time-ms": "1200" });
+		assert.equal(timeMsAliasBody.timeMs, 1200);
 
 		// 3. JSON spec preserves relative htmlPath/projectDir AND CLI overrides JSON values
 		const specPath = join(dir, "spec.json");
@@ -368,4 +373,57 @@ test("pimedia resolves co-located skills offline without PIMEDIA_SKILLS_DIR or d
 		await rm(emptyHome, { recursive: true, force: true });
 	}
 });
+
+test("pimedia add isolates multiple templates in shared directory and protects against silent overwrites", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pimedia-add-iso-"));
+	const env = { ...process.env, PIMEDIA_SKILLS_DIR: SKILLS_DIR };
+	try {
+		const refsDir = join(dir, "_refs");
+
+		// 1. Sequential installs into the same `_refs` directory land in `_refs/<name>/` without clobbering
+		const r1 = JSON.parse((await execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-answer-rank", refsDir], { env })).stdout);
+		const r2 = JSON.parse((await execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-chat-reveal", refsDir], { env })).stdout);
+		assert.equal(r1.ok, true);
+		assert.equal(r2.ok, true);
+		assert.equal(r1.destDir, join(refsDir, "ai-answer-rank"));
+		assert.equal(r2.destDir, join(refsDir, "ai-chat-reveal"));
+		assert.ok(r1.files.length > 0 && r2.files.length > 0);
+		assert.ok((await readFile(r1.files[0], "utf8")).length > 0);
+		assert.ok((await readFile(r2.files[0], "utf8")).length > 0);
+
+		// 2. Re-installing the same template without --overwrite must refuse to overwrite
+		await assert.rejects(
+			() => execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-answer-rank", refsDir], { env }),
+			/Refusing to overwrite.*--overwrite/i,
+		);
+
+		// 3. Re-installing with --overwrite succeeds cleanly
+		const r1Overwrite = JSON.parse(
+			(await execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-answer-rank", refsDir, "--overwrite"], { env })).stdout,
+		);
+		assert.equal(r1Overwrite.ok, true);
+		assert.equal(r1Overwrite.destDir, join(refsDir, "ai-answer-rank"));
+
+		// 4. Batch multi-template install in one command isolates each slug under --dir
+		const batchDir = join(dir, "_refs_batch");
+		const batch = JSON.parse(
+			(await execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-answer-rank", "ai-chat-reveal", "--dir", batchDir], { env })).stdout,
+		);
+		assert.equal(batch.ok, true);
+		assert.equal(batch.count, 2);
+		assert.deepEqual(
+			batch.items.map((x) => x.destDir),
+			[join(batchDir, "ai-answer-rank"), join(batchDir, "ai-chat-reveal")],
+		);
+
+		// 5. Explicit --flat installs a single template directly into target directory
+		const flatDir = join(dir, "flat-single");
+		const rFlat = JSON.parse((await execFileAsync(process.execPath, [PIMEDIA_PATH, "add", "ai-answer-rank", flatDir, "--flat"], { env })).stdout);
+		assert.equal(rFlat.ok, true);
+		assert.equal(rFlat.destDir, flatDir);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 

@@ -7,7 +7,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync } from "node:zlib";
 
@@ -15,6 +15,8 @@ export const BOOLEAN_FLAGS = new Set([
 	"exact",
 	"save",
 	"overwrite",
+	"force",
+	"flat",
 	"no-overwrite",
 	"sheet",
 	"strip",
@@ -583,7 +585,7 @@ export async function buildStudioBody(target, flags, readFileFn = readFile) {
 	}
 
 	const rawTargetSize = flags["target-size-mb"] ?? flags["target-size"] ?? flags.targetSizeMb;
-	const rawAt = flags.at;
+	const rawAt = flags.at ?? flags.time ?? flags["time-ms"] ?? flags.timeMs;
 	const singleTimeMs =
 		rawAt !== undefined && !String(rawAt).includes(",")
 			? parseDurationMs(rawAt, "auto", "at")
@@ -864,53 +866,106 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "add") {
-			const name = pos[0];
-			if (!name) throw new Error("Usage: pimedia add <name> [destDir] [--vars '{...}'] [--remote]");
-			const entry = items.find((it) => it.name === name);
-			if (!entry) throw new Error(`Registry item not found: ${name}`);
-			const folder = registryFolderForType(entry.rawType);
-			const defaultSubdir = entry.type === "component" ? join("compositions", "components", name) : join("compositions", name);
-			const destBase = resolve(pos[1] || join(process.cwd(), defaultSubdir));
+			if (pos.length === 0) {
+				throw new Error("Usage: pimedia add <name...> [destDir | --dir <dir>] [--flat] [--overwrite] [--vars '{...}'] [--remote]");
+			}
+			const itemMap = new Map(items.map((it) => [it.name, it]));
+			const explicitDirFlag = flags.dir || flags.out || flags.dest || null;
+			let names = [];
+			let rawDestDir = explicitDirFlag ? String(explicitDirFlag) : null;
+			if (!rawDestDir && pos.length >= 2 && !itemMap.has(pos[pos.length - 1])) {
+				rawDestDir = pos[pos.length - 1];
+				names = pos.slice(0, -1);
+			} else {
+				names = [...pos];
+			}
+			if (names.length === 0) {
+				throw new Error("Usage: pimedia add <name...> [destDir | --dir <dir>] [--flat] [--overwrite] [--vars '{...}'] [--remote]");
+			}
+			const allowOverwrite = Boolean(flags.overwrite || flags.force);
+			const flatMode = Boolean(flags.flat) && names.length === 1;
 			const varsObj = flags.vars ? JSON.parse(String(flags.vars)) : null;
+			const bundle = !flags.remote ? await loadOfflineRegistryBundle() : null;
 
-			const written = [];
-			let sourceUsed = "bundled-offline";
-			if (!flags.remote) {
-				const bundle = await loadOfflineRegistryBundle();
-				const bundledItem = bundle?.[name];
-				if (bundledItem && bundledItem.files && Object.keys(bundledItem.files).length > 0) {
-					for (const [relFile, rawContent] of Object.entries(bundledItem.files)) {
-						let content = String(rawContent);
+			const installOne = async (name) => {
+				const entry = itemMap.get(name);
+				if (!entry) throw new Error(`Registry item not found: ${name}`);
+				const folder = registryFolderForType(entry.rawType);
+				const defaultSubdir = entry.type === "component" ? join("compositions", "components", name) : join("compositions", name);
+				let destBase;
+				if (!rawDestDir) {
+					destBase = resolve(join(process.cwd(), defaultSubdir));
+				} else {
+					const resolvedParent = resolve(rawDestDir);
+					// Isolate each template into `<destDir>/<name>/` unless `--flat` is requested
+					// or `destDir` already ends with `<name>` — prevents installing multiple templates
+					// into a shared directory (like `_refs`) from silently overwriting each other!
+					destBase = flatMode || basename(resolvedParent) === name
+						? resolvedParent
+						: join(resolvedParent, name);
+				}
+
+				const pendingFiles = [];
+				let sourceUsed = "bundled-offline";
+				if (!flags.remote) {
+					const bundledItem = bundle?.[name];
+					if (bundledItem && bundledItem.files && Object.keys(bundledItem.files).length > 0) {
+						for (const [relFile, rawContent] of Object.entries(bundledItem.files)) {
+							let content = String(rawContent);
+							if (varsObj && typeof varsObj === "object") {
+								for (const [k, v] of Object.entries(varsObj)) {
+									content = content.replaceAll(`{{${k}}}`, String(v));
+								}
+							}
+							pendingFiles.push({ outPath: join(destBase, relFile), content });
+						}
+					}
+				}
+
+				if (pendingFiles.length === 0) {
+					sourceUsed = "github-remote";
+					const apiUrl = `https://api.github.com/repos/heygen-com/hyperframes/contents/registry/${folder}/${name}`;
+					const res = await fetch(apiUrl, { headers: { "User-Agent": "pi-android-pimedia" } });
+					if (!res.ok) throw new Error(`GitHub API ${res.status} fetching ${apiUrl}`);
+					const files = await res.json();
+					for (const f of Array.isArray(files) ? files : []) {
+						if (f.type !== "file" || !f.download_url) continue;
+						let content = await (await fetch(f.download_url, { headers: { "User-Agent": "pi-android-pimedia" } })).text();
 						if (varsObj && typeof varsObj === "object") {
 							for (const [k, v] of Object.entries(varsObj)) {
 								content = content.replaceAll(`{{${k}}}`, String(v));
 							}
 						}
-						const outPath = join(destBase, relFile);
-						await mkdir(dirname(outPath), { recursive: true });
-						await writeFile(outPath, content, "utf8");
-						written.push(outPath);
+						pendingFiles.push({ outPath: join(destBase, f.name), content });
 					}
 				}
-			}
 
-			if (written.length === 0) {
-				sourceUsed = "github-remote";
-				const apiUrl = `https://api.github.com/repos/heygen-com/hyperframes/contents/registry/${folder}/${name}`;
-				const res = await fetch(apiUrl, { headers: { "User-Agent": "pi-android-pimedia" } });
-				if (!res.ok) throw new Error(`GitHub API ${res.status} fetching ${apiUrl}`);
-				const files = await res.json();
-				for (const f of Array.isArray(files) ? files : []) {
-					if (f.type !== "file" || !f.download_url) continue;
-					const content = await (await fetch(f.download_url, { headers: { "User-Agent": "pi-android-pimedia" } })).text();
-					const outPath = join(destBase, f.name);
-					await mkdir(dirname(outPath), { recursive: true });
-					await writeFile(outPath, content, "utf8");
-					written.push(outPath);
+				if (!allowOverwrite) {
+					const collisions = pendingFiles.filter((pf) => existsSync(pf.outPath)).map((pf) => pf.outPath);
+					if (collisions.length > 0) {
+						throw new Error(
+							`Refusing to overwrite existing file(s) for "${name}" in ${destBase}: ${collisions.slice(0, 3).join(", ")}. Pass --overwrite to replace.`,
+						);
+					}
 				}
+
+				const written = [];
+				for (const pf of pendingFiles) {
+					await mkdir(dirname(pf.outPath), { recursive: true });
+					await writeFile(pf.outPath, pf.content, "utf8");
+					written.push(pf.outPath);
+				}
+				const entryHtml = written.find((p) => p.endsWith("/index.html")) || written.find((p) => /\.html?$/i.test(p)) || null;
+				return { ok: true, source: sourceUsed, name, type: entry.type, destDir: destBase, entryHtml, fileCount: written.length, files: written };
+			};
+
+			if (names.length === 1) {
+				console.log(JSON.stringify(await installOne(names[0]), null, 2));
+			} else {
+				const results = [];
+				for (const n of names) results.push(await installOne(n));
+				console.log(JSON.stringify({ ok: true, count: results.length, items: results }, null, 2));
 			}
-			const entryHtml = written.find((p) => p.endsWith("/index.html")) || written.find((p) => /\.html?$/i.test(p)) || null;
-			console.log(JSON.stringify({ ok: true, source: sourceUsed, name, type: entry.type, destDir: destBase, entryHtml, fileCount: written.length, files: written }, null, 2));
 			return;
 		}
 	}
@@ -1102,8 +1157,9 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "still" || sub === "pdf") {
-			if (sub === "still" && flags.at !== undefined && String(flags.at).includes(",")) {
-				const rawList = String(flags.at)
+			const rawMultiAt = flags.at ?? flags.time ?? flags["time-ms"] ?? flags.timeMs;
+			if (sub === "still" && rawMultiAt !== undefined && String(rawMultiAt).includes(",")) {
+				const rawList = String(rawMultiAt)
 					.split(",")
 					.map((s) => s.trim())
 					.filter(Boolean);

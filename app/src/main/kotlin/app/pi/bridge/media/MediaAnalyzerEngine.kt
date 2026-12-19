@@ -20,6 +20,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.GlTextureInfo
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.GlRect
 import androidx.media3.common.util.Size as Media3Size
 import androidx.media3.common.util.UnstableApi
@@ -30,6 +31,8 @@ import com.google.common.util.concurrent.ListenableFuture
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.inspector.frame.FrameExtractor
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultAssetLoaderFactory
+import androidx.media3.transformer.DefaultDecoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -115,6 +118,7 @@ object MediaAnalyzerEngine {
         onCancelAction: (((() -> Unit)?) -> Unit)? = null,
     ): AudioAnalysisReport {
         val appContext = context.applicationContext
+        validateClipRange(startMs, endMs)
         val uri = MediaPathResolver.resolveInputUri(appContext, source)
         val itemBuilder = MediaItem.Builder().setUri(uri)
         if (startMs >= 0L || endMs > 0L) {
@@ -305,6 +309,14 @@ object MediaAnalyzerEngine {
         }
     }
 
+    internal fun validateClipRange(startMs: Long, endMs: Long) {
+        if (startMs >= 0L && endMs > 0L && endMs <= startMs) {
+            throw DeviceActionException(
+                DeviceDenial(DeviceDenial.BAD_REQUEST, "无效时间范围：endMs($endMs) 必须大于 startMs($startMs)。"),
+            )
+        }
+    }
+
     private fun runAnalyzerComposition(
         appContext: Context,
         composition: Composition,
@@ -361,7 +373,18 @@ object MediaAnalyzerEngine {
                     return@post
                 }
                 try {
+                    val decoderFactory = DefaultDecoderFactory.Builder(appContext)
+                        .setEnableDecoderFallback(true)
+                        .setShouldConfigureOperatingRate(true)
+                        .build()
+                    val assetLoaderFactory = DefaultAssetLoaderFactory(
+                        appContext,
+                        decoderFactory,
+                        Clock.DEFAULT,
+                        /* logSessionId= */ null,
+                    )
                     val base = Transformer.Builder(appContext)
+                        .setAssetLoaderFactory(assetLoaderFactory)
                         .setLooper(analyzerThread.looper)
                         .build()
                     val analyzer = ExperimentalAnalyzerModeFactory.buildAnalyzer(appContext, base)
@@ -1228,6 +1251,72 @@ object MediaAnalyzerEngine {
         val lumas = ArrayList<Double>(sampleTimes.size)
         var pixelScratch = IntArray(dstW * dstH)
 
+        fun runSinglePassGpuAnalyzer(): Int {
+            timestamps.clear()
+            histograms.clear()
+            lumas.clear()
+            val stepUs = stepMs * 1000L
+            val processor = object : ByteBufferGlEffect.Processor<Unit> {
+                private var fullRect = GlRect(1, 1)
+                private var lastSampledUs = Long.MIN_VALUE
+
+                override fun configure(inputWidth: Int, inputHeight: Int): Media3Size {
+                    fullRect = GlRect(inputWidth, inputHeight)
+                    val inAspect = if (inputWidth > 0 && inputHeight > 0) inputWidth.toFloat() / inputHeight.toFloat() else aspect
+                    val outW = dstW
+                    val outH = roundToEven((outW / inAspect).roundToInt().coerceIn(64, 160))
+                    return Media3Size(outW, outH)
+                }
+
+                override fun getScaledRegion(presentationTimeUs: Long): GlRect = fullRect
+
+                override fun processImage(image: ByteBufferGlEffect.Image, presentationTimeUs: Long): ListenableFuture<Unit> {
+                    if (timestamps.size >= cap) return Futures.immediateFuture(Unit)
+                    if (lastSampledUs != Long.MIN_VALUE && (presentationTimeUs - lastSampledUs) < (stepUs - 2_000L)) {
+                        return Futures.immediateFuture(Unit)
+                    }
+                    lastSampledUs = presentationTimeUs
+                    val pxCount = image.width * image.height
+                    if (pxCount <= 0) return Futures.immediateFuture(Unit)
+                    val (hist, luma) = AudioDspMath.computeHsvHistogramRgba(image.pixelBuffer, pxCount)
+                    timestamps.add((presentationTimeUs / 1000L).coerceAtLeast(0L))
+                    histograms.add(hist)
+                    lumas.add(luma)
+                    return Futures.immediateFuture(Unit)
+                }
+
+                override fun finishProcessingAndBlend(outputFrame: GlTextureInfo, presentationTimeUs: Long, result: Unit) = Unit
+
+                override fun release() = Unit
+            }
+
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (samplingTruncated) {
+                val clipEndMs = min(durationMs, cap.toLong() * stepMs + stepMs)
+                if (clipEndMs in 100L until durationMs) {
+                    itemBuilder.setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setEndPositionMs(clipEndMs)
+                            .build(),
+                    )
+                }
+            }
+            val edited = EditedMediaItem.Builder(itemBuilder.build())
+                .setRemoveAudio(true)
+                .setEffects(Effects(emptyList(), listOf(ByteBufferGlEffect(processor))))
+                .build()
+            val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
+                .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                .build()
+
+            runAnalyzerComposition(
+                appContext = appContext,
+                composition = comp,
+                label = "分镜切点 GPU 扫描",
+            )
+            return timestamps.size
+        }
+
         fun runSamplingPass(timesToSample: List<Long>, useExact: Boolean): Int {
             timestamps.clear()
             histograms.clear()
@@ -1250,26 +1339,41 @@ object MediaAnalyzerEngine {
             }
         }
 
-        val initialExact = exact ?: false
-        var usedExact = initialExact
-        var decodedCount = runSamplingPass(sampleTimes, initialExact)
+        var usedExact = exact ?: true
+        var decodedCount = 0
 
-        // If fast keyframe-only sampling collapsed onto very few unique keyframes (sparse GOP),
-        // automatically retry with exact frame decoding (capped at 96 samples) so cuts aren't missed.
-        if (exact == null && !initialExact && sampleTimes.size >= 8) {
-            val uniquePtsCount = timestamps.distinct().size
-            val minDesiredUnique = min(8, max(4, sampleTimes.size / 4))
-            if (uniquePtsCount < minDesiredUnique) {
-                val exactSamples = if (sampleTimes.size <= 96) {
-                    sampleTimes
-                } else {
-                    val stride = sampleTimes.size.toDouble() / 96.0
-                    List(96) { i -> sampleTimes[(i * stride).toInt().coerceIn(0, sampleTimes.lastIndex)] }
-                }
-                val retryDecoded = runSamplingPass(exactSamples, useExact = true)
-                if (retryDecoded > 0) {
-                    decodedCount = retryDecoded
-                    usedExact = true
+        // Primary path (when caller didn't explicitly request keyframe-only exact=false):
+        // Single-pass Media3 ExperimentalAnalyzerModeFactory + ByteBufferGlEffect hardware stream scan
+        // (zero random seeks, zero GOP keyframe collapse, native GPU downscale + HDR->SDR tone-map).
+        if (exact != false) {
+            decodedCount = runCatching { runSinglePassGpuAnalyzer() }.getOrDefault(0)
+            if (decodedCount > 0) {
+                usedExact = true
+            }
+        }
+
+        if (decodedCount <= 0) {
+            val initialExact = exact ?: false
+            usedExact = initialExact
+            decodedCount = runSamplingPass(sampleTimes, initialExact)
+
+            // If fast keyframe-only sampling collapsed onto very few unique keyframes (sparse GOP),
+            // automatically retry with exact frame decoding (capped at 96 samples) so cuts aren't missed.
+            if (exact == null && !initialExact && sampleTimes.size >= 8) {
+                val uniquePtsCount = timestamps.distinct().size
+                val minDesiredUnique = min(8, max(4, sampleTimes.size / 4))
+                if (uniquePtsCount < minDesiredUnique) {
+                    val exactSamples = if (sampleTimes.size <= 96) {
+                        sampleTimes
+                    } else {
+                        val stride = sampleTimes.size.toDouble() / 96.0
+                        List(96) { i -> sampleTimes[(i * stride).toInt().coerceIn(0, sampleTimes.lastIndex)] }
+                    }
+                    val retryDecoded = runSamplingPass(exactSamples, useExact = true)
+                    if (retryDecoded > 0) {
+                        decodedCount = retryDecoded
+                        usedExact = true
+                    }
                 }
             }
         }
@@ -1504,6 +1608,7 @@ object MediaAnalyzerEngine {
         maxSamples: Int = 180,
     ): JSONObject {
         val appContext = context.applicationContext
+        validateClipRange(startMs, endMs)
         val uri = MediaPathResolver.resolveInputUri(appContext, source)
         val mimeGuess = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
         if (isLikelyImageSource(source, mimeGuess)) {
@@ -1671,60 +1776,12 @@ object MediaAnalyzerEngine {
             .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
             .build()
 
-        val latch = CountDownLatch(1)
-        val failure = AtomicReference<Throwable?>(null)
-        val activeTransformer = AtomicReference<Transformer?>(null)
-        val dummyOut = File(appContext.cacheDir, "pi_scan_${System.nanoTime()}.mp4")
         val startedNs = System.nanoTime()
-
-        analyzerHandler.post {
-            try {
-                val base = Transformer.Builder(appContext)
-                    .setLooper(analyzerThread.looper)
-                    .build()
-                val analyzer = ExperimentalAnalyzerModeFactory.buildAnalyzer(appContext, base)
-                    .buildUpon()
-                    .addListener(
-                        object : Transformer.Listener {
-                            override fun onCompleted(c: Composition, r: ExportResult) {
-                                activeTransformer.set(null)
-                                latch.countDown()
-                            }
-                            override fun onError(c: Composition, r: ExportResult, e: ExportException) {
-                                activeTransformer.set(null)
-                                failure.set(e)
-                                latch.countDown()
-                            }
-                        },
-                    )
-                    .build()
-                activeTransformer.set(analyzer)
-                analyzer.start(comp, dummyOut.absolutePath)
-            } catch (err: Throwable) {
-                activeTransformer.set(null)
-                failure.set(err)
-                latch.countDown()
-            }
-        }
-
-        try {
-            val ok = latch.await(180L, TimeUnit.SECONDS)
-            if (!ok) {
-                val cancelDone = CountDownLatch(1)
-                analyzerHandler.post {
-                    activeTransformer.getAndSet(null)?.let { runCatching { it.cancel() } }
-                    cancelDone.countDown()
-                }
-                cancelDone.await(3L, TimeUnit.SECONDS)
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "视频全帧扫描超时（180s）。", retryable = true))
-            }
-            failure.get()?.let { err ->
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "视频全帧扫描失败：${err.message ?: err.javaClass.simpleName}"))
-            }
-        } finally {
-            runCatching { if (dummyOut.exists()) dummyOut.delete() }
-        }
-
+        runAnalyzerComposition(
+            appContext = appContext,
+            composition = comp,
+            label = "视频全帧扫描",
+        )
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
 
         // Sliding-window Z-score anomaly detection across mean(1), darkPct(5), brightPct(6), diff(7)

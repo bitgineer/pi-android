@@ -3,7 +3,12 @@ package app.pi.bridge
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.os.Build
 import androidx.compose.foundation.layout.fillMaxWidth
+import java.nio.ByteBuffer
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -157,34 +162,66 @@ internal class PiGuestImageTransformer(
     private fun decodeSvg(bytes: ByteArray, availableWidthPx: Int): Bitmap? =
         rasterizeSvg(bytes, availableWidthPx)
 
-    private fun decodeRaster(bytes: ByteArray, availableWidthPx: Int): Bitmap? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        if (availableWidthPx <= 0) return@runCatching BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        val boxWidth = availableWidthPx
-        val boxHeight = (boxWidth.toLong() * bounds.outHeight / bounds.outWidth).toInt().coerceAtLeast(1)
-        var width = bounds.outWidth
-        var height = bounds.outHeight
-        var sampleSize = 1
-        while (width / 2 >= boxWidth && height / 2 >= boxHeight) {
-            width /= 2
-            height /= 2
-            sampleSize *= 2
+    private fun decodeRaster(bytes: ByteArray, availableWidthPx: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (availableWidthPx > 0 && srcW > 0 && srcH > 0) {
+                        var targetW = if (srcW > availableWidthPx) availableWidthPx else srcW
+                        var targetH = if (srcW > availableWidthPx) {
+                            ((availableWidthPx.toLong() * srcH) / srcW).toInt().coerceAtLeast(1)
+                        } else {
+                            srcH
+                        }
+                        val boxHeight = ((availableWidthPx.toLong() * srcH) / srcW).toInt().coerceAtLeast(1)
+                        val budget = availableWidthPx.toLong() * boxHeight.toLong() * DECODE_AREA_BUDGET_FACTOR
+                        val area = targetW.toLong() * targetH.toLong()
+                        if (budget > 0L && area > budget) {
+                            val shrink = sqrt(budget.toDouble() / area.toDouble())
+                            targetW = (targetW * shrink).roundToInt().coerceAtLeast(1)
+                            targetH = (targetH * shrink).roundToInt().coerceAtLeast(1)
+                        }
+                        if (targetW < srcW || targetH < srcH) {
+                            decoder.setTargetSize(targetW, targetH)
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
         }
-        val budget = boxWidth.toLong() * boxHeight.toLong() * DECODE_AREA_BUDGET_FACTOR
-        while (width >= 2 && height >= 2 && width.toLong() * height > budget) {
-            width /= 2
-            height /= 2
-            sampleSize *= 2
-        }
-        BitmapFactory.decodeByteArray(
-            bytes,
-            0,
-            bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = sampleSize },
-        )
-    }.getOrNull()
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            if (availableWidthPx <= 0) return@runCatching BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val boxWidth = availableWidthPx
+            val boxHeight = (boxWidth.toLong() * bounds.outHeight / bounds.outWidth).toInt().coerceAtLeast(1)
+            var width = bounds.outWidth
+            var height = bounds.outHeight
+            var sampleSize = 1
+            while (width / 2 >= boxWidth && height / 2 >= boxHeight) {
+                width /= 2
+                height /= 2
+                sampleSize *= 2
+            }
+            val budget = boxWidth.toLong() * boxHeight.toLong() * DECODE_AREA_BUDGET_FACTOR
+            while (width >= 2 && height >= 2 && width.toLong() * height > budget) {
+                width /= 2
+                height /= 2
+                sampleSize *= 2
+            }
+            BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sampleSize },
+            )
+        }.getOrNull()
+    }
 
     companion object {
         internal fun clearBitmapCache() {

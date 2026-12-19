@@ -294,7 +294,7 @@ object StudioTimelineIr {
             sceneCursor = max(sceneCursor, startMs + durMs)
         }
 
-        // Extract <video> elements for Media3 hardware decode (supports parent .clip inheritance)
+        // Extract <video> elements for Media3 hardware decode (supports parent .clip timing inheritance)
         val videoClips = ArrayList<VideoClipIr>()
         for ((idx, el) in doc.select("video").withIndex()) {
             val src = el.attr("src").ifBlank { el.selectFirst("source")?.attr("src").orEmpty() }.trim()
@@ -344,19 +344,15 @@ object StudioTimelineIr {
             val vol = rawVolAttr.toFloatOrNull()?.coerceIn(0f, 3.98f) ?: 1f
             val fadeIn = parseDurationMs(el.attr("data-fade-in")) ?: 0L
             val fadeOut = parseDurationMs(el.attr("data-fade-out")) ?: 0L
-            val rect = parseElementRect(el, authoredW, authoredH)
             val zIdx = el.attr("data-z").toIntOrNull() ?: 0
-            val videoInlineStyle = el.attr("style").lowercase(Locale.US)
-            val parentInlineStyle = el.parent()?.takeIf { it != compRoot && it.children().size == 1 }?.attr("style")?.lowercase(Locale.US).orEmpty()
-            val hasVideoCssTransform = Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(videoInlineStyle) ||
-                Regex("""\b(transform|filter|clip-path)\s*:""").containsMatchIn(parentInlineStyle)
-            if (hasVideoCssTransform || (rect != null && !rect.isFullFrame())) {
+            val inlineStyle = el.attr("style")
+            if (Regex("""(?:transform|filter|clip-path)\s*:""", RegexOption.IGNORE_CASE).containsMatchIn(inlineStyle)) {
                 issues.add(
                     LintIssue(
                         severity = "warning",
                         rule = "video-css-transform-note",
-                        message = "<video id=\"${el.id().ifBlank { "video_$idx" }}\"> 由 Media3 硬件全屏解码，CSS transform/filter/clip-path 仅作用于 HTML 叠加层而不会直接缩放/移动底层视频画面。",
-                        fix = "请保持底层 <video> 全屏铺满，并把动画/遮罩/边框卡片放在独立的兄弟 HTML 叠加层元素上。",
+                        message = "<video id=\"${el.id().ifBlank { "video_$idx" }}\"> 上直接写了 CSS transform/filter/clip-path，Tier 2 中视频由 Media3 硬件全画面解码，CSS 样式仅作用于 HTML 叠加层元素。",
+                        fix = "请把字幕、遮罩、滤镜、卡片和动效放在独立 HTML 叠加层元素上，保持 <video> 为全画幅底层素材。",
                     ),
                 )
             }
@@ -376,7 +372,7 @@ object StudioTimelineIr {
                     volume = vol,
                     fadeInMs = fadeIn,
                     fadeOutMs = fadeOut,
-                    rect = rect,
+                    rect = null,
                     zIndex = zIdx,
                 ),
             )
@@ -918,21 +914,50 @@ object StudioTimelineIr {
         )
     }
 
-    private fun parseElementRect(el: Element, authoredW: Int, authoredH: Int): NormalizedRect? {
-        val style = el.attr("style")
-        if (style.isBlank()) return null
-        fun extractRatio(prop: String, denom: Int): Float? {
-            val regex = Regex("""\b$prop\s*:\s*([0-9.]+)(px|%)""", RegexOption.IGNORE_CASE)
-            val m = regex.find(style) ?: return null
-            val num = m.groupValues[1].toFloatOrNull()?.takeIf { it.isFinite() } ?: return null
-            val unit = m.groupValues[2].lowercase(Locale.US)
-            return if (unit == "%") (num / 100f).coerceIn(0f, 1f) else (num / denom.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+    /**
+     * Strips `src`, `poster`, and child `<source>` elements from Media3-managed `<video>` / `<audio>` tags
+     * before loading HTML into the offscreen WebView overlay. This prevents Chromium from wasting bandwidth,
+     * RAM, and hardware MediaCodec decoder slots decoding media that Media3 already decodes natively,
+     * while preserving every DOM node, class, id, and layout box for CSS selectors.
+     */
+    internal fun stripManagedMediaSrcForOverlay(
+        html: String,
+        stripVideo: Boolean = true,
+        stripAudio: Boolean = true,
+    ): String {
+        if (!stripVideo && !stripAudio) return html
+        val lower = html.lowercase(Locale.US)
+        val hasVideoTag = stripVideo && lower.contains("<video")
+        val hasAudioTag = stripAudio && lower.contains("<audio")
+        if (!hasVideoTag && !hasAudioTag) return html
+        val doc = Jsoup.parse(html)
+        doc.outputSettings().prettyPrint(false)
+        if (hasVideoTag) {
+            for (v in doc.select("video")) {
+                val orig = v.attr("src").trim()
+                if (orig.isNotEmpty() && !v.hasAttr("data-pi-original-src")) {
+                    v.attr("data-pi-original-src", orig)
+                }
+                v.removeAttr("src")
+                v.removeAttr("poster")
+                v.removeAttr("autoplay")
+                v.attr("preload", "none")
+                v.select("source").remove()
+            }
         }
-        val x = extractRatio("left", authoredW) ?: return null
-        val y = extractRatio("top", authoredH) ?: return null
-        val w = extractRatio("width", authoredW) ?: 1f
-        val h = extractRatio("height", authoredH) ?: 1f
-        return NormalizedRect(x, y, w, h)
+        if (hasAudioTag) {
+            for (a in doc.select("audio")) {
+                val orig = a.attr("src").trim()
+                if (orig.isNotEmpty() && !a.hasAttr("data-pi-original-src")) {
+                    a.attr("data-pi-original-src", orig)
+                }
+                a.removeAttr("src")
+                a.removeAttr("autoplay")
+                a.attr("preload", "none")
+                a.select("source").remove()
+            }
+        }
+        return doc.outerHtml()
     }
 
     internal fun parseDurationMs(raw: String?): Long? {

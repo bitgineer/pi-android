@@ -2,8 +2,13 @@ package app.pi.ui.blocks
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.os.Build
 import android.util.Base64
+import java.nio.ByteBuffer
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -409,6 +414,35 @@ private fun decodePiImageBytes(bytes: ByteArray, targetWidth: Int, targetHeight:
     runCatching {
         if (app.pi.bridge.GuestImageBytes.looksLikeSvg(bytes)) {
             return@runCatching app.pi.bridge.rasterizeSvg(bytes, targetWidth * 2, allowUpscaleFactor = 8f)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (targetWidth > 0 && targetHeight > 0 && srcW > 0 && srcH > 0) {
+                        var scale = minOf(
+                            1.0,
+                            maxOf(targetWidth.toDouble() / srcW.toDouble(), targetHeight.toDouble() / srcH.toDouble()),
+                        )
+                        var outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+                        var outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+                        val budget = targetWidth.toLong() * targetHeight.toLong() * DECODE_AREA_BUDGET_FACTOR
+                        val area = outW.toLong() * outH.toLong()
+                        if (budget > 0L && area > budget) {
+                            scale *= sqrt(budget.toDouble() / area.toDouble())
+                            outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+                            outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+                        }
+                        if (outW < srcW || outH < srcH) {
+                            decoder.setTargetSize(outW, outH)
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) return@runCatching decoded
         }
         val transform = PiExifOrientation.transformFor(PiExifOrientation.read(bytes))
         val swapsAxes = PiExifOrientation.swapsAxes(transform)

@@ -1,6 +1,7 @@
 package app.pi.bridge.studio
 
 import android.content.Context
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -51,7 +52,196 @@ object StudioSmartPlanner {
         val colorStandard: Int = -1,
         val colorRange: Int = -1,
         val csdHash: String = "",
+        val chromaSubsampling: String = "",
+        val bitDepth: Int = 8,
+        val decoderSupported: Boolean = true,
+        val decoderIssue: String? = null,
     )
+
+    internal data class AvcSpsInfo(
+        val profileIdc: Int,
+        val chromaSubsampling: String,
+        val bitDepthLuma: Int,
+    )
+
+    /**
+     * Pure-JVM ITU-T H.264 Table 7-1 SPS parser extracting `profile_idc`, `chroma_format_idc`
+     * (`4:0:0` / `4:2:0` / `4:2:2` / `4:4:4`), and `bit_depth_luma` directly from `csd-0`.
+     */
+    internal fun parseAvcSpsInfo(csd0: ByteArray): AvcSpsInfo? {
+        if (csd0.size < 4) return null
+        // Locate NAL type 7 (SPS) across either Annex-B (00 00 01 / 00 00 00 01) or AVCC payloads
+        var spsStart = -1
+        var i = 0
+        while (i < csd0.size - 3) {
+            if (csd0[i].toInt() == 0 && csd0[i + 1].toInt() == 0) {
+                val nalIdx = when {
+                    csd0[i + 2].toInt() == 1 -> i + 3
+                    i + 3 < csd0.size && csd0[i + 2].toInt() == 0 && csd0[i + 3].toInt() == 1 -> i + 4
+                    else -> -1
+                }
+                if (nalIdx in csd0.indices && (csd0[nalIdx].toInt() and 0x1F) == 7) {
+                    spsStart = nalIdx
+                    break
+                }
+            }
+            i++
+        }
+        if (spsStart < 0 && (csd0[0].toInt() and 0x1F) == 7) {
+            spsStart = 0
+        }
+        if (spsStart < 0 || spsStart + 3 >= csd0.size) return null
+
+        // Strip emulation prevention bytes (00 00 03 -> 00 00) for first 32 RBSP bytes
+        val rbsp = ByteArray(32)
+        var rbspLen = 0
+        var zeros = 0
+        var pos = spsStart + 1
+        while (pos < csd0.size && rbspLen < rbsp.size) {
+            val b = csd0[pos].toInt() and 0xFF
+            if (zeros == 2 && b == 3) {
+                zeros = 0
+                pos++
+                continue
+            }
+            rbsp[rbspLen++] = b.toByte()
+            zeros = if (b == 0) zeros + 1 else 0
+            pos++
+        }
+        if (rbspLen < 3) return null
+
+        val profileIdc = rbsp[0].toInt() and 0xFF
+        val isHighProfile = profileIdc == 100 || profileIdc == 110 || profileIdc == 122 ||
+            profileIdc == 244 || profileIdc == 44 || profileIdc == 83 || profileIdc == 86 ||
+            profileIdc == 118 || profileIdc == 128 || profileIdc == 138 || profileIdc == 139 ||
+            profileIdc == 134 || profileIdc == 135
+        if (!isHighProfile) {
+            return AvcSpsInfo(profileIdc = profileIdc, chromaSubsampling = "4:2:0", bitDepthLuma = 8)
+        }
+
+        // Bit reader starting after profile_idc (byte 0), constraint_set_flags (byte 1), level_idc (byte 2)
+        var bitPos = 24
+        val totalBits = rbspLen * 8
+        fun readBit(): Int {
+            if (bitPos >= totalBits) return -1
+            val v = (rbsp[bitPos ushr 3].toInt() ushr (7 - (bitPos and 7))) and 1
+            bitPos++
+            return v
+        }
+        fun readUe(): Int {
+            var leadingZeros = 0
+            while (leadingZeros < 24) {
+                val b = readBit()
+                if (b < 0) return -1
+                if (b == 1) break
+                leadingZeros++
+            }
+            var suffix = 0
+            for (k in 0 until leadingZeros) {
+                val b = readBit()
+                if (b < 0) return -1
+                suffix = (suffix shl 1) or b
+            }
+            return (1 shl leadingZeros) - 1 + suffix
+        }
+
+        val spsId = readUe()
+        if (spsId < 0) return null
+        val chromaIdc = readUe()
+        val chroma = when (chromaIdc) {
+            0 -> "4:0:0"
+            1 -> "4:2:0"
+            2 -> "4:2:2"
+            3 -> "4:4:4"
+            else -> when (profileIdc) {
+                244, 44 -> "4:4:4"
+                122 -> "4:2:2"
+                else -> "4:2:0"
+            }
+        }
+        if (chromaIdc == 3) readBit() // separate_colour_plane_flag
+        val rawBitDepthMinus8 = readUe()
+        val bitDepth = if (rawBitDepthMinus8 >= 0) 8 + rawBitDepthMinus8.coerceIn(0, 6) else if (profileIdc == 110) 10 else 8
+        return AvcSpsInfo(profileIdc = profileIdc, chromaSubsampling = chroma, bitDepthLuma = bitDepth)
+    }
+
+    /**
+     * Pure-JVM evaluator checking whether a probed video stream can be decoded by Android MediaCodec
+     * (catching `yuv444p` / `High 4:4:4` / `4:2:2` / unsupported profiles BEFORE a 30s render fails with 3002).
+     */
+    internal fun evaluateVideoDecoderSupport(
+        videoMime: String?,
+        profile: Int,
+        chromaSubsampling: String,
+        bitDepth: Int,
+        width: Int,
+        height: Int,
+        deviceSupportedProfiles: Set<Int>? = null,
+        deviceSupportsSize: Boolean = true,
+    ): Pair<Boolean, String?> {
+        val mime = videoMime?.lowercase().orEmpty()
+        if (mime.isEmpty()) return true to null
+        val isAvc = mime == "video/avc"
+        val isAvc444 = isAvc && (
+            chromaSubsampling == "4:4:4" ||
+                profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444 ||
+                profile == 244
+            )
+        if (isAvc444) {
+            return false to "源视频为 H.264 High 4:4:4 (yuv444p)，Android 硬件与内置解码器均不支持（仅支持 4:2:0 / yuv420p）。"
+        }
+        val isAvc422 = isAvc && (
+            chromaSubsampling == "4:2:2" ||
+                profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh422 ||
+                profile == 122
+            )
+        if (isAvc422 && (deviceSupportedProfiles == null || profile !in deviceSupportedProfiles)) {
+            return false to "源视频为 H.264 High 4:2:2 (yuv422p)，当前设备解码器不支持（仅支持 4:2:0 / yuv420p）。"
+        }
+        val isAvc10Bit = isAvc && (
+            bitDepth >= 10 ||
+                profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10 ||
+                profile == 110
+            )
+        if (isAvc10Bit && (deviceSupportedProfiles == null || (profile > 0 && profile !in deviceSupportedProfiles))) {
+            return false to "源视频为 H.264 High 10-bit (yuv420p10le)，当前设备 H.264 解码器不支持（请转为 8-bit yuv420p 或 HEVC 10-bit）。"
+        }
+        if (deviceSupportedProfiles != null && deviceSupportedProfiles.isEmpty()) {
+            return false to "当前设备缺少 `$mime` 视频解码器。"
+        }
+        if (profile > 0 && deviceSupportedProfiles != null && deviceSupportedProfiles.isNotEmpty() && profile !in deviceSupportedProfiles) {
+            return false to "源视频编码档位（$mime profile=$profile）不被当前设备解码器支持。"
+        }
+        if (!deviceSupportsSize && width > 0 && height > 0) {
+            return false to "源视频分辨率 ${width}×${height} 超出当前设备 `$mime` 解码器上限。"
+        }
+        return true to null
+    }
+
+    private fun queryDeviceDecoderCapabilities(
+        videoMime: String,
+        width: Int,
+        height: Int,
+    ): Pair<Set<Int>, Boolean> = runCatching {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val profiles = HashSet<Int>()
+        var sizeOk = false
+        var anyDecoder = false
+        for (info in list.codecInfos) {
+            if (info.isEncoder) continue
+            val matchedType = info.supportedTypes.firstOrNull { it.equals(videoMime, ignoreCase = true) } ?: continue
+            anyDecoder = true
+            val caps = runCatching { info.getCapabilitiesForType(matchedType) }.getOrNull() ?: continue
+            caps.profileLevels?.forEach { pl -> profiles.add(pl.profile) }
+            val vCaps = caps.videoCapabilities
+            if (vCaps == null || width <= 0 || height <= 0 ||
+                vCaps.isSizeSupported(width, height) || vCaps.isSizeSupported(height, width)
+            ) {
+                sizeOk = true
+            }
+        }
+        if (!anyDecoder) emptySet<Int>() to false else profiles to sizeOk
+    }.getOrElse { emptySet<Int>() to true }
 
     data class PassthroughDecision(
         val canTransmuxVideo: Boolean,
@@ -121,6 +311,11 @@ object StudioSmartPlanner {
             var channels = 0
             var durationMs = 0L
 
+            var chromaSubsampling = ""
+            var bitDepth = 8
+            var decoderSupported = true
+            var decoderIssue: String? = null
+
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -147,6 +342,31 @@ object StudioSmartPlanner {
                         }
                     }
                     csdHash = hashCodecSpecificData(fmt)
+                    if (mime.equals("video/avc", ignoreCase = true)) {
+                        val csd0Buf = runCatching { fmt.getByteBuffer("csd-0") }.getOrNull()
+                        if (csd0Buf != null) {
+                            val dup = csd0Buf.duplicate()
+                            val csdBytes = ByteArray(dup.remaining())
+                            dup.get(csdBytes)
+                            parseAvcSpsInfo(csdBytes)?.let { sps ->
+                                chromaSubsampling = sps.chromaSubsampling
+                                bitDepth = sps.bitDepthLuma
+                            }
+                        }
+                    }
+                    val (devProfiles, devSizeOk) = queryDeviceDecoderCapabilities(mime, width, height)
+                    val (ok, issue) = evaluateVideoDecoderSupport(
+                        videoMime = mime,
+                        profile = profile,
+                        chromaSubsampling = chromaSubsampling,
+                        bitDepth = bitDepth,
+                        width = width,
+                        height = height,
+                        deviceSupportedProfiles = devProfiles.takeIf { it.isNotEmpty() },
+                        deviceSupportsSize = devSizeOk,
+                    )
+                    decoderSupported = ok
+                    decoderIssue = issue
                 } else if (mime.startsWith("audio/") && !hasAudio) {
                     hasAudio = true
                     audioMime = mime
@@ -171,6 +391,10 @@ object StudioSmartPlanner {
                 colorStandard = colorStandard,
                 colorRange = colorRange,
                 csdHash = csdHash,
+                chromaSubsampling = chromaSubsampling,
+                bitDepth = bitDepth,
+                decoderSupported = decoderSupported,
+                decoderIssue = decoderIssue,
             )
         } catch (_: Throwable) {
             StreamProbe(valid = false)
@@ -306,33 +530,19 @@ object StudioSmartPlanner {
         return StudioTimelineIr.RenderTier.TIER_1_MEDIA3_HARDWARE
     }
 
-    /** Probes hardware encoder max concurrent instances to safely scale parallel Tier-2 workers. */
+    /**
+     * Always uses a single Media3 hardware pipeline pass (`1` worker): multiple offscreen WebViews
+     * contend on Android's single UI main thread, multiply Chromium RAM, and risk mismatched
+     * MediaCodec SPS/PPS headers during blind transmux splicing.
+     */
+    @Suppress("UNUSED_PARAMETER")
     fun recommendParallelWorkers(
         videoMime: String,
         width: Int,
         height: Int,
         durationMs: Long,
         tier: StudioTimelineIr.RenderTier,
-    ): Int {
-        if (tier != StudioTimelineIr.RenderTier.TIER_2_HYPERFRAMES_OES || durationMs < 8_000L) return 1
-        val pixels = width.toLong() * height.toLong()
-        if (pixels > 3840L * 2160L) return 1
-        val maxSupported = runCatching {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos
-                .filter { it.isEncoder && !it.name.startsWith("OMX.google.") && !it.name.startsWith("c2.android.") }
-                .filter { it.supportedTypes.any { t -> t.equals(videoMime, ignoreCase = true) } }
-                .maxOfOrNull { info ->
-                    val caps = info.getCapabilitiesForType(videoMime)
-                    caps.maxSupportedInstances
-                } ?: 1
-        }.getOrDefault(1)
-        return when {
-            maxSupported >= 6 && pixels <= 1920L * 1080L -> 3
-            maxSupported >= 4 -> 2
-            else -> 1
-        }
-    }
+    ): Int = 1
 
     fun plan(
         context: Context,
