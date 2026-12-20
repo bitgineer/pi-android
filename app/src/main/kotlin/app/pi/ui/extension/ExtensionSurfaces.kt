@@ -1373,7 +1373,7 @@ private fun SurfaceControlDock(
                             // 中文 / 日文 IME 组合输入期间暂存，不把未确认拼音发给终端组件
                             if (updated.composition != null) {
                                 liveField = updated
-                                return@BasicTextField
+                                return@PiStateBasicTextField
                             }
                             val raw = updated.text
                             val cleaned = raw.replace(LIVE_SENTINEL, "")

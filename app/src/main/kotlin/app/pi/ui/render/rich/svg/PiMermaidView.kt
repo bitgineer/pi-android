@@ -572,7 +572,8 @@ private fun piMermaidDrawSvg(result: PiSvgResult.Ok, requestedWidthPx: Int): PiM
     }
     // 留白随图大小走：量字宽的字体（WebView）和最终画字的字体（AndroidSVG）不同，大图的
     // 偏差绝对值更大，固定 16 单位在大图上不够，右/下边缘的节点会被视口直接裁掉。
-    val rawBox = try { svg.documentViewBox } catch (t: Exception) { t.rethrowIfCancellation(); null }    val margin = if (rawBox != null && rawBox.width() > 0f && rawBox.height() > 0f) {
+    val rawBox = try { svg.documentViewBox } catch (t: Exception) { t.rethrowIfCancellation(); null }
+    val margin = if (rawBox != null && rawBox.width() > 0f && rawBox.height() > 0f) {
         maxOf(16f, maxOf(rawBox.width(), rawBox.height()) * 0.06f)
     } else {
         24f
