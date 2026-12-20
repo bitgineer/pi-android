@@ -624,7 +624,7 @@ internal fun Composer(
 
         // 4) 一体化底部操作行：融入同一块陶瓷机身，去掉割裂分色与冗余圆框，左侧轻盈直达键 + 右侧立体发光发送钮
         val showDeliveryPills = streaming && (canSteer || canFollowUp)
-        val activeCaret = activeValue.selection.end.coerceIn(0, draft.length)
+        val activeCaret = textFieldState.selection.end.coerceIn(0, draft.length)
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -3449,8 +3449,9 @@ object HeadlessBrowserEngine {
                 var appliedDarkMode = configureBrowserWebView(webView, isSoftware = vDisplay == null)
 
                 var useHardware = false
-                if (vDisplay != null && activeActivity != null) {
-                    val pres = object : Presentation(activeActivity, vDisplay.display) {}
+                val activeVirtualDisplay = vDisplay
+                if (activeVirtualDisplay != null && activeActivity != null) {
+                    val pres = object : Presentation(activeActivity, activeVirtualDisplay.display) {}
                     pres.window?.apply {
                         setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                         setFormat(PixelFormat.TRANSLUCENT)
