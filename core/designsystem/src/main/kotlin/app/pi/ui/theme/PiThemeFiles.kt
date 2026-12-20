@@ -837,7 +837,7 @@ object PiThemeLoader {
         val path = entry.trim()
         if (path.isEmpty() || path.contains('*') || path.startsWith("!")) return null
         val agentAbs = agentDir.absolutePath.trimEnd('/')
-        val agentNorm = app.pi.runtime.termux.TermuxPaths.normalizeAndroidDataPath(agentAbs)
+        val agentNorm = app.pi.runtime.AndroidDataPaths.normalize(agentAbs)
         val agentPrefixes = listOf("/root/.pi/agent/", "~/.pi/agent/", "$agentAbs/", "$agentNorm/")
         for (prefix in agentPrefixes) {
             if (path.startsWith(prefix)) return File(agentDir, path.removePrefix(prefix))

@@ -195,10 +195,6 @@ data class TermuxPaths(
          * match compiled-in constants identically.
          */
         internal fun normalizeAndroidDataPath(path: String): String =
-            if (path.startsWith("/data/user/0/")) {
-                "/data/data/" + path.removePrefix("/data/user/0/")
-            } else {
-                path
-            }
+            app.pi.runtime.AndroidDataPaths.normalize(path)
     }
 }
