@@ -1,8 +1,5 @@
 package app.pi.ui.settings
 
-import app.pi.ui.theme.PiPredictiveBackHandler
-import app.pi.ui.theme.piPredictiveBackTransform
-import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.layout.Box
@@ -33,12 +30,10 @@ import app.pi.runtime.termux.GuestSystem
 import app.pi.ui.RuntimeSwitchState
 import app.pi.ui.device.DeviceCapabilityScreen
 import app.pi.ui.theme.PiThemeEntry
-import app.pi.ui.theme.PiTwoPane
 import app.pi.ui.theme.LocalPiSharedKey
 import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiSharedKeys
 import app.pi.ui.theme.PiSharedScope
-import app.pi.ui.theme.piWidthClass
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,14 +42,20 @@ import app.pi.ui.theme.PiNavTransition
 import androidx.compose.foundation.background
 import androidx.compose.material3.MaterialTheme
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.scene.SinglePaneSceneStrategy
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import app.pi.ui.navigation.PiSettingsRoute
+import app.pi.ui.navigation.PiTwoPaneSceneStrategy
+import app.pi.ui.navigation.SettingsRouteViewModel
 import app.pi.ui.navigation.navigateSingleTop
 import app.pi.ui.navigation.popToRoot
+import app.pi.ui.navigation.rememberPiTwoPaneSceneStrategy
+import app.pi.ui.theme.PiWidthClass
 
 /**
  * The whole settings stack in one composable: level 0 home, level 1 group,
@@ -87,6 +88,7 @@ fun PiSettingsStack(
      * 所以全应用仍然只有一处「导航返回」的注册，不会和覆盖层的返回抢按键。
      */
     onBack: () -> Unit,
+    settingsVm: SettingsRouteViewModel? = null,
     store: PiSettingsStore? = null,
     /** Every theme the app can load, so the picker is not limited to `themes`. */
     knownThemes: List<PiThemeEntry> = emptyList(),
@@ -208,13 +210,27 @@ fun PiSettingsStack(
             onBack()
         }
     }
-    var updateSheetOpen by remember { mutableStateOf(false) }
-    var updateOutcome by remember { mutableStateOf(app.pi.update.AppUpdater.peekCached()) }
+    val vmUiState by settingsVm?.uiState?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(app.pi.ui.navigation.SettingsRouteUiState()) }
+    var localUpdateSheetOpen by remember { mutableStateOf(false) }
+    var localUpdateOutcome by remember { mutableStateOf(app.pi.update.AppUpdater.peekCached()) }
+    val updateSheetOpen = if (settingsVm != null) vmUiState.updateSheetOpen else localUpdateSheetOpen
+    val updateOutcome = if (settingsVm != null) vmUiState.updateOutcome else localUpdateOutcome
+    fun setUpdateSheetOpen(open: Boolean) {
+        if (settingsVm != null) settingsVm.setUpdateSheetOpen(open) else localUpdateSheetOpen = open
+    }
+    fun setUpdateOutcome(outcome: app.pi.update.AppUpdater.CheckOutcome?) {
+        if (settingsVm != null) settingsVm.setUpdateOutcome(outcome) else localUpdateOutcome = outcome
+    }
 
     val context = LocalContext.current
-    LaunchedEffect(context) {
-        app.pi.update.AppUpdater.checkForUpdate(context, force = false)
-            .onSuccess { updateOutcome = it }
+    LaunchedEffect(context, settingsVm) {
+        if (settingsVm != null) {
+            settingsVm.checkForUpdate(context, force = false)
+        } else {
+            app.pi.update.AppUpdater.checkForUpdate(context, force = false)
+                .onSuccess { localUpdateOutcome = it }
+        }
     }
     val paths = remember(context) {
         PiPaths(
@@ -230,8 +246,16 @@ fun PiSettingsStack(
     // turn — is the engine's own (`PiEngineHost.restart` refuses while `Busy`),
     // and this passes `allowInterrupt = false`, so a running turn is a refusal
     // with the engine's own sentence, not a killed turn.
-    var restartPrompt by remember { mutableStateOf(false) }
-    var restartNote by remember { mutableStateOf<String?>(null) }
+    var localRestartPrompt by remember { mutableStateOf(false) }
+    var localRestartNote by remember { mutableStateOf<String?>(null) }
+    val restartPrompt = if (settingsVm != null) vmUiState.restartPromptOpen else localRestartPrompt
+    val restartNote = if (settingsVm != null) vmUiState.restartNote else localRestartNote
+    fun setRestartPrompt(open: Boolean) {
+        if (settingsVm != null) settingsVm.setRestartPromptOpen(open) else localRestartPrompt = open
+    }
+    fun setRestartNote(note: String?) {
+        if (settingsVm != null) settingsVm.setRestartNote(note) else localRestartNote = note
+    }
     val scope = rememberCoroutineScope()
 
     // External-change epoch. `PiSettingsFileStore` caches both documents until the
@@ -353,7 +377,7 @@ fun PiSettingsStack(
             key == "hub:runtime" -> replaceFromHome(PiSettingsRoute.Runtime)
             key == "hub:device" -> replaceFromHome(PiSettingsRoute.DeviceCapabilities)
             key == "hub:licenses" -> replaceFromHome(PiSettingsRoute.Licenses)
-            key == "hub:update" -> updateSheetOpen = true
+            key == "hub:update" -> setUpdateSheetOpen(true)
             key == "hub:terminal" -> onOpenTerminal?.invoke()
             key == "hub:prompts" -> replaceFromHome(PiSettingsRoute.Group("prompts"))
             key == "hub:tools" -> replaceFromHome(PiSettingsRoute.Group("tools"))
@@ -543,7 +567,7 @@ fun PiSettingsStack(
                         contentPadding = contentPadding,
                         onSettingWritten = handleSettingWritten,
                         onBack = ::popRoute,
-                        onRestartEngine = { restartPrompt = true },
+                        onRestartEngine = { setRestartPrompt(true) },
                         highlightKey = route.highlightKey,
                     )
 
@@ -560,7 +584,7 @@ fun PiSettingsStack(
                         onSettingWritten = handleSettingWritten,
                         onRunAction = onRunAction,
                         hostActions = hostActions,
-                        onRestartEngine = { restartPrompt = true },
+                        onRestartEngine = { setRestartPrompt(true) },
                         availableModels = availableModels,
                         onLoadAvailableModels = onLoadAvailableModels,
                     )
@@ -584,7 +608,7 @@ fun PiSettingsStack(
                     onOpenRuntime = { replaceFromHome(PiSettingsRoute.Runtime) },
                     runtimeSummary = runtimeHomeSummary,
                     onOpenMcp = { replaceFromHome(PiSettingsRoute.Mcp) },
-                    onOpenUpdate = { updateSheetOpen = true },
+                    onOpenUpdate = { setUpdateSheetOpen(true) },
                     updateOutcome = updateOutcome,
                     onOpenDeviceCapabilities = { replaceFromHome(PiSettingsRoute.DeviceCapabilities) },
                     onOpenLicenses = { replaceFromHome(PiSettingsRoute.Licenses) },
@@ -592,82 +616,89 @@ fun PiSettingsStack(
             }
         }
 
-        if (piWidthClass().isTwoPane && topRoute !is PiSettingsRoute.Resources) {
-            val detailBackState = rememberPiPredictiveBackState()
-            PiPredictiveBackHandler(enabled = settingsBackStack.size > 1, state = detailBackState) {
-                popRoute()
-            }
-            PiTwoPane(
-                showDetail = topRoute != PiSettingsRoute.Home,
-                list = { pane -> Box(pane) { renderRoute(PiSettingsRoute.Home) } },
-                detail = { pane ->
-                    Box(pane.piPredictiveBackTransform(detailBackState)) {
-                        if (topRoute != PiSettingsRoute.Home) {
-                            renderRoute(topRoute)
-                        } else {
-                            app.pi.ui.theme.PiTwoPaneEmptyDetail(
-                                scene = app.pi.ui.components.PiIllustrationScene.Models,
-                                title = tr("选择一个设置项", "Select a setting"),
-                                subtitle = tr(
-                                    "从左侧目录进入模型、扩展、外观或运行环境配置。",
-                                    "Choose Models, Extensions, Appearance, or Runtime from the left pane.",
-                                ),
-                            )
-                        }
-                    }
-                },
-            )
-        } else {
-            SharedTransitionLayout {
-                val sharedScope = this
-                val renderEntry: @Composable (PiSettingsRoute) -> Unit = { route ->
-                    val keyId = sharedKeyId(route)
-                    CompositionLocalProvider(
-                        LocalPiSharedScope provides PiSharedScope(
-                            sharedScope,
-                            LocalNavAnimatedContentScope.current,
-                        ),
-                        LocalPiSharedKey provides keyId?.let { PiSharedKeys.settingsRow(it) },
-                    ) {
-                        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                            renderRoute(route)
-                        }
+        // Unified Navigation 3 NavDisplay powered by PiTwoPaneSceneStrategy:
+        // stays mounted across phone / foldable / tablet / desktop resizes without tearing down
+        // ViewModelStore or SaveableStateHolder, and automatically pairs SettingsHome + detail
+        // routes while letting Resources expand full-width.
+        val settingsTwoPaneStrategy = rememberPiTwoPaneSceneStrategy<NavKey>(
+            minWidthClass = PiWidthClass.Medium,
+            useFixedListWidth = true,
+        )
+        SharedTransitionLayout {
+            val sharedScope = this
+            val renderEntry: @Composable (PiSettingsRoute) -> Unit = { route ->
+                val keyId = sharedKeyId(route)
+                CompositionLocalProvider(
+                    LocalPiSharedScope provides PiSharedScope(
+                        sharedScope,
+                        LocalNavAnimatedContentScope.current,
+                    ),
+                    LocalPiSharedKey provides keyId?.let { PiSharedKeys.settingsRow(it) },
+                ) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                        renderRoute(route)
                     }
                 }
-                NavDisplay(
-                    backStack = settingsBackStack,
-                    onBack = {
-                        if (settingsBackStack.size > 1) {
-                            settingsBackStack.removeLastOrNull()
-                        }
-                    },
-                    sharedTransitionScope = sharedScope,
-                    entryDecorators = listOf(
-                        rememberSaveableStateHolderNavEntryDecorator(),
-                        rememberViewModelStoreNavEntryDecorator(),
-                    ),
-                    transitionSpec = { PiNavTransition.horizontal(forward = true) },
-                    popTransitionSpec = { PiNavTransition.horizontal(forward = false) },
-                    predictivePopTransitionSpec = { PiNavTransition.predictivePop() },
-                    entryProvider = entryProvider {
-                        entry<PiSettingsRoute.Home> { renderEntry(it) }
-                        entry<PiSettingsRoute.Models> { renderEntry(it) }
-                        entry<PiSettingsRoute.Resources> { renderEntry(it) }
-                        entry<PiSettingsRoute.Mcp> { renderEntry(it) }
-                        entry<PiSettingsRoute.Runtime> { renderEntry(it) }
-                        entry<PiSettingsRoute.DeviceCapabilities> { renderEntry(it) }
-                        entry<PiSettingsRoute.Licenses> { renderEntry(it) }
-                        entry<PiSettingsRoute.Group> { renderEntry(it) }
-                    },
-                )
             }
+            NavDisplay(
+                backStack = settingsBackStack,
+                onBack = {
+                    if (settingsBackStack.size > 1) {
+                        settingsBackStack.removeLastOrNull()
+                    }
+                },
+                sharedTransitionScope = sharedScope,
+                entryDecorators = listOf(
+                    rememberSaveableStateHolderNavEntryDecorator(),
+                    rememberViewModelStoreNavEntryDecorator(),
+                ),
+                sceneStrategies = listOf(settingsTwoPaneStrategy, SinglePaneSceneStrategy()),
+                transitionSpec = { PiNavTransition.horizontal(forward = true) },
+                popTransitionSpec = { PiNavTransition.horizontal(forward = false) },
+                predictivePopTransitionSpec = { PiNavTransition.predictivePop() },
+                entryProvider = entryProvider {
+                    entry<PiSettingsRoute.Home>(
+                        metadata = PiTwoPaneSceneStrategy.listPane(
+                            detailPlaceholder = {
+                                app.pi.ui.theme.PiTwoPaneEmptyDetail(
+                                    scene = app.pi.ui.components.PiIllustrationScene.Models,
+                                    title = tr("选择一个设置项", "Select a setting"),
+                                    subtitle = tr(
+                                        "从左侧目录进入模型、扩展、外观或运行环境配置。",
+                                        "Choose Models, Extensions, Appearance, or Runtime from the left pane.",
+                                    ),
+                                )
+                            },
+                        ),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.Models>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.Resources> { renderEntry(it) }
+                    entry<PiSettingsRoute.Mcp>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.Runtime>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.DeviceCapabilities>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.Licenses>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                    entry<PiSettingsRoute.Group>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) { renderEntry(it) }
+                },
+            )
         }
     }
 
     if (updateSheetOpen) {
         AppUpdateSheet(
-            onDismiss = { updateSheetOpen = false },
-            onOutcomeUpdated = { updateOutcome = it },
+            onDismiss = { setUpdateSheetOpen(false) },
+            onOutcomeUpdated = { setUpdateOutcome(it) },
         )
     }
 
@@ -677,7 +708,7 @@ fun PiSettingsStack(
     // its sentence is the one worth showing).
     if (restartPrompt) {
         PiSettingsDialog(
-            onDismissRequest = { restartPrompt = false },
+            onDismissRequest = { setRestartPrompt(false) },
             title = tr("重启引擎", "Restart Engine"),
             body = if (isTurnRunning()) {
                 tr(
@@ -693,38 +724,42 @@ fun PiSettingsStack(
             },
             confirmationLabel = tr("重启", "Restart"),
             onConfirm = {
-                restartPrompt = false
+                setRestartPrompt(false)
                 val engine = restartEngine
                 if (engine == null) {
-                    restartNote = tr(
-                        "重启未接入：设置页还没有拿到引擎的重启入口。文件与设置都已保存。",
-                        "Restart unavailable: no engine restart handler is connected. Files and settings have been saved.",
+                    setRestartNote(
+                        tr(
+                            "重启未接入：设置页还没有拿到引擎的重启入口。文件与设置都已保存。",
+                            "Restart unavailable: no engine restart handler is connected. Files and settings have been saved.",
+                        ),
                     )
                 } else {
                     scope.launch {
-                        restartNote = when (val outcome = engine(tr("设置里更改了进程开关", "Process settings changed"), false)) {
-                            is EngineRestartCoordinator.Outcome.Ok ->
-                                tr("引擎已重启，新的进程设置已生效。", "Engine restarted. New process settings are now active.")
+                        setRestartNote(
+                            when (val outcome = engine(tr("设置里更改了进程开关", "Process settings changed"), false)) {
+                                is EngineRestartCoordinator.Outcome.Ok ->
+                                    tr("引擎已重启，新的进程设置已生效。", "Engine restarted. New process settings are now active.")
 
-                            is EngineRestartCoordinator.Outcome.Refused -> outcome.message
-                            is EngineRestartCoordinator.Outcome.Failed -> outcome.message
-                        }
+                                is EngineRestartCoordinator.Outcome.Refused -> outcome.message
+                                is EngineRestartCoordinator.Outcome.Failed -> outcome.message
+                            },
+                        )
                     }
                 }
             },
             dismissalLabel = tr("取消", "Cancel"),
-            onDismissButton = { restartPrompt = false },
+            onDismissButton = { setRestartPrompt(false) },
         )
     }
 
     val restartResult = restartNote
     if (restartResult != null) {
         PiSettingsDialog(
-            onDismissRequest = { restartNote = null },
+            onDismissRequest = { setRestartNote(null) },
             title = tr("重启引擎", "Restart Engine"),
             body = restartResult,
             confirmationLabel = tr("知道了", "OK"),
-            onConfirm = { restartNote = null },
+            onConfirm = { setRestartNote(null) },
         )
     }
 }

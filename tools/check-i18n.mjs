@@ -81,7 +81,10 @@ function walk(dir, out = []) {
   return out;
 }
 
-const ktFiles = walk(join(repo, "app/src/main/kotlin/app/pi/ui"));
+const ktFiles = [
+  ...walk(join(repo, "app/src/main/kotlin/app/pi/ui")),
+  ...walk(join(repo, "core/designsystem/src/main/kotlin/app/pi/ui")),
+];
 let trCalls = 0;
 let bareCjkLines = 0;
 for (const file of ktFiles) {

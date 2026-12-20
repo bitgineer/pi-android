@@ -13,6 +13,7 @@ import app.pi.i18n.PiStrings
 import app.pi.runtime.PiCrashStore
 import app.pi.service.PiEngineService
 import app.pi.di.PiAppContainer
+import app.pi.di.PiAppGraph
 
 /**
  * Process-wide entry point.
@@ -22,8 +23,11 @@ import app.pi.di.PiAppContainer
  */
 class PiApplication : Application() {
 
-    /** Process-wide lazy dependency container (zero cold-start cost). */
-    val container: PiAppContainer by lazy { PiAppContainer(this) }
+    /** Process-wide compile-time verified Metro DI dependency graph (zero cold-start cost). */
+    val graph: PiAppGraph by lazy { PiAppGraph.create(this) }
+
+    /** Compatibility alias for callers reading `application.container`. */
+    val container: PiAppContainer get() = graph
 
     override fun onCreate() {
         super.onCreate()

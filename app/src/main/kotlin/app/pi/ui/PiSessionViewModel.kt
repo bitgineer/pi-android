@@ -416,8 +416,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
-    internal val container: PiAppContainer =
-        (app as? app.pi.PiApplication)?.container ?: PiAppContainer(app)
+    internal val container: PiAppContainer = app.pi.ui.navigation.containerOf(app)
     internal val settingsRepo = container.settings
     internal val workspaceRepo = container.workspaces
     internal val sessionLibraryRepo = container.sessionLibrary

@@ -126,7 +126,7 @@ fun stateToneColor(tone: StateTone, palette: PiPalette): Color = when (tone) {
  * [stateToneColor]. `就绪` is success, the two stopped states are error, and every busy verb
  * (including 启动中 / 排队中) is warning.
  */
-internal fun engineStateTone(label: String): StateTone = when (label) {
+fun engineStateTone(label: String): StateTone = when (label) {
     "就绪", "Ready" -> StateTone.Success
     "引擎已退出", "引擎已停止", "Engine exited", "Engine stopped" -> StateTone.Error
     else -> StateTone.Warning

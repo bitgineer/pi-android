@@ -41,9 +41,9 @@ jobs:
             yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run :protocol and :app JVM unit tests
+      - name: Run :protocol, :core:common, :core:designsystem and :app JVM unit tests
         run: |
-          ./gradlew :protocol:test :app:testDebugUnitTest \
+          ./gradlew :protocol:test :core:common:testDebugUnitTest :core:designsystem:testDebugUnitTest :app:testDebugUnitTest \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8" \
             -Dorg.gradle.parallel=true \
             -Dorg.gradle.workers.max=4 \
@@ -57,6 +57,8 @@ jobs:
           name: jvm-test-reports
           path: |
             protocol/build/reports/tests/test
+            core/common/build/reports/tests/testDebugUnitTest
+            core/designsystem/build/reports/tests/testDebugUnitTest
             app/build/reports/tests/testDebugUnitTest
           if-no-files-found: ignore
 

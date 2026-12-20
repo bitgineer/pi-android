@@ -54,14 +54,14 @@ enum class PiWidthClass {
 }
 
 /** Pure Material window-width classifier (600 / 840 dp breakpoints) for unit testing and adaptive UI. */
-internal fun classifyWindowWidth(widthDp: Int): PiWidthClass = when {
+fun classifyWindowWidth(widthDp: Int): PiWidthClass = when {
     widthDp < 600 -> PiWidthClass.Compact
     widthDp < 840 -> PiWidthClass.Medium
     else -> PiWidthClass.Expanded
 }
 
 /** Pure height classifier: windows shorter than 480 dp (landscape phones, split-screen) need compact chrome. */
-internal fun isShortWindowHeight(heightDp: Int): Boolean = heightDp < 480
+fun isShortWindowHeight(heightDp: Int): Boolean = heightDp < 480
 
 /**
  * Current window width in dp via Compose 1.13 [LocalWindowInfo.current.containerDpSize],

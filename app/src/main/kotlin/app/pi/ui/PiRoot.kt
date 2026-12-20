@@ -134,16 +134,20 @@ import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.scene.SinglePaneSceneStrategy
 import androidx.navigation3.ui.NavDisplay
 import app.pi.ui.navigation.PiRoute
 import app.pi.ui.navigation.ChatRouteViewModel
+import app.pi.ui.navigation.PiTwoPaneSceneStrategy
 import app.pi.ui.navigation.SettingsRouteViewModel
 import app.pi.ui.navigation.WorkbenchRouteViewModel
 import app.pi.ui.navigation.navigateSingleTop
 import app.pi.ui.navigation.popToRoot
+import app.pi.ui.navigation.rememberPiTwoPaneSceneStrategy
 
 /**
  * Which of the two views the session overlay opens on.
@@ -820,6 +824,11 @@ fun PiRoot() {
         modifier = if (ownIme || suppressStaleImePadding) Modifier else Modifier.imePadding(),
     ) { padding ->
         Box(Modifier.fillMaxSize()) {
+            val rootTwoPaneStrategy = rememberPiTwoPaneSceneStrategy<NavKey>(
+                minWidthClass = PiWidthClass.Expanded,
+                useFixedListWidth = false,
+                listWeight = 0.50f,
+            )
             SharedTransitionLayout {
                 NavDisplay(
                     backStack = backStack,
@@ -834,19 +843,24 @@ fun PiRoot() {
                         rememberSaveableStateHolderNavEntryDecorator(),
                         rememberViewModelStoreNavEntryDecorator(),
                     ),
+                    sceneStrategies = listOf(rootTwoPaneStrategy, SinglePaneSceneStrategy()),
                     transitionSpec = { PiNavTransition.horizontal(forward = true) },
                     popTransitionSpec = { PiNavTransition.horizontal(forward = false) },
                     predictivePopTransitionSpec = { PiNavTransition.predictivePop() },
                     entryProvider = entryProvider {
-                    entry<PiRoute.Chat> {
+                    entry<PiRoute.Chat>(
+                        metadata = PiTwoPaneSceneStrategy.listPane(),
+                    ) {
                         val chatVm: ChatRouteViewModel = viewModel()
+                        val chatChrome by chatVm.uiState.collectAsStateWithLifecycle()
                         val expandedLayout = piWidthClass() == PiWidthClass.Expanded
-                        var wideSidebarOpen by rememberSaveable { mutableStateOf(true) }
+                        val inDualPaneWithDetail = expandedLayout && backStack.size > 1
+                        val showSessionsRail = expandedLayout && !inDualPaneWithDetail && chatChrome.wideSidebarOpen
                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                            if (expandedLayout) {
+                            if (expandedLayout && !inDualPaneWithDetail) {
                                 Row(Modifier.fillMaxSize()) {
                                     AnimatedVisibility(
-                                        visible = wideSidebarOpen,
+                                        visible = showSessionsRail,
                                         enter = expandHorizontally(PiMotion.standard()) + fadeIn(PiMotion.quick()),
                                         exit = shrinkHorizontally(PiMotion.standard()) + fadeOut(PiMotion.quick()),
                                     ) {
@@ -856,7 +870,7 @@ fun PiRoot() {
                                                     contentPadding = padding,
                                                     session = session,
                                                     onOpenChat = { latestDismissIme() },
-                                                    onBack = { wideSidebarOpen = false },
+                                                    onBack = { chatVm.setWideSidebarOpen(false) },
                                                     initialView = SessionsView.List,
                                                 )
                                             }
@@ -874,7 +888,7 @@ fun PiRoot() {
                                             session = session,
                                             onOpenSessions = {
                                                 latestDismissIme()
-                                                wideSidebarOpen = !wideSidebarOpen
+                                                chatVm.toggleWideSidebar()
                                             },
                                             onOpenWorkspace = openWorkspace,
                                             onOpenSettings = openSettings,
@@ -887,7 +901,7 @@ fun PiRoot() {
                                     session = session,
                                     onOpenSessions = {
                                         latestDismissIme()
-                                        chatVm.navOverlay.raiseOverlay(OverlaySlot.SessionList, OverlayView.List)
+                                        chatVm.openSessionsOverlay()
                                     },
                                     onOpenWorkspace = openWorkspace,
                                     onOpenSettings = openSettings,
@@ -895,21 +909,25 @@ fun PiRoot() {
                             }
                         }
                     }
-                    entry<PiRoute.Workbench> {
+                    entry<PiRoute.Workbench>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) {
                         val workbenchVm: WorkbenchRouteViewModel = viewModel()
                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                         ProjectScreen(
                             contentPadding = padding,
                             session = session,
                             onBack = {
-                                workbenchVm.navOverlay.discardPendingNav()
+                                workbenchVm.discardPendingNav()
                                 openChat()
                             },
                         )
                     }
 
                     }
-                    entry<PiRoute.Settings> {
+                    entry<PiRoute.Settings>(
+                        metadata = PiTwoPaneSceneStrategy.detailPane(),
+                    ) {
                         val settingsVm: SettingsRouteViewModel = viewModel()
                         val scopedTheme by settingsVm.theme.collectAsStateWithLifecycle()
                         val scopedThemeEntries by settingsVm.themeEntries.collectAsStateWithLifecycle()
@@ -932,6 +950,7 @@ fun PiRoot() {
                         PiSettingsStack(
                             contentPadding = padding,
                             onBack = openChat,
+                            settingsVm = settingsVm,
                             extensionsAccess = session::extensionsAccess,
                             store = remember(session, scopedStoreVersion) { session.settingsStoreForSettingsUi() },
                             knownThemes = scopedThemeEntries,

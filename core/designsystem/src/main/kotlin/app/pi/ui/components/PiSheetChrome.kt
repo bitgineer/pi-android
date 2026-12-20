@@ -16,7 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import app.pi.ui.settings.PiSettingsMetrics
 
 /**
  * 底部弹层「看起来是同一个东西」的那一层：视觉常量、把手、视觉壳。
@@ -25,7 +24,7 @@ import app.pi.ui.settings.PiSettingsMetrics
  * 彻底移除 Material3 `ModalBottomSheet` 的 `Hidden` 态隐形窗口竞态，视觉常量、圆角、
  * 顶部细描边与把手全部由此文件唯一定义。
  */
-internal object PiSheetChromeMetrics {
+object PiSheetChromeMetrics {
 
     /**
      * 顶部圆角 24（只圆上面两个角）：弹层是独立一档，不跟卡片/输入的 8/10 走。
@@ -50,14 +49,14 @@ internal object PiSheetChromeMetrics {
     val handleBottomGap: Dp = 6.dp
 
     /** 头部 `12px 14px 8px`；14 与设置面的页边同值。 */
-    val headTop: Dp = PiSettingsMetrics.sheetHeadTop
-    val headBottom: Dp = PiSettingsMetrics.sheetHeadBottom
-    val headHorizontal: Dp = PiSettingsMetrics.pageHorizontal
+    val headTop: Dp = 12.dp
+    val headBottom: Dp = 8.dp
+    val headHorizontal: Dp = 14.dp
 
     /** 页脚 `10px 14px 14px`。 */
-    val footerTop: Dp = PiSettingsMetrics.sheetFooterTop
-    val footerBottom: Dp = PiSettingsMetrics.sheetFooterBottom
-    val footerHorizontal: Dp = PiSettingsMetrics.pageHorizontal
+    val footerTop: Dp = 10.dp
+    val footerBottom: Dp = 14.dp
+    val footerHorizontal: Dp = 14.dp
 
     /**
      * 遮罩 `0x52`（82/255 ≈ 32%）黑。

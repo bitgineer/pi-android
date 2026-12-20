@@ -58,6 +58,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.retain.RetainedEffect
+import androidx.compose.runtime.retain.retain
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -752,7 +754,8 @@ internal fun PiMediaPlayerSurface(
     var hudSummary by remember(file.absolutePath) { mutableStateOf("") }
     var audioWaveform by remember(file.absolutePath) { mutableStateOf<List<Float>>(emptyList()) }
 
-    val playerResult = remember(file.absolutePath) {
+    // Compose 1.13 retain {}: keeps ExoPlayer warm across rotations, fold/unfold, and Android 17 desktop resizes.
+    val playerResult = retain(file.absolutePath) {
         runSuspendCatching<Player> {
             val audioAttrs = AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -903,7 +906,15 @@ internal fun PiMediaPlayerSurface(
         runSuspendCatching { activePlayer.addListener(listener) }
         onDispose {
             runSuspendCatching { activePlayer.removeListener(listener) }
-            runSuspendCatching { activePlayer.release() }
+        }
+    }
+
+    RetainedEffect(player) {
+        val activePlayer = player
+        onRetire {
+            if (activePlayer != null) {
+                runSuspendCatching { activePlayer.release() }
+            }
         }
     }
 

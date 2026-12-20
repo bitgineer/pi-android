@@ -99,7 +99,7 @@ internal data class PiScaledDensity(
     override fun Dp.toSp(): TextUnit = with(base) { this@toSp.toSp() }
 }
 
-internal fun unwrapBaseDensity(density: Density): Density {
+fun unwrapBaseDensity(density: Density): Density {
     var current = density
     while (current is PiScaledDensity) {
         current = current.base

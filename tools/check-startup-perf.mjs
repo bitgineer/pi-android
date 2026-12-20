@@ -191,19 +191,52 @@ check(
 
 const piRootKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/PiRoot.kt"), "utf8");
 check(
-  "PiRoot.kt reports TTFD via ReportDrawnWhen & supports Expanded two-pane Chat",
-  piRootKt.includes("ReportDrawnWhen") && piRootKt.includes("PiWidthClass.Expanded"),
-  "PiRoot.kt must report Time-To-Full-Display via ReportDrawnWhen and adapt Chat to Expanded windows",
+  "PiRoot.kt reports TTFD via ReportDrawnWhen & uses Navigation 3 PiTwoPaneSceneStrategy",
+  piRootKt.includes("ReportDrawnWhen") &&
+    piRootKt.includes("PiWidthClass.Expanded") &&
+    piRootKt.includes("PiTwoPaneSceneStrategy"),
+  "PiRoot.kt must report Time-To-Full-Display via ReportDrawnWhen and wire PiTwoPaneSceneStrategy",
 );
 
-const windowClassKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt"), "utf8");
+const settingsStackKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/settings/PiSettingsStack.kt"), "utf8");
 check(
-  "PiWindowClass.kt uses Compose 1.13 LocalWindowInfo.current.containerDpSize",
+  "PiSettingsStack.kt uses unified Navigation 3 PiTwoPaneSceneStrategy",
+  settingsStackKt.includes("PiTwoPaneSceneStrategy") && settingsStackKt.includes("sceneStrategies ="),
+  "PiSettingsStack.kt must render two-pane settings via Navigation 3 PiTwoPaneSceneStrategy instead of bypassing NavDisplay",
+);
+
+const appGraphKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/di/PiAppGraph.kt"), "utf8");
+check(
+  "Metro compile-time @DependencyGraph wired in PiAppGraph",
+  appGraphKt.includes("@DependencyGraph(AppScope::class)") && appGraphKt.includes("createGraphFactory"),
+  "PiAppGraph.kt must use Metro @DependencyGraph(AppScope::class)",
+);
+
+check(
+  "MainActivity.kt installs AndroidX Core SplashScreen",
+  mainActKt.includes("installSplashScreen()"),
+  "MainActivity.onCreate() must call installSplashScreen()",
+);
+
+const mediaPlayerKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/blocks/PiMediaPlayer.kt"), "utf8");
+check(
+  "PiMediaPlayer.kt retains ExoPlayer via Compose 1.13 retain {} + RetainedEffect",
+  mediaPlayerKt.includes("retain(file.absolutePath)") && mediaPlayerKt.includes("RetainedEffect(player)"),
+  "PiMediaPlayer.kt must retain ExoPlayer across config/resize changes using retain {} + RetainedEffect",
+);
+
+const windowClassKt = readFileSync(
+  join(repo, "core/designsystem/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt"),
+  "utf8",
+);
+check(
+  "PiWindowClass.kt lives in :core:designsystem and uses LocalWindowInfo.current.containerDpSize",
   windowClassKt.includes("LocalWindowInfo.current.containerDpSize"),
-  "PiWindowClass.kt must source window size from LocalWindowInfo.current.containerDpSize",
+  "PiWindowClass.kt in :core:designsystem must source window size from LocalWindowInfo.current.containerDpSize",
 );
 
 function walkKt(dir, out = []) {
+  if (!existsSync(dir)) return out;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) walkKt(full, out);
@@ -212,14 +245,18 @@ function walkKt(dir, out = []) {
   return out;
 }
 
-const mainKtFiles = walkKt(join(repo, "app/src/main/kotlin"));
+const mainKtFiles = [
+  ...walkKt(join(repo, "app/src/main/kotlin")),
+  ...walkKt(join(repo, "core/common/src/main/kotlin")),
+  ...walkKt(join(repo, "core/designsystem/src/main/kotlin")),
+];
 const legacyBackHits = [];
 const legacyScreenDimHits = [];
 for (const file of mainKtFiles) {
   const src = readFileSync(file, "utf8");
   const rel = file.slice(repo.length + 1);
   if (/(^|[^\w])BackHandler\s*\(/m.test(src)) legacyBackHits.push(rel);
-  if (rel !== "app/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt" &&
+  if (rel !== "core/designsystem/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt" &&
       /LocalConfiguration\.current\.screen(Width|Height)Dp/.test(src)) {
     legacyScreenDimHits.push(rel);
   }

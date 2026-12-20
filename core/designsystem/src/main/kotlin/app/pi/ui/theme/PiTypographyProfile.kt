@@ -104,16 +104,16 @@ data class PiTypographyProfile(
         if (allowLigatures && codeLigatures) PiFontFeatures.CODE_LIGATURES_ON else PiFontFeatures.CODE_LIGATURES_OFF
 
     fun codeFontResRegular(): Int =
-        if (codeFont == CODE_GEIST_MONO) app.pi.R.font.geist_mono_regular else app.pi.R.font.jetbrains_mono_regular
+        if (codeFont == CODE_GEIST_MONO) app.pi.designsystem.R.font.geist_mono_regular else app.pi.designsystem.R.font.jetbrains_mono_regular
 
     fun codeFontResBold(): Int =
-        if (codeFont == CODE_GEIST_MONO) app.pi.R.font.geist_mono_bold else app.pi.R.font.jetbrains_mono_bold
+        if (codeFont == CODE_GEIST_MONO) app.pi.designsystem.R.font.geist_mono_bold else app.pi.designsystem.R.font.jetbrains_mono_bold
 
     fun codeFontResItalic(): Int =
-        if (codeFont == CODE_GEIST_MONO) app.pi.R.font.geist_mono_italic else app.pi.R.font.jetbrains_mono_italic
+        if (codeFont == CODE_GEIST_MONO) app.pi.designsystem.R.font.geist_mono_italic else app.pi.designsystem.R.font.jetbrains_mono_italic
 
     fun codeFontResBoldItalic(): Int =
-        if (codeFont == CODE_GEIST_MONO) app.pi.R.font.geist_mono_bold_italic else app.pi.R.font.jetbrains_mono_bold_italic
+        if (codeFont == CODE_GEIST_MONO) app.pi.designsystem.R.font.geist_mono_bold_italic else app.pi.designsystem.R.font.jetbrains_mono_bold_italic
 
     /** Subtly scaled-down profile for expanded reasoning blocks so they read cleanly yet stay subordinate to answers. */
     fun forThinking(): PiTypographyProfile {

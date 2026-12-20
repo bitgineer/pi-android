@@ -17,7 +17,7 @@ import kotlin.math.hypot
  *  - contrast lifting ([PiContrast.ensure]) adjusts perceptual lightness at constant hue
  *    instead of twisting reds into pink or blues into purple.
  */
-internal object PiContrast {
+object PiContrast {
 
     /** Convert an opaque Compose [Color] into 8-bit [Rgb]. */
     fun toRgb(color: Color): Rgb = Rgb(

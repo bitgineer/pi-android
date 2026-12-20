@@ -14,4 +14,11 @@
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
     </style>
+
+    <!-- AndroidX Core SplashScreen starting theme; transitions seamlessly into Theme.Pi on first frame. -->
+    <style name="Theme.Pi.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/pi_window_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/Theme.Pi</item>
+    </style>
 </resources>

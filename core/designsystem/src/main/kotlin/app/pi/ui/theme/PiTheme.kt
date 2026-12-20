@@ -31,7 +31,7 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.pi.R
+import app.pi.designsystem.R
 
 /**
  * Spacing and shape scale.
@@ -389,7 +389,7 @@ val PiProseFamily: FontFamily = FontFamily(
  * an error); if it renames one, the build fails loudly here rather than silently
  * reverting the app to the platform default.
  */
-internal val piLineHeightStyle: LineHeightStyle = LineHeightStyle(
+val piLineHeightStyle: LineHeightStyle = LineHeightStyle(
     alignment = LineHeightStyle.Alignment.Center,
     trim = LineHeightStyle.Trim.Both,
     mode = LineHeightStyle.Mode.PerLine,
@@ -403,7 +403,7 @@ internal val piLineHeightStyle: LineHeightStyle = LineHeightStyle(
  * `shifted` / `leadingScaled` / `PiMarkdownTheme`'s `base.copy(...)` all use)
  * preserves both fields, so a scaled or recoloured role keeps them.
  */
-internal fun TextStyle.piPrecise(): TextStyle = copy(
+fun TextStyle.piPrecise(): TextStyle = copy(
     platformStyle = PlatformTextStyle(includeFontPadding = false),
     lineHeightStyle = piLineHeightStyle,
 )
@@ -550,7 +550,7 @@ object PiTheme {
  * ratio (eliminating the legacy `luminance < 0.34` threshold bug on warm amber/terracotta/
  * mint/gold accents in the `0.18..0.34` luminance band).
  */
-internal fun PiPalette.contrastOn(background: Color): Color {
+fun PiPalette.contrastOn(background: Color): Color {
     val darkTheme = PiContrast.luminance(pageBg) < 0.5
     val lightInk = PiContrast.mixOklab(Color.White, if (darkTheme) text else pageBg, 0.12f)
     val darkInk = PiContrast.mixOklab(Color(0xFF0E1014), if (darkTheme) pageBg else text, 0.24f)
@@ -577,7 +577,7 @@ internal fun PiPalette.contrastOn(background: Color): Color {
  *     recessed controls (`surfaceContainer`, `surfaceDim`, `surfaceContainerHighest`) crisp
  *     tonal separation in the same paper hue.
  */
-internal fun PiPalette.toColorScheme(): androidx.compose.material3.ColorScheme {
+fun PiPalette.toColorScheme(): androidx.compose.material3.ColorScheme {
     val isDark = PiContrast.luminance(pageBg) < 0.5
     val scheme = if (isDark) darkColorScheme() else lightColorScheme()
     val onAccent = contrastOn(accent)
