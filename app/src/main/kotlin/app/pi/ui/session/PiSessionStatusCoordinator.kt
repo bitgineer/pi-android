@@ -4,7 +4,7 @@ import app.pi.engine.PiEngineSession
 import app.pi.i18n.tr
 import app.pi.ui.Boot
 import app.pi.ui.PiSessionViewModel
-import app.pi.ui.QueueMode
+import app.pi.protocol.QueueMode
 import app.pi.ui.extension.chromeText
 import java.io.File
 

@@ -778,7 +778,7 @@ internal fun WorkspaceNameDialog(
                 ),
             contentAlignment = Alignment.CenterStart,
         ) {
-            androidx.compose.foundation.text.BasicTextField(
+            app.pi.ui.components.PiStateBasicTextField(
                 value = field,
                 onValueChange = { field = it },
                 modifier = Modifier

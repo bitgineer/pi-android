@@ -1,5 +1,7 @@
 package app.pi.ui.chat
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -170,7 +172,7 @@ fun ModelPickerSheet(
                     tint = palette.muted,
                     contentDescription = null,
                 )
-                BasicTextField(
+                PiStateBasicTextField(
                     value = filter,
                     onValueChange = { filter = it },
                     modifier = Modifier.weight(1f),

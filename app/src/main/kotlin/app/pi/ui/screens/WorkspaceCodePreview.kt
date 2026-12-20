@@ -1,5 +1,7 @@
 package app.pi.ui.screens
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import app.pi.concurrency.runSuspendCatching
 import app.pi.concurrency.rethrowIfCancellation
 import app.pi.ui.theme.PiPredictiveBackHandler
@@ -336,7 +338,7 @@ internal fun CodeBody(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    BasicTextField(
+                    PiStateBasicTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier

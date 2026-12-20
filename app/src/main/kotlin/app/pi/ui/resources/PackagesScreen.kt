@@ -1,5 +1,7 @@
 package app.pi.ui.resources
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -145,6 +147,7 @@ internal fun PackagesScreen(
             } catch (e: HostException) {
                 failure = e.message ?: e.code
             } catch (e: Exception) {
+                e.rethrowIfCancellation()
                 failure = e.message ?: tr("$opName 失败", "$opName failed")
             }
             busy = null

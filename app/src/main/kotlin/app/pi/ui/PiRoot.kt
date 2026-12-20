@@ -54,6 +54,7 @@ import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piPressScale
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +62,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.computedStateOf
@@ -120,6 +122,7 @@ import app.pi.ui.theme.LocalPiSharedKey
 import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiPanes
+import app.pi.ui.theme.PiSharedScope
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.PiWidthClass
@@ -139,6 +142,7 @@ import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.scene.SinglePaneSceneStrategy
+import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import app.pi.ui.navigation.PiRoute
 import app.pi.ui.navigation.ChatRouteViewModel
@@ -316,13 +320,13 @@ fun PiTopBar(
                         val sharedKey = LocalPiSharedKey.current
                         Text(
                             title,
-                            modifier = if (sharedScope != null && sharedKey != null) {
+                            modifier = (if (sharedScope != null && sharedKey != null) {
                                 with(sharedScope.shared) {
                                     piSharedBounds(sharedKey, sharedScope.visibility)
                                 }
                             } else {
                                 Modifier
-                            },
+                            }).semantics { heading() },
                             style = PiType.topBarTitle,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -830,6 +834,7 @@ fun PiRoot() {
                 listWeight = 0.50f,
             )
             SharedTransitionLayout {
+                val rootSharedScope = this
                 NavDisplay(
                     backStack = backStack,
                     onBack = {
@@ -838,7 +843,7 @@ fun PiRoot() {
                             backStack.removeLastOrNull()
                         }
                     },
-                    sharedTransitionScope = this,
+                    sharedTransitionScope = rootSharedScope,
                     entryDecorators = listOf(
                         rememberSaveableStateHolderNavEntryDecorator(),
                         rememberViewModelStoreNavEntryDecorator(),
@@ -856,6 +861,14 @@ fun PiRoot() {
                         val expandedLayout = piWidthClass() == PiWidthClass.Expanded
                         val inDualPaneWithDetail = expandedLayout && backStack.size > 1
                         val showSessionsRail = expandedLayout && !inDualPaneWithDetail && chatChrome.wideSidebarOpen
+                        val navAnimScope = LocalNavAnimatedContentScope.current
+                        CompositionLocalProvider(
+                            LocalPiSharedScope provides if (!inDualPaneWithDetail) {
+                                PiSharedScope(rootSharedScope, navAnimScope)
+                            } else {
+                                null
+                            },
+                        ) {
                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                             if (expandedLayout && !inDualPaneWithDetail) {
                                 Row(Modifier.fillMaxSize()) {
@@ -908,11 +921,22 @@ fun PiRoot() {
                                 )
                             }
                         }
+                        }
                     }
                     entry<PiRoute.Workbench>(
                         metadata = PiTwoPaneSceneStrategy.detailPane(),
                     ) {
                         val workbenchVm: WorkbenchRouteViewModel = viewModel()
+                        val expandedLayout = piWidthClass() == PiWidthClass.Expanded
+                        val inDualPaneWithDetail = expandedLayout && backStack.size > 1
+                        val navAnimScope = LocalNavAnimatedContentScope.current
+                        CompositionLocalProvider(
+                            LocalPiSharedScope provides if (!inDualPaneWithDetail) {
+                                PiSharedScope(rootSharedScope, navAnimScope)
+                            } else {
+                                null
+                            },
+                        ) {
                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                         ProjectScreen(
                             contentPadding = padding,
@@ -922,7 +946,8 @@ fun PiRoot() {
                                 openChat()
                             },
                         )
-                    }
+                        }
+                        }
 
                     }
                     entry<PiRoute.Settings>(

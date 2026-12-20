@@ -1,5 +1,7 @@
 package app.pi.ui.screens
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -504,7 +506,7 @@ private fun ExternalNewFolderDialog(
                 ),
             contentAlignment = Alignment.CenterStart,
         ) {
-            BasicTextField(
+            PiStateBasicTextField(
                 value = name,
                 onValueChange = { name = it },
                 modifier = Modifier

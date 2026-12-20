@@ -1,5 +1,7 @@
 package app.pi.ui.render.rich.svg
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.graphics.Picture
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -504,6 +506,7 @@ private fun piSvgPrepare(source: String, requestedWidthPx: Int): PiSvgDraw {
     val svg = try {
         SVG.getFromString(PiSvgFit.compat(safe))
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiSvgDraw.Unavailable(tr("SVG 解析失败：${error.message ?: error::class.java.simpleName}", "SVG parse failed: ${error.message ?: error::class.java.simpleName}"))
     }
     PiSvgFit.fill(svg)
@@ -524,6 +527,7 @@ private fun piSvgPrepare(source: String, requestedWidthPx: Int): PiSvgDraw {
         // 例外即失败：`renderToPicture` 抛异常时不会有半张图交回来。
         svg.renderToPicture(baseWidth, baseHeight)
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiSvgDraw.Unavailable(tr("SVG 绘制失败：${error.message ?: error::class.java.simpleName}", "SVG render failed: ${error.message ?: error::class.java.simpleName}"))
     }
     return PiSvgDraw.Ready(
@@ -579,6 +583,7 @@ private fun piSvgAspect(svg: SVG): Float {
     val viewBox = try {
         svg.getDocumentViewBox()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         null
     }
     if (viewBox != null && viewBox.width() > 0f && viewBox.height() > 0f) {
@@ -588,6 +593,7 @@ private fun piSvgAspect(svg: SVG): Float {
     val declared = try {
         svg.getDocumentAspectRatio()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         -1f
     }
     if (declared.isFinite() && declared > 0f) return declared.coerceIn(0.02f, 50f)

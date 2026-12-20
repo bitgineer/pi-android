@@ -39,7 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.computedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -282,7 +282,7 @@ fun DeviceCapabilityScreen(
 
     val listState = rememberLazyListState()
     val played = remember { mutableSetOf<Any>() }
-    val scrolled by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+    val scrolled by remember(listState) { computedStateOf { listState.canScrollBackward } }
     val allStates = listOf(snapshot.mediaLibrary, snapshot.videoEngine, snapshot.gpuRenderer, snapshot.shizukuShell)
     val usableCount = allStates.count { it.usable }
     val enabledCount = allStates.count { it.enabled }

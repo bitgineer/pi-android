@@ -1,5 +1,7 @@
 package app.pi.ui.settings
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -911,7 +913,7 @@ internal fun PiEditorField(
             horizontalArrangement = Arrangement.spacedBy(PiSpacing.inline),
         ) {
             if (leading != null) leading()
-            BasicTextField(
+            PiStateBasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier

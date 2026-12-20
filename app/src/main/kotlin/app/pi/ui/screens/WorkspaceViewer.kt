@@ -67,7 +67,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiSkeletonBlock
 import app.pi.ui.components.PiSpinner
+import app.pi.ui.components.rememberPiShimmerPhase
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -651,6 +657,10 @@ private fun ViewerTopBar(
             Column(Modifier.weight(1f)) {
                 Text(
                     name,
+                    modifier = Modifier.semantics {
+                        heading()
+                        testTag = "workspace_viewer_title"
+                    },
                     style = PiTheme.text.mono.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -906,20 +916,29 @@ private fun ViewerBody(
 
 @Composable
 internal fun LoadingBody() {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            PiSpinner(
-                size = 18.dp,
-                strokeWidth = 2.dp,
-                color = PiTheme.palette.muted,
-            )
-            Text(
-                tr("正在读取…", "Loading…"),
-                style = PiTheme.text.prose,
-                color = PiTheme.palette.muted,
+    val shimmer = rememberPiShimmerPhase()
+    val loadingDesc = tr("正在读取…", "Loading…")
+    val lineFractions = remember { floatArrayOf(0.86f, 0.64f, 0.92f, 0.52f, 0.78f, 0.71f, 0.44f, 0.88f) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .semantics { contentDescription = loadingDesc }
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        PiSkeletonBlock(
+            modifier = Modifier
+                .fillMaxWidth(0.42f)
+                .height(18.dp),
+            phase = shimmer,
+        )
+        Spacer(Modifier.height(4.dp))
+        for (fraction in lineFractions) {
+            PiSkeletonBlock(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .height(12.dp),
+                phase = shimmer,
             )
         }
     }

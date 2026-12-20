@@ -55,7 +55,7 @@ internal fun LazyListScope.chatTranscriptItems(
     currentMatchSourceRow: Int,
     latestFollowing: Boolean,
     tail: TailFollow,
-    nowMs: Long,
+    nowMs: Long?,
     pairedDiffByCallId: StableToolDiffMap,
     freshRowKeys: Set<String>,
     restoring: Boolean,

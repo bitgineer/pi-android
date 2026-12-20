@@ -1,5 +1,7 @@
 package app.pi.ui.blocks
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import app.pi.ui.theme.PiMotion
 
 import android.content.ClipData
@@ -1279,6 +1281,7 @@ private fun saveImage(context: Context, image: PiImageViewerSource): String = tr
 } catch (error: DeviceActionException) {
     tr("保存失败：${error.denial.reason}", "Save failed: ${error.denial.reason}") + (error.denial.hint?.let { " $it" } ?: "")
 } catch (error: Exception) {
+    error.rethrowIfCancellation()
     tr("保存失败：${error::class.java.simpleName}: ${error.message}", "Save failed: ${error::class.java.simpleName}: ${error.message}")
 }
 

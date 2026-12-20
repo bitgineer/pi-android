@@ -191,7 +191,7 @@ fun ContextSheet(
                                     }
                                 }
                                 if (showInstructionsInput || compactInstructions.isNotEmpty()) {
-                                    androidx.compose.foundation.text.BasicTextField(
+                                    app.pi.ui.components.PiStateBasicTextField(
                                         value = compactInstructions,
                                         onValueChange = { compactInstructions = it },
                                         modifier = Modifier

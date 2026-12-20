@@ -1,5 +1,7 @@
 package app.pi.bridge
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -181,6 +183,7 @@ internal class PiImageRequestPolicy<K : Any, V : Any>(
             pending.result.completeExceptionally(cancel)
             return
         } catch (error: Exception) {
+            error.rethrowIfCancellation()
             // loader 自己抛（而不是返回 Result.failure）也算一次失败：下面的 finish 会把它
             // 记进负缓存，而不是让它变成一条永远悬着的条目。
             Result.failure(error)

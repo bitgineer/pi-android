@@ -1,5 +1,7 @@
 package app.pi.ui.render.rich.svg
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.graphics.Picture
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -532,6 +534,7 @@ private fun piMathDrawSvg(result: PiSvgResult.Ok, requestedWidthPx: Int): PiMath
     val svg = try {
         SVG.getFromString(PiSvgFit.compat(result.svg))
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiMathDraw.Unavailable(tr("公式 SVG 解析失败：${error.message ?: error::class.java.simpleName}", "Formula SVG parse failed: ${error.message ?: error::class.java.simpleName}"))
     }
     PiSvgFit.fill(svg, result.widthPx, result.heightPx)
@@ -551,6 +554,7 @@ private fun piMathDrawSvg(result: PiSvgResult.Ok, requestedWidthPx: Int): PiMath
     val picture = try {
         svg.renderToPicture(baseWidth, baseHeight)
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiMathDraw.Unavailable(tr("公式 SVG 绘制失败：${error.message ?: error::class.java.simpleName}", "Formula SVG render failed: ${error.message ?: error::class.java.simpleName}"))
     }
     return PiMathDraw.Ready(
@@ -576,6 +580,7 @@ private fun piMathAspect(svg: SVG, result: PiSvgResult.Ok): Float {
     val viewBox = try {
         svg.getDocumentViewBox()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         null
     }
     if (viewBox != null && viewBox.width() > 0f && viewBox.height() > 0f) {
@@ -585,6 +590,7 @@ private fun piMathAspect(svg: SVG, result: PiSvgResult.Ok): Float {
     val declared = try {
         svg.getDocumentAspectRatio()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         -1f
     }
     if (declared.isFinite() && declared > 0f) return declared.coerceIn(0.02f, 50f)

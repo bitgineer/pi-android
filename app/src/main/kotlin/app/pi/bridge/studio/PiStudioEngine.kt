@@ -959,10 +959,10 @@ object PiStudioEngine {
 
     internal fun collectResultWarnings(
         ir: StudioTimelineIr.TimelineIr,
-        plan: StudioSmartPlanner.ExecutionPlan,
-        extraWarnings: List<String> = emptyList(),
-    ): Pair<List<String>, List<StudioTimelineIr.LintIssue>> =
-        StudioMedia3Pipeline.collectResultWarnings(ir, plan, extraWarnings)
+        planWarnings: List<String> = emptyList(),
+        runtimeWarnings: List<String> = emptyList(),
+    ): Pair<List<String>, JSONArray> =
+        StudioMedia3Pipeline.collectResultWarnings(ir, planWarnings, runtimeWarnings)
 
     fun trimMemory(context: Context, aggressive: Boolean) {
         StudioSegmentCache.clear(context, aggressive = aggressive)

@@ -255,6 +255,8 @@ const mainKtFiles = [
 ];
 const legacyBackHits = [];
 const legacyScreenDimHits = [];
+const legacyTextFieldHits = [];
+const legacyScrollDerivedHits = [];
 for (const file of mainKtFiles) {
   const src = readFileSync(file, "utf8");
   const rel = file.slice(repo.length + 1);
@@ -262,6 +264,12 @@ for (const file of mainKtFiles) {
   if (rel !== "core/designsystem/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt" &&
       /LocalConfiguration\.current\.screen(Width|Height)Dp/.test(src)) {
     legacyScreenDimHits.push(rel);
+  }
+  if (/(^|[^\w])BasicTextField\s*\(\s*value\s*=/m.test(src)) {
+    legacyTextFieldHits.push(rel);
+  }
+  if (/derivedStateOf\s*\{\s*listState\.canScrollBackward\s*\}/.test(src)) {
+    legacyScrollDerivedHits.push(rel);
   }
 }
 check(
@@ -274,6 +282,48 @@ check(
   legacyScreenDimHits.length === 0,
   `Use piWindowWidthDp()/piWindowHeightDp() in: ${legacyScreenDimHits.join(", ")}`,
 );
+check(
+  "Zero legacy BasicTextField(value = ...) calls (100% Compose 1.13 TextFieldState)",
+  legacyTextFieldHits.length === 0,
+  `Migrate to PiStateBasicTextField / BasicTextField(state = ...) in: ${legacyTextFieldHits.join(", ")}`,
+);
+check(
+  "Zero derivedStateOf { listState.canScrollBackward } (100% Compose 1.13 computedStateOf)",
+  legacyScrollDerivedHits.length === 0,
+  `Migrate to computedStateOf in: ${legacyScrollDerivedHits.join(", ")}`,
+);
+
+const chatTopBarKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/screens/ChatTopBar.kt"), "utf8");
+const projectRowsKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/screens/ProjectRows.kt"), "utf8");
+const viewerKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/screens/WorkspaceViewer.kt"), "utf8");
+const sessionsKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/screens/SessionsScreen.kt"), "utf8");
+check(
+  "Shared transitions (PiSharedKeys.projectTitle) wired across ChatTopBar & ProjectTopBarSwitcher",
+  chatTopBarKt.includes("PiSharedKeys.projectTitle(") && projectRowsKt.includes("PiSharedKeys.projectTitle("),
+  "ChatTopBar and ProjectTopBarSwitcher must share PiSharedKeys.projectTitle",
+);
+check(
+  "Drawing-phase shimmer skeletons wired in WorkspaceViewer & SessionsScreen",
+  viewerKt.includes("PiSkeletonBlock(") && sessionsKt.includes("PiSkeletonCard("),
+  "WorkspaceViewer.LoadingBody and SessionsScreen loading state must render PiSkeleton shimmer placeholders",
+);
+check(
+  "Accessibility heading() semantics wired in PiTopBar, ChatTopBar, ProjectTopBarSwitcher & ViewerTopBar",
+  piRootKt.includes("heading()") &&
+    chatTopBarKt.includes("heading()") &&
+    projectRowsKt.includes("heading()") &&
+    viewerKt.includes("heading()"),
+  "Primary screen top bars must mark their titles with Modifier.semantics { heading() }",
+);
+for (const decomposed of [
+  "app/src/main/kotlin/app/pi/bridge/HeadlessBrowserActions.kt",
+  "app/src/main/kotlin/app/pi/bridge/studio/PiStudioMedia3Pipeline.kt",
+  "app/src/main/kotlin/app/pi/ui/screens/WorkspaceCodePreview.kt",
+  "app/src/main/kotlin/app/pi/ui/screens/ChatTranscriptItems.kt",
+  "app/src/main/kotlin/app/pi/ui/session/PiSessionStatusCoordinator.kt",
+]) {
+  check(`Decomposed module present: ${decomposed}`, existsSync(join(repo, decomposed)), `Missing ${decomposed}`);
+}
 
 if (failures.length > 0) {
   console.error("startup-perf check FAILED:");

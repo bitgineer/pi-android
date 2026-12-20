@@ -1,5 +1,7 @@
 package app.pi.ui.chat
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -478,7 +480,7 @@ internal fun MessageTextSelectDialog(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
-                                BasicTextField(
+                                PiStateBasicTextField(
                                     value = tfv,
                                     onValueChange = { next ->
                                         if (next.text == displayText) {

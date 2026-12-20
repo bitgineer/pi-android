@@ -1,5 +1,7 @@
 package app.pi.bridge
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
@@ -322,6 +324,7 @@ internal object GuestImageBytes {
             // 失败原因，也别让已经取消的协程继续跑下去。
             throw cancel
         } catch (error: Exception) {
+            error.rethrowIfCancellation()
             fail("读取图片失败：${error::class.java.simpleName}: ${error.message}")
         }
     }

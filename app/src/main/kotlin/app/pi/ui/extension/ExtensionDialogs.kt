@@ -1,5 +1,7 @@
 package app.pi.ui.extension
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -812,7 +814,7 @@ private fun ExtField(
             .padding(horizontal = paddingHorizontal, vertical = paddingVertical),
         verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
     ) {
-        BasicTextField(
+        PiStateBasicTextField(
             value = value,
             onValueChange = onValueChange,
             modifier = Modifier

@@ -1,5 +1,7 @@
 package app.pi.ui.resources
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import app.pi.ui.theme.PiPredictiveBackHandler
 import app.pi.ui.theme.piPredictiveBackTransform
 import app.pi.ui.theme.rememberPiPredictiveBackState
@@ -255,7 +257,7 @@ internal fun ResourceFileEditor(
                                 color = palette.dim,
                             )
                         }
-                        BasicTextField(
+                        PiStateBasicTextField(
                             value = draft,
                             onValueChange = {
                                 draft = it

@@ -48,7 +48,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,9 +79,12 @@ import app.pi.ui.components.piInteractiveBackground
 import app.pi.ui.components.piPressScale
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
+import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiSharedKeys
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.piSharedBounds
 
 /**
  * 悬浮双胶囊对话顶栏（与底部悬浮工作台上下镜像呼应，彻底释放无界阅读画布）：
@@ -86,6 +93,7 @@ import app.pi.ui.theme.PiTheme
  *  - 右侧工具胶囊：把新建会话 `+`、终端 `>_`（含运行绿点）、项目文件 `📁`、（宽屏/查找态 `🔍`）
  *    与 `⋯` 命令中心收进一枚同高发丝描边胶囊，彻底杜绝零散悬浮球噪点。
  */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 internal fun ChatTopBar(
     engineLabel: String,
@@ -127,6 +135,7 @@ internal fun ChatTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .semantics { testTag = "chat_top_bar" }
             .statusBarsPadding()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -143,6 +152,7 @@ internal fun ChatTopBar(
                 modifier = Modifier.piPressScale(sessionInteraction, pressedScale = PiMotion.pressScale),
             ) {
                 val view = LocalView.current
+                val sharedScope = LocalPiSharedScope.current
                 Row(
                     modifier = Modifier
                         .heightIn(min = 42.dp)
@@ -167,6 +177,10 @@ internal fun ChatTopBar(
                     ) {
                         Text(
                             text = sessionTitle ?: tr("新对话", "New Chat"),
+                            modifier = Modifier.semantics {
+                                heading()
+                                testTag = "chat_session_title"
+                            },
                             style = PiType.rowTitle.copy(
                                 fontWeight = FontWeight.SemiBold,
                             ),
@@ -175,8 +189,19 @@ internal fun ChatTopBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (!subtitleText.isNullOrBlank()) {
+                            val wsKey = workspaceName?.takeIf { it.isNotBlank() && subtitleText == it }
                             Text(
                                 text = subtitleText,
+                                modifier = if (sharedScope != null && wsKey != null) {
+                                    with(sharedScope.shared) {
+                                        piSharedBounds(
+                                            PiSharedKeys.projectTitle(wsKey),
+                                            sharedScope.visibility,
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                },
                                 style = PiType.label,
                                 color = palette.muted,
                                 maxLines = 1,

@@ -61,12 +61,19 @@ import app.pi.ui.components.piIconTint
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.components.piInteractiveBackground
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import app.pi.ui.settings.PiSettingsMetrics
+import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiSharedKeys
 import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.StateTone
+import app.pi.ui.theme.piSharedBounds
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -418,7 +425,7 @@ internal fun WorkspaceFilterField(
                     tint = palette.muted,
                     contentDescription = null,
                 )
-                androidx.compose.foundation.text.BasicTextField(
+                app.pi.ui.components.PiStateBasicTextField(
                     value = value,
                     onValueChange = onChange,
                     modifier = Modifier.weight(1f),
@@ -549,6 +556,7 @@ internal fun WorkspaceFilterField(
  * actually differs between two projects), the full path is one tap away, and the
  * project itself gets the accent tile so the eye lands on it first.
  */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 internal fun ProjectTopBarSwitcher(
     workspaceName: String,
@@ -608,13 +616,31 @@ internal fun ProjectTopBarSwitcher(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(PiSpacing.small),
             ) {
+                val sharedScope = LocalPiSharedScope.current
                 Text(
                     text = workspaceName,
                     style = PiType.topBarTitle,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .then(
+                            if (sharedScope != null && workspaceName.isNotBlank()) {
+                                with(sharedScope.shared) {
+                                    piSharedBounds(
+                                        PiSharedKeys.projectTitle(workspaceName),
+                                        sharedScope.visibility,
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .semantics {
+                            heading()
+                            testTag = "project_title"
+                        },
                 )
                 if (trustDotColor != null) {
                     Box(

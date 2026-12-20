@@ -678,6 +678,7 @@ class PiEngineSession(
                 val read = try {
                     input.read(buffer)
                 } catch (error: Exception) {
+                    error.rethrowIfCancellation()
                     // A closed stream is how [close] asks this loop to stop, and it is
                     // not a problem. Anything *else* here ends the process's only reader
                     // of pi's stdout: pi keeps writing until the ~64 KB pipe fills and
@@ -835,6 +836,7 @@ class PiEngineSession(
         try {
             synchronized(transcriptLock) { foldEvent(event) }
         } catch (error: Exception) {
+            error.rethrowIfCancellation()
             val total = reducerFailureCount.incrementAndGet()
             reportProblem(
                 "事件投影失败（第 $total 次）：${event.type} ${error::class.java.simpleName}: ${error.message}",

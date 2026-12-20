@@ -366,7 +366,7 @@ private fun MessageActionSheet(
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        androidx.compose.foundation.text.BasicTextField(
+                        app.pi.ui.components.PiStateBasicTextField(
                             value = label,
                             onValueChange = { label = it },
                             modifier = Modifier

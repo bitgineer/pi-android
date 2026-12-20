@@ -693,6 +693,7 @@ internal object PiMermaidRenderEngine : PiSvgEngine {
             activity?.takeIf { !it.isFinishing && !it.isDestroyed }
         }
     } catch (error: Throwable) {
+        error.rethrowIfCancellation()
         Log.d(TAG, "读取当前 Activity 失败，宿主将走离屏布局：${error.message}")
         null
     }
@@ -1276,7 +1277,8 @@ private class RenderHost(
                             }
                         },
                     )
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    t.rethrowIfCancellation()
                     if (done.compareAndSet(false, true) && cont.isActive) {
                         cont.resume(Unit)
                     }

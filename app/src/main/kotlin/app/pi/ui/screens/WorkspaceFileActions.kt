@@ -199,6 +199,7 @@ internal fun exportWorkspaceFile(context: Context, file: File): FileActionResult
         ok = false,
     )
 } catch (error: Exception) {
+    error.rethrowIfCancellation()
     FileActionResult(
         sentence = tr("导出失败：${error::class.java.simpleName}: ${error.message}", "Export failed: ${error::class.java.simpleName}: ${error.message}"),
         ok = false,
@@ -266,6 +267,7 @@ private fun startViewIntent(
             ok = false,
         )
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         FileActionResult(tr("打开失败：${error::class.java.simpleName}: ${error.message}", "Open failed: ${error::class.java.simpleName}: ${error.message}"), ok = false)
     }
 }

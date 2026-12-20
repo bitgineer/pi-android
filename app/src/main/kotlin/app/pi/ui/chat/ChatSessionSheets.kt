@@ -1,5 +1,7 @@
 package app.pi.ui.chat
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.background
@@ -432,7 +434,7 @@ fun RenameSessionDialog(
                 .padding(start = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BasicTextField(
+            PiStateBasicTextField(
                 value = name,
                 onValueChange = { name = it },
                 modifier = Modifier.weight(1f).focusRequester(focus),

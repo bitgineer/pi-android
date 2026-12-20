@@ -1,5 +1,7 @@
 package app.pi.ui.tree
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -504,7 +506,7 @@ private fun TreeSearchField(query: String, onQuery: (String) -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                BasicTextField(
+                PiStateBasicTextField(
                     value = query,
                     onValueChange = onQuery,
                     singleLine = true,
@@ -1123,7 +1125,7 @@ private fun TextBox(value: String, onChange: (String) -> Unit, placeholder: Stri
     ) {
         Box(Modifier.fillMaxWidth().heightIn(min = boxMin).padding(12.dp)) {
             if (value.isEmpty()) Text(placeholder, style = PiTheme.text.meta, color = PiTheme.palette.dim)
-            BasicTextField(
+            PiStateBasicTextField(
                 value = value,
                 onValueChange = onChange,
                 singleLine = singleLine,

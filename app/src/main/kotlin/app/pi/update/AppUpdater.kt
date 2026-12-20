@@ -1,5 +1,7 @@
 package app.pi.update
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import app.pi.concurrency.runSuspendCatching
 
 import android.content.Context
@@ -226,6 +228,7 @@ object AppUpdater {
                 }
                 finalFile
             } catch (t: Throwable) {
+                t.rethrowIfCancellation()
                 runSuspendCatching { partFile.delete() }
                 throw t
             } finally {

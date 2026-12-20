@@ -93,10 +93,7 @@ fun Modifier.piStagger(
  */
 object PiSharedKeys {
     fun settingsRow(id: String): String = "settings-row:$id"
-    fun sessionTitle(id: String): String = "session-title:$id"
-    fun modelCard(id: String): String = "model-card:$id"
     fun projectTitle(id: String): String = "project-title:$id"
-    fun workspaceFile(path: String): String = "workspace-file:$path"
 }
 
 /**

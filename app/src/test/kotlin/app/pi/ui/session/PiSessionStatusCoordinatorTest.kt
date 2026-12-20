@@ -3,7 +3,7 @@ package app.pi.ui.session
 import app.pi.engine.PiEngineSession
 import app.pi.ui.Boot
 import app.pi.ui.PiSessionViewModel
-import app.pi.ui.QueueMode
+import app.pi.protocol.QueueMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

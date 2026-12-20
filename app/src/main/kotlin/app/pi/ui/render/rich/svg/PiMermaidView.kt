@@ -1,5 +1,7 @@
 package app.pi.ui.render.rich.svg
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Picture
@@ -565,12 +567,12 @@ private fun piMermaidDrawSvg(result: PiSvgResult.Ok, requestedWidthPx: Int): PiM
     val svg = try {
         SVG.getFromString(PiSvgFit.compat(result.svg))
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiMermaidDraw.Unavailable(tr("SVG 解析失败：${error.message ?: error::class.java.simpleName}", "SVG parse failed: ${error.message ?: error::class.java.simpleName}"))
     }
     // 留白随图大小走：量字宽的字体（WebView）和最终画字的字体（AndroidSVG）不同，大图的
     // 偏差绝对值更大，固定 16 单位在大图上不够，右/下边缘的节点会被视口直接裁掉。
-    val rawBox = try { svg.documentViewBox } catch (_: Exception) { null }
-    val margin = if (rawBox != null && rawBox.width() > 0f && rawBox.height() > 0f) {
+    val rawBox = try { svg.documentViewBox } catch (t: Exception) { t.rethrowIfCancellation(); null }    val margin = if (rawBox != null && rawBox.width() > 0f && rawBox.height() > 0f) {
         maxOf(16f, maxOf(rawBox.width(), rawBox.height()) * 0.06f)
     } else {
         24f
@@ -593,6 +595,7 @@ private fun piMermaidDrawSvg(result: PiSvgResult.Ok, requestedWidthPx: Int): PiM
     val picture = try {
         svg.renderToPicture(baseWidth, baseHeight)
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         return PiMermaidDraw.Unavailable(tr("SVG 绘制失败：${error.message ?: error::class.java.simpleName}", "SVG render failed: ${error.message ?: error::class.java.simpleName}"))
     }
     return PiMermaidDraw.Ready(bitmap = null, picture = picture, baseWidthPx = baseWidth, baseHeightPx = baseHeight, aspect = aspect)
@@ -612,6 +615,7 @@ private fun piMermaidAspect(svg: SVG, result: PiSvgResult.Ok): Float {
     val viewBox = try {
         svg.getDocumentViewBox()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         null
     }
     if (viewBox != null && viewBox.width() > 0f && viewBox.height() > 0f) {
@@ -621,6 +625,7 @@ private fun piMermaidAspect(svg: SVG, result: PiSvgResult.Ok): Float {
     val declared = try {
         svg.getDocumentAspectRatio()
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         -1f
     }
     if (declared.isFinite() && declared > 0f) return declared.coerceIn(0.02f, 50f)

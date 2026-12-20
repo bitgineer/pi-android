@@ -1,5 +1,7 @@
 package app.pi.ui.extension
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -1365,7 +1367,7 @@ private fun SurfaceControlDock(
                 }
 
                 if (liveTyping) {
-                    BasicTextField(
+                    PiStateBasicTextField(
                         value = liveField,
                         onValueChange = { updated ->
                             // 中文 / 日文 IME 组合输入期间暂存，不把未确认拼音发给终端组件
@@ -1425,7 +1427,7 @@ private fun SurfaceControlDock(
                     MiniInputButton(label = "⌫", enabled = true, onClick = { onKey(SurfaceKeys.BACKSPACE) })
                     MiniInputButton(label = tr("收键盘", "Hide"), enabled = true, onClick = { keyboard?.hide() })
                 } else {
-                    BasicTextField(
+                    PiStateBasicTextField(
                         value = batchText,
                         onValueChange = { batchText = it },
                         modifier = Modifier

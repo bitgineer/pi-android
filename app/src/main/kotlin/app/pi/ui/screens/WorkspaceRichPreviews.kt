@@ -282,6 +282,7 @@ internal fun PdfPreviewBody(
                     val renderer = PdfRenderer(pfd)
                     PdfSession(pfd, renderer)
                 } catch (t: Throwable) {
+                    t.rethrowIfCancellation()
                     runSuspendCatching { pfd.close() }
                     throw t
                 }

@@ -92,6 +92,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -514,6 +516,7 @@ internal fun Composer(
                 state = textFieldState,
                 modifier = Modifier
                     .weight(1f)
+                    .semantics { testTag = "chat_composer_input" }
                     .focusRequester(textFocusRequester)
                     .heightIn(min = (lineHeightDp + 22.dp).coerceAtLeast(46.dp), max = fieldMaxHeight + 20.dp)
                     .onFocusChanged { focused = it.isFocused }

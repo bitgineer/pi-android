@@ -96,8 +96,13 @@ import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import app.pi.ui.components.PiIllustrationScene
 import app.pi.ui.components.PiMenu
+import app.pi.ui.components.PiSkeletonCard
+import app.pi.ui.components.rememberPiShimmerPhase
 import app.pi.ui.components.PiMenuItem
 import app.pi.ui.components.PiMenuPlacement
 import app.pi.ui.components.PiSheet
@@ -525,7 +530,22 @@ fun SessionsScreen(
                         }
                         val noQuery = list.query.query.isBlank()
                         when {
-                            uniqueRows.isEmpty() && !list.loadedOnce && !list.failed -> Spacer(Modifier.fillMaxSize())
+                            uniqueRows.isEmpty() && !list.loadedOnce && !list.failed -> {
+                                val shimmer = rememberPiShimmerPhase()
+                                val loadingDesc = tr("正在加载会话列表…", "Loading sessions…")
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .semantics { contentDescription = loadingDesc }
+                                        .padding(
+                                            horizontal = PiSettingsMetrics.pageHorizontal,
+                                            vertical = 6.dp,
+                                        ),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    PiSkeletonCard(rows = 4, phase = shimmer, showLeading = false)
+                                }
+                            }
                             uniqueRows.isEmpty() && list.failed -> SessionsEmpty(
                                 illustration = PiIllustrationScene.Network,
                                 title = tr("读不到会话列表", "Failed to load sessions"),
@@ -1085,9 +1105,13 @@ private fun SessionCardItem(
             }
             .padding(start = treeIndent, bottom = 8.dp),
     ) {
+        val activeLabel = if (active) tr("当前会话", "Current session") else null
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .semantics {
+                    if (activeLabel != null) stateDescription = activeLabel
+                }
                 .piSurface(
                     depth = if (active) PiDepth.Raised else PiDepth.Card,
                     shape = SESSION_CARD_SHAPE,

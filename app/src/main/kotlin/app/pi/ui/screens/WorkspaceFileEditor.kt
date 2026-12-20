@@ -1,5 +1,7 @@
 package app.pi.ui.screens
 
+import app.pi.ui.components.PiStateBasicTextField
+
 import app.pi.concurrency.runSuspendCatching
 import app.pi.concurrency.rethrowIfCancellation
 import app.pi.ui.theme.PiPredictiveBackHandler
@@ -342,7 +344,7 @@ internal fun EditorBody(
                             .weight(1f)
                             .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())),
                     ) {
-                        BasicTextField(
+                        PiStateBasicTextField(
                             value = value,
                             onValueChange = { apply(it) },
                             modifier = (if (wrap) Modifier.fillMaxWidth() else Modifier)
@@ -370,7 +372,7 @@ internal fun EditorBody(
                     .padding(horizontal = PiSettingsMetrics.pageHorizontal),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BasicTextField(
+                PiStateBasicTextField(
                     value = query,
                     onValueChange = { query = it },
                     modifier = Modifier
