@@ -14,7 +14,6 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
-import dev.zacsweers.metro.createGraphFactory
 
 /**
  * Compile-time verified Metro DI dependency graph for Pi Android (`AppScope`).
@@ -80,9 +79,5 @@ interface PiAppGraph {
     @DependencyGraph.Factory
     interface Factory {
         fun create(@Provides app: Application): PiAppGraph
-    }
-
-    companion object {
-        fun create(app: Application): PiAppGraph = createGraphFactory<Factory>().create(app)
     }
 }

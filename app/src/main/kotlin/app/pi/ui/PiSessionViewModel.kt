@@ -107,6 +107,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import app.pi.di.PiAppContainer
+import app.pi.ui.navigation.containerOf
 import app.pi.domain.CwdMissingAction
 import app.pi.domain.CwdMissingPrompt
 import app.pi.domain.IncomingShare
@@ -416,7 +417,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
-    internal val container: PiAppContainer = app.pi.ui.navigation.containerOf(app)
+    internal val container: PiAppContainer = containerOf(app)
     internal val settingsRepo = container.settings
     internal val workspaceRepo = container.workspaces
     internal val sessionLibraryRepo = container.sessionLibrary

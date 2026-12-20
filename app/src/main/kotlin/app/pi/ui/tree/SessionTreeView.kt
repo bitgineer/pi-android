@@ -724,7 +724,8 @@ private fun TreeRowView(row: TreeRow, showStamps: Boolean, onClick: () -> Unit, 
                             maxLines = 1,
                         )
                     }
-                    if (item.label != null) {
+                    val itemLabel = item.label
+                    if (itemLabel != null) {
                         Row(
                             modifier = Modifier
                                 .clip(PiShapes.tag)
@@ -735,14 +736,15 @@ private fun TreeRowView(row: TreeRow, showStamps: Boolean, onClick: () -> Unit, 
                         ) {
                             Icon(PiIcons.Bookmark, contentDescription = null, modifier = Modifier.size(11.dp), tint = p.warning)
                             Text(
-                                text = item.label,
+                                text = itemLabel,
                                 style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
                                 color = p.warning,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (showStamps && item.labelTimestamp != null) {
-                                val stamp = TreeModel.formatLabelTimestamp(item.labelTimestamp)
+                            val labelTs = item.labelTimestamp
+                            if (showStamps && labelTs != null) {
+                                val stamp = TreeModel.formatLabelTimestamp(labelTs)
                                 if (stamp.isNotEmpty()) {
                                     Text(stamp, style = PiTheme.text.meta, color = p.muted, maxLines = 1)
                                 }

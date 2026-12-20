@@ -206,10 +206,13 @@ check(
 );
 
 const appGraphKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/di/PiAppGraph.kt"), "utf8");
+const piApplicationKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/PiApplication.kt"), "utf8");
 check(
-  "Metro compile-time @DependencyGraph wired in PiAppGraph",
-  appGraphKt.includes("@DependencyGraph(AppScope::class)") && appGraphKt.includes("createGraphFactory"),
-  "PiAppGraph.kt must use Metro @DependencyGraph(AppScope::class)",
+  "Metro compile-time @DependencyGraph wired in PiAppGraph & PiApplication",
+  appGraphKt.includes("@DependencyGraph(AppScope::class)") &&
+    appGraphKt.includes("@DependencyGraph.Factory") &&
+    piApplicationKt.includes("createGraphFactory<PiAppGraph.Factory>()"),
+  "PiAppGraph.kt must define Metro @DependencyGraph(AppScope::class) and PiApplication must instantiate it via createGraphFactory",
 );
 
 check(

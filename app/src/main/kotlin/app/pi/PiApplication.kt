@@ -14,6 +14,7 @@ import app.pi.runtime.PiCrashStore
 import app.pi.service.PiEngineService
 import app.pi.di.PiAppContainer
 import app.pi.di.PiAppGraph
+import dev.zacsweers.metro.createGraphFactory
 
 /**
  * Process-wide entry point.
@@ -24,7 +25,7 @@ import app.pi.di.PiAppGraph
 class PiApplication : Application() {
 
     /** Process-wide compile-time verified Metro DI dependency graph (zero cold-start cost). */
-    val graph: PiAppGraph by lazy { PiAppGraph.create(this) }
+    val graph: PiAppGraph by lazy { createGraphFactory<PiAppGraph.Factory>().create(this) }
 
     /** Compatibility alias for callers reading `application.container`. */
     val container: PiAppContainer get() = graph
