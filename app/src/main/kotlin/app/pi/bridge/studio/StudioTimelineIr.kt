@@ -301,7 +301,8 @@ object StudioTimelineIr {
         val sceneSlots = ArrayList<SceneSlotIr>()
         var sceneCursor = 0L
         for (el in doc.select("[data-scene-id],[data-clip-id],.clip[data-start],[data-start][data-duration],[data-start][data-end]")) {
-            if (el == compRoot) continue
+            val tag = el.tagName().lowercase(Locale.US)
+            if (el == compRoot || tag == "audio" || tag == "video" || tag == "source") continue
             val sid = el.attr("data-scene-id")
                 .ifBlank { el.attr("data-clip-id") }
                 .ifBlank { el.id() }
