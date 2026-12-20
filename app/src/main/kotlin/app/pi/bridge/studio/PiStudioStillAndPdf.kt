@@ -1,0 +1,1263 @@
+package app.pi.bridge.studio
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.view.View
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.annotation.OptIn
+import androidx.exifinterface.media.ExifInterface
+import androidx.media3.common.C
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.OverlaySettings
+import androidx.media3.common.VideoCompositorSettings
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.Clock
+import androidx.media3.common.util.Size as Media3Size
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Presentation
+import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.inspector.frame.FrameExtractor
+import androidx.media3.transformer.AudioEncoderSettings
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultAssetLoaderFactory
+import androidx.media3.transformer.DefaultAudioMixer
+import androidx.media3.transformer.DefaultDecoderFactory
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
+import app.pi.PiActivityTracker
+import app.pi.bridge.DeviceActionException
+import app.pi.bridge.DeviceDenial
+import app.pi.bridge.MediaJobManager
+import app.pi.bridge.MediaPathResolver
+import app.pi.bridge.WebViewLocalMediaResponder
+import app.pi.bridge.WebViewPdfExporter
+import app.pi.bridge.media.MediaAnalyzerEngine
+import app.pi.bridge.media.PiMuxerFactory
+import app.pi.ui.render.rich.svg.PiWebViewBootstrap
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+
+/**
+ * Still-frame compositor, Blink layout auditor, and PDF exporter extracted from [PiStudioEngine].
+ */
+@OptIn(UnstableApi::class)
+internal object StudioStillAndPdfRenderer {
+
+    /**
+     * Lightweight real-Blink DOM layout audit (zero Bitmap allocation, zero MediaCodec) for `studio check`.
+     * Evaluates `getBoundingClientRect()` at steady sample timestamps to catch zero-width collapsed text
+     * containers (e.g. `#tag3`, `#reveal` collapsing to 0px) and text clipped outside composition bounds.
+     */
+    internal fun auditHtmlLayout(
+        context: Context,
+        ir: StudioTimelineIr.TimelineIr,
+        baseDir: File?,
+    ): List<StudioTimelineIr.LintIssue> {
+        val html = ir.assembledHtml ?: return emptyList()
+        if (!PiStudioEngine.webViewSemaphore.tryAcquire(5, TimeUnit.SECONDS)) return emptyList()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val callbackToken = Any()
+        val disposed = AtomicBoolean(false)
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val latch = CountDownLatch(1)
+        val wvRef = AtomicReference<WebView?>(null)
+        val resultJsonRef = AtomicReference<String?>(null)
+        val startedAudit = AtomicBoolean(false)
+
+        val authoredW = ir.authoredWidth.coerceIn(64, 4096)
+        val authoredH = ir.authoredHeight.coerceIn(64, 4096)
+        val sampleTimesMs = buildList {
+            if (ir.sceneSlots.isNotEmpty()) {
+                for (slot in ir.sceneSlots.take(4)) {
+                    val mid = slot.startMs + (slot.durationMs / 2L).coerceAtLeast(150L)
+                    add(mid.coerceIn(0L, max(0L, ir.durationMs - 50L)))
+                }
+            } else {
+                val dur = ir.durationMs.coerceAtLeast(200L)
+                add((dur * 0.25).toLong())
+                if (dur >= 1500L) add((dur * 0.55).toLong())
+                if (dur >= 3000L) add((dur * 0.85).toLong())
+            }
+        }.distinct().take(4)
+
+        val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(
+            html = html,
+            stripVideo = ir.videoClips.isNotEmpty(),
+            stripAudio = true,
+        )
+        val prepared = StudioGpuEffects.injectDeterministicClockShim(
+            html = stripped,
+            authoredW = authoredW,
+            authoredH = authoredH,
+            renderW = authoredW,
+            renderH = authoredH,
+            transparentBg = ir.videoClips.isNotEmpty(),
+            disableWillChange = true,
+        )
+        val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
+
+        fun postMainDelayed(delayMs: Long, block: () -> Unit) {
+            if (disposed.get()) return
+            val msg = Message.obtain(mainHandler) {
+                if (!disposed.get()) block()
+            }
+            msg.obj = callbackToken
+            mainHandler.sendMessageDelayed(msg, delayMs.coerceAtLeast(0L))
+        }
+
+        val auditJs = """
+            (function(){
+              var W = $authoredW, H = $authoredH;
+              var times = ${JSONArray(sampleTimesMs)};
+              var issues = [];
+              var seen = {};
+              function labelOf(el){
+                if (el.id) return '#' + el.id;
+                var cls = (typeof el.className === 'string' ? el.className.trim() : '');
+                if (cls) return el.tagName.toLowerCase() + '.' + cls.split(/\s+/).slice(0,2).join('.');
+                return el.tagName.toLowerCase();
+              }
+              function hasDirectText(el){
+                for (var n = el.firstChild; n; n = n.nextSibling) {
+                  if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
+                }
+                return false;
+              }
+              for (var ti = 0; ti < times.length; ti++) {
+                var tMs = times[ti];
+                try { if (window.__piStudioSeek) window.__piStudioSeek(tMs); } catch(e){}
+                try { if (document.body) void document.body.offsetHeight; } catch(e){}
+                var els = document.querySelectorAll('body *');
+                for (var i = 0; i < els.length; i++) {
+                  var el = els[i];
+                  var tag = el.tagName;
+                  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE' || tag === 'BR' || tag === 'LINK' || tag === 'META') continue;
+                  if (!hasDirectText(el)) continue;
+                  var cs = window.getComputedStyle(el);
+                  if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                  var op = parseFloat(cs.opacity);
+                  if (!isNaN(op) && op < 0.2) continue;
+                  var anc = el.parentElement;
+                  var hiddenAnc = false;
+                  while (anc && anc !== document.documentElement) {
+                    var acs = window.getComputedStyle(anc);
+                    if (acs && (acs.display === 'none' || acs.visibility === 'hidden' || parseFloat(acs.opacity) < 0.2)) {
+                      hiddenAnc = true; break;
+                    }
+                    anc = anc.parentElement;
+                  }
+                  if (hiddenAnc) continue;
+                  var r = el.getBoundingClientRect();
+                  var lbl = labelOf(el);
+                  var txt = (el.textContent || '').trim().slice(0, 24);
+                  if (r.width < 1.5 || r.height < 1.5) {
+                    var key = 'collapse:' + lbl;
+                    if (!seen[key]) {
+                      seen[key] = true;
+                      issues.push({
+                        severity: 'error',
+                        rule: 'layout-collapsed-element',
+                        selector: lbl,
+                        timeMs: tMs,
+                        text: txt,
+                        width: Math.round(r.width * 10) / 10,
+                        height: Math.round(r.height * 10) / 10
+                      });
+                    }
+                    continue;
+                  }
+                  var ovLeft = r.left < -6 ? Math.round(-r.left) : 0;
+                  var ovRight = r.right > W + 6 ? Math.round(r.right - W) : 0;
+                  var ovTop = r.top < -6 ? Math.round(-r.top) : 0;
+                  var ovBottom = r.bottom > H + 6 ? Math.round(r.bottom - H) : 0;
+                  var maxOv = Math.max(ovLeft, ovRight, ovTop, ovBottom);
+                  if (maxOv >= 6) {
+                    var key2 = 'clip:' + lbl;
+                    if (!seen[key2]) {
+                      seen[key2] = true;
+                      var severe = maxOv >= 16 || ovLeft >= r.width * 0.2 || ovRight >= r.width * 0.2 || ovTop >= r.height * 0.2 || ovBottom >= r.height * 0.2;
+                      issues.push({
+                        severity: severe ? 'error' : 'warning',
+                        rule: 'element-clipped-out-of-bounds',
+                        selector: lbl,
+                        timeMs: tMs,
+                        text: txt,
+                        ovLeft: ovLeft,
+                        ovRight: ovRight,
+                        ovTop: ovTop,
+                        ovBottom: ovBottom
+                      });
+                    }
+                  }
+                }
+              }
+              return JSON.stringify(issues.slice(0, 12));
+            })();
+        """.trimIndent()
+
+        try {
+            postMainDelayed(0L) {
+                try {
+                    val wv = WebView(StudioGpuEffects.create160DpiContext(context)).apply {
+                        setBackgroundColor(Color.TRANSPARENT)
+                        setInitialScale(100)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = false
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        settings.textZoom = 100
+                        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    }
+                    wvRef.set(wv)
+                    wv.measure(
+                        View.MeasureSpec.makeMeasureSpec(authoredW, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(authoredH, View.MeasureSpec.EXACTLY),
+                    )
+                    wv.layout(0, 0, authoredW, authoredH)
+
+                    fun runAuditOnce() {
+                        if (!startedAudit.compareAndSet(false, true) || disposed.get()) return
+                        wv.evaluateJavascript("(function(){try{window.__piStudioWaitReady&&window.__piStudioWaitReady();}catch(e){}})();") {
+                            var tries = 0
+                            fun pollReady() {
+                                if (disposed.get()) return
+                                if (tries >= 20) {
+                                    wv.evaluateJavascript(auditJs) { res ->
+                                        resultJsonRef.set(res)
+                                        latch.countDown()
+                                    }
+                                    return
+                                }
+                                tries++
+                                wv.evaluateJavascript("window.__piStudioAssetsReady === true ? '1' : '0'") { ready ->
+                                    if (ready?.contains("1") == true) {
+                                        wv.evaluateJavascript(auditJs) { res ->
+                                            resultJsonRef.set(res)
+                                            latch.countDown()
+                                        }
+                                    } else {
+                                        postMainDelayed(30L) { pollReady() }
+                                    }
+                                }
+                            }
+                            postMainDelayed(20L) { pollReady() }
+                        }
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val req = request ?: return null
+                            return WebViewLocalMediaResponder.intercept(context, req, baseDir, allowLocalMedia = true, requestCwd = capturedCwd)
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            if (view != null && wvRef.compareAndSet(view, null)) runCatching { view.destroy() }
+                            latch.countDown()
+                            return true
+                        }
+
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            postMainDelayed(800L) { runAuditOnce() }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            runAuditOnce()
+                        }
+                    }
+                    wv.loadDataWithBaseURL(baseUrl, prepared, "text/html", "UTF-8", null)
+                } catch (_: Throwable) {
+                    latch.countDown()
+                }
+            }
+            latch.await(4, TimeUnit.SECONDS)
+        } finally {
+            disposed.set(true)
+            mainHandler.removeCallbacksAndMessages(callbackToken)
+            val cleanLatch = CountDownLatch(1)
+            mainHandler.post {
+                runCatching {
+                    wvRef.getAndSet(null)?.let { wv ->
+                        wv.stopLoading()
+                        wv.onPause()
+                        wv.destroy()
+                    }
+                }
+                cleanLatch.countDown()
+            }
+            cleanLatch.await(1000, TimeUnit.MILLISECONDS)
+            PiStudioEngine.webViewSemaphore.release()
+        }
+
+        val raw = resultJsonRef.get() ?: return emptyList()
+        return parseLayoutAuditIssuesJson(raw, authoredW, authoredH)
+    }
+
+    internal fun parseLayoutAuditIssuesJson(
+        rawEvalResult: String,
+        authoredW: Int,
+        authoredH: Int,
+    ): List<StudioTimelineIr.LintIssue> = runCatching {
+        val unwrapped = if (rawEvalResult.startsWith("\"") && rawEvalResult.endsWith("\"")) {
+            org.json.JSONTokener(rawEvalResult).nextValue()?.toString().orEmpty()
+        } else {
+            rawEvalResult
+        }
+        if (!unwrapped.trimStart().startsWith("[")) return emptyList()
+        val arr = JSONArray(unwrapped)
+        val out = ArrayList<StudioTimelineIr.LintIssue>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val sev = o.optString("severity", "warning")
+            val rule = o.optString("rule", "layout-issue")
+            val sel = o.optString("selector", "element")
+            val tMs = o.optLong("timeMs", 0L)
+            val txt = o.optString("text", "")
+            val msg = if (rule == "layout-collapsed-element") {
+                "在 ${tMs}ms 处元素 `$sel`（文本「$txt」）宽高塌陷为 ${o.optDouble("width")}×${o.optDouble("height")}px，文字会被裁切或不可见。"
+            } else {
+                val dirs = buildList {
+                    val l = o.optInt("ovLeft"); if (l > 0) add("左超出 ${l}px")
+                    val r = o.optInt("ovRight"); if (r > 0) add("右超出 ${r}px")
+                    val t = o.optInt("ovTop"); if (t > 0) add("上超出 ${t}px")
+                    val b = o.optInt("ovBottom"); if (b > 0) add("下超出 ${b}px")
+                }.joinToString("、")
+                "在 ${tMs}ms 处元素 `$sel`（文本「$txt」）超出 ${authoredW}×${authoredH} 画布边界（$dirs）。"
+            }
+            val fix = if (rule == "layout-collapsed-element") {
+                "请为 `$sel` 指定明确宽度/flex 约束或移除导致 0 宽塌陷的样式（如未设宽度的 absolute/inline-flex）。"
+            } else {
+                "请收紧 `$sel` 的定位、字号或 padding，使文字完整落在 ${authoredW}×${authoredH} 安全区内。"
+            }
+            out.add(StudioTimelineIr.LintIssue(severity = sev, rule = rule, message = msg, fix = fix))
+        }
+        out
+    }.getOrDefault(emptyList())
+
+    internal fun resolveStillTimeMs(
+        requestedTimeMs: Long,
+        ir: StudioTimelineIr.TimelineIr,
+    ): Pair<Long, String?> {
+        val safeReq = requestedTimeMs.coerceAtLeast(0L)
+        if (ir.videoClips.isNotEmpty() && ir.hasExplicitDuration && ir.durationMs > 0L) {
+            val clamped = safeReq.coerceIn(0L, ir.durationMs)
+            val warn = if (safeReq > ir.durationMs) {
+                "请求的 timeMs (${safeReq}ms) 超出视频时长 (${ir.durationMs}ms)，已钳制到末尾帧。"
+            } else {
+                null
+            }
+            return clamped to warn
+        }
+        // Pure HTML / JS / GSAP compositions (or any composition without declared data-duration):
+        // ALWAYS honor the exact requested timestamp instead of silently clamping to a 5000ms fallback!
+        val warn = if (ir.hasExplicitDuration && ir.durationMs > 0L && safeReq > ir.durationMs) {
+            "请求的 timeMs (${safeReq}ms) 超出声明时长 (${ir.durationMs}ms)，已按请求时间点抓帧。"
+        } else {
+            null
+        }
+        return safeReq to warn
+    }
+
+
+    /**
+     * Direct, zero-MediaCodec, zero-Muxer frame-accurate still compositor (<300ms):
+     * decodes active `<video>` / `<img>` clip(s) at `timeMs` matching Media3 `LAYOUT_SCALE_TO_FIT`,
+     * and composites the true-alpha HyperFrames HTML overlay on top.
+     */
+    internal fun renderDirectStillBitmap(
+        context: Context,
+        compiled: PiStudioEngine.CompiledStudioJob,
+        timeMs: Long,
+    ): Bitmap {
+        val ir = compiled.ir
+        val hasHtml = ir.assembledHtml != null && ir.hasHtmlGraphics
+        val hasVideo = ir.videoClips.isNotEmpty()
+
+        // Pure HTML (no <video>): capture directly on opaque canvas
+        if (hasHtml && !hasVideo) {
+            return captureHtmlStillBitmap(
+                context = context,
+                html = ir.assembledHtml,
+                baseDir = compiled.baseDir,
+                authoredW = ir.authoredWidth,
+                authoredH = ir.authoredHeight,
+                outW = ir.width,
+                outH = ir.height,
+                timeMs = timeMs,
+                transparentBg = false,
+            )
+        }
+
+        val canvasBmp = Bitmap.createBitmap(ir.width, ir.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBmp)
+        canvas.drawColor(ir.backgroundColorArgb)
+
+        var htmlOverlayBmp: Bitmap? = null
+        if (hasHtml) {
+            htmlOverlayBmp = captureHtmlStillBitmap(
+                context = context,
+                html = ir.assembledHtml,
+                baseDir = compiled.baseDir,
+                authoredW = ir.authoredWidth,
+                authoredH = ir.authoredHeight,
+                outW = ir.width,
+                outH = ir.height,
+                timeMs = timeMs,
+                transparentBg = true,
+            )
+        }
+
+        try {
+            if (hasVideo) {
+                val activeClips = selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)
+                for (clip in activeClips) {
+                    val localMs = (timeMs - clip.timelineStartMs).coerceAtLeast(0L)
+                    val srcTimeMs = clip.inMs + (localMs.toDouble() * clip.speed.toDouble()).roundToLong()
+                    val effRect = clip.rect ?: StudioTimelineIr.NormalizedRect()
+                    val targetW = (effRect.w * ir.width).roundToInt().coerceIn(64, ir.width)
+                    val targetH = (effRect.h * ir.height).roundToInt().coerceIn(64, ir.height)
+                    val rawBmp = decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH)
+                    if (rawBmp != null) {
+                        try {
+                            drawClipBitmapFitToCanvas(
+                                canvas = canvas,
+                                srcBmp = rawBmp,
+                                canvasW = ir.width,
+                                canvasH = ir.height,
+                                rect = clip.rect,
+                            )
+                        } finally {
+                            runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
+                        }
+                    }
+                }
+            }
+            if (htmlOverlayBmp != null) {
+                canvas.drawBitmap(htmlOverlayBmp, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            }
+            return canvasBmp
+        } catch (t: Throwable) {
+            runCatching { if (!canvasBmp.isRecycled) canvasBmp.recycle() }
+            throw t
+        } finally {
+            runCatching { htmlOverlayBmp?.let { if (!it.isRecycled) it.recycle() } }
+        }
+    }
+
+    internal fun selectActiveClipsAtTime(
+        clips: List<StudioTimelineIr.VideoClipIr>,
+        timeMs: Long,
+        totalDurationMs: Long,
+    ): List<StudioTimelineIr.VideoClipIr> {
+        if (clips.isEmpty()) return emptyList()
+        val sorted = clips.sortedWith(compareBy<StudioTimelineIr.VideoClipIr> { it.zIndex }.thenBy { it.timelineStartMs })
+        val active = sorted.filter { clip ->
+            val endMs = clip.timelineStartMs + (clip.durationMs ?: totalDurationMs).coerceAtLeast(1L)
+            timeMs >= clip.timelineStartMs && timeMs < endMs
+        }
+        if (active.isNotEmpty()) return active
+        // If timeMs sits right at the end boundary, show the clip(s) ending at totalDurationMs
+        if (timeMs >= totalDurationMs - 50L) {
+            val tail = sorted.filter { clip ->
+                val endMs = clip.timelineStartMs + (clip.durationMs ?: totalDurationMs).coerceAtLeast(1L)
+                abs(endMs - totalDurationMs) <= 60L || endMs >= totalDurationMs
+            }
+            if (tail.isNotEmpty()) return tail
+        }
+        return emptyList()
+    }
+
+    internal fun roundToEvenDim(v: Int): Int {
+        val clamped = v.coerceIn(16, 4096)
+        return if (clamped % 2 == 0) clamped else clamped + 1
+    }
+
+    private fun decodeClipSourceBitmap(
+        context: Context,
+        baseDir: File?,
+        clip: StudioTimelineIr.VideoClipIr,
+        srcTimeMs: Long,
+        targetW: Int = 1920,
+        targetH: Int = 1920,
+    ): Bitmap? {
+        val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
+        return if (clip.isImage) {
+            val sourceSpec = uri.path?.takeIf { uri.scheme == "file" } ?: uri.toString()
+            runCatching {
+                MediaPathResolver.decodeBitmap(
+                    context = context,
+                    rawSource = sourceSpec,
+                    maxSide = max(targetW, targetH).coerceIn(64, 4096),
+                    allowHardware = false,
+                )
+            }.getOrNull() ?: runCatching {
+                if (uri.scheme == "file" && uri.path != null) {
+                    BitmapFactory.decodeFile(uri.path)
+                } else {
+                    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                }
+            }.getOrNull()
+        } else {
+            val evenW = roundToEvenDim(targetW)
+            val evenH = roundToEvenDim(targetH)
+            val tsMs = srcTimeMs.coerceAtLeast(0L)
+            // Primary: official Media3 FrameExtractor (hardware GPU decode + HDR->SDR tone-map + GPU scale)
+            val media3Bmp = runCatching {
+                FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
+                    .setSeekParameters(SeekParameters.EXACT)
+                    .setEffects(listOf(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT)))
+                    .build()
+                    .use { extractor ->
+                        val frame = extractor.getFrame(tsMs).get(12L, TimeUnit.SECONDS)
+                        val src = frame.bitmap
+                        if (!src.isRecycled) src.copy(Bitmap.Config.ARGB_8888, false) else null
+                    }
+            }.getOrNull()
+            if (media3Bmp != null) return media3Bmp
+
+            // Fallback: scaled platform MediaMetadataRetriever (API 28+ BitmapParams ARGB_8888)
+            val retriever = MediaMetadataRetriever()
+            try {
+                if (uri.scheme == "file" && uri.path != null) {
+                    retriever.setDataSource(uri.path)
+                } else {
+                    retriever.setDataSource(context, uri)
+                }
+                val us = tsMs * 1000L
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val params = MediaMetadataRetriever.BitmapParams().apply {
+                        preferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, evenW, evenH, params)
+                        ?: retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, evenW, evenH, params)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, evenW, evenH)
+                        ?: retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, evenW, evenH)
+                } else {
+                    retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+    }
+
+    /** Matches Media3 `Presentation.LAYOUT_SCALE_TO_FIT`: centered aspect-fit inside target box. */
+    private fun drawClipBitmapFitToCanvas(
+        canvas: Canvas,
+        srcBmp: Bitmap,
+        canvasW: Int,
+        canvasH: Int,
+        rect: StudioTimelineIr.NormalizedRect?,
+    ) {
+        val effRect = rect ?: StudioTimelineIr.NormalizedRect()
+        val boxL = effRect.x * canvasW
+        val boxT = effRect.y * canvasH
+        val boxW = (effRect.w * canvasW).coerceAtLeast(1f)
+        val boxH = (effRect.h * canvasH).coerceAtLeast(1f)
+        val srcRect = RectF(0f, 0f, srcBmp.width.coerceAtLeast(1).toFloat(), srcBmp.height.coerceAtLeast(1).toFloat())
+        val dstBox = RectF(boxL, boxT, boxL + boxW, boxT + boxH)
+        val matrix = Matrix().apply {
+            setRectToRect(srcRect, dstBox, Matrix.ScaleToFit.CENTER)
+        }
+        canvas.drawBitmap(srcBmp, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+    }
+
+    /**
+     * Batch-extracts scaled verification frames from [videoFile] using a single Media3
+     * [FrameExtractor] (GPU hardware decode + HDR->SDR + GPU downscale), falling back to a
+     * single [MediaMetadataRetriever] only for any timestamps that Media3 cannot decode.
+     */
+    internal fun extractVerifyFramesBatch(
+        context: Context,
+        videoFile: File,
+        timestampsMs: List<Long>,
+        maxWidth: Int = 480,
+    ): Map<Long, Bitmap> {
+        val out = LinkedHashMap<Long, Bitmap>(timestampsMs.size)
+        if (!videoFile.isFile || videoFile.length() == 0L || timestampsMs.isEmpty()) return out
+        val uri = Uri.fromFile(videoFile)
+        val probe = StudioSmartPlanner.probeUri(context, uri)
+        val dispW = if (probe.valid && probe.width > 0 && probe.height > 0) {
+            if (probe.rotation % 180 != 0) probe.height else probe.width
+        } else {
+            maxWidth
+        }
+        val dispH = if (probe.valid && probe.width > 0 && probe.height > 0) {
+            if (probe.rotation % 180 != 0) probe.width else probe.height
+        } else {
+            maxWidth
+        }
+        val dstW = roundToEvenDim(min(dispW, maxWidth).coerceAtLeast(64))
+        val dstH = roundToEvenDim(((dispH.toDouble() * dstW) / dispW.coerceAtLeast(1).toDouble()).roundToInt().coerceAtLeast(64))
+
+        runCatching {
+            FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
+                .setSeekParameters(SeekParameters.EXACT)
+                .setEffects(listOf(Presentation.createForWidthAndHeight(dstW, dstH, Presentation.LAYOUT_SCALE_TO_FIT)))
+                .build()
+                .use { extractor ->
+                    for (ts in timestampsMs) {
+                        runCatching {
+                            val frame = extractor.getFrame(ts.coerceAtLeast(0L)).get(10L, TimeUnit.SECONDS)
+                            val bmp = frame.bitmap
+                            if (!bmp.isRecycled) {
+                                out[ts] = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                            }
+                        }
+                    }
+                }
+        }
+
+        val missing = timestampsMs.filter { !out.containsKey(it) }
+        if (missing.isNotEmpty()) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(videoFile.absolutePath)
+                for (ts in missing) {
+                    val us = ts.coerceAtLeast(0L) * 1000L
+                    val bmp = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            val params = MediaMetadataRetriever.BitmapParams().apply {
+                                preferredConfig = Bitmap.Config.ARGB_8888
+                            }
+                            retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, dstW, dstH, params)
+                                ?: retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, dstW, dstH, params)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, dstW, dstH)
+                                ?: retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, dstW, dstH)
+                        } else {
+                            retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
+                                ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }
+                    }.getOrNull()
+                    if (bmp != null) out[ts] = bmp
+                }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+        return out
+    }
+
+    internal fun captureHtmlStillBitmap(
+        context: Context,
+        html: String,
+        baseDir: File?,
+        authoredW: Int,
+        authoredH: Int,
+        outW: Int,
+        outH: Int,
+        timeMs: Long,
+        transparentBg: Boolean = false,
+    ): Bitmap {
+        PiWebViewBootstrap.ensureWholeDocumentDraw()
+        if (!PiStudioEngine.webViewSemaphore.tryAcquire(20, TimeUnit.SECONDS)) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染队列繁忙，请稍后重试。", stage = "still"))
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        val callbackToken = Any()
+        val disposed = AtomicBoolean(false)
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val latch = CountDownLatch(1)
+        val bmpRef = AtomicReference<Bitmap?>(null)
+        val errRef = AtomicReference<Throwable?>(null)
+        val wvRef = AtomicReference<WebView?>(null)
+        val presRef = AtomicReference<android.app.Presentation?>(null)
+        val vdRef = AtomicReference<VirtualDisplay?>(null)
+        val readerRef = AtomicReference<ImageReader?>(null)
+        val captureTriggered = AtomicBoolean(false)
+        val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(
+            html = html,
+            stripVideo = transparentBg,
+            stripAudio = true,
+        )
+        val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
+
+        fun postMainDelayed(delayMs: Long, block: () -> Unit) {
+            if (disposed.get()) return
+            val msg = Message.obtain(mainHandler) {
+                if (!disposed.get()) block()
+            }
+            msg.obj = callbackToken
+            mainHandler.sendMessageDelayed(msg, delayMs.coerceAtLeast(0L))
+        }
+
+        fun readBitmapFromReaderOrView(wv: WebView, reader: ImageReader?): Bitmap {
+            if (!transparentBg && reader != null) {
+                val img = runCatching { reader.acquireLatestImage() }.getOrNull()
+                if (img != null) {
+                    try {
+                        val plane = img.planes[0]
+                        val buf = plane.buffer
+                        val pixelStride = plane.pixelStride.coerceAtLeast(4)
+                        val rowStride = plane.rowStride
+                        val rowBytes = outW * 4
+                        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                        if (pixelStride == 4 && rowStride == rowBytes && buf.remaining() >= rowBytes * outH) {
+                            buf.rewind()
+                            outBmp.copyPixelsFromBuffer(buf)
+                        } else {
+                            // Row-by-row copy safely handles non-zero rowPadding on Qualcomm/Mali/Mediatek
+                            // where the final row has no trailing padding in plane.buffer.
+                            val packed = ByteArray(rowBytes * outH)
+                            val rowBuf = ByteArray(rowStride.coerceAtLeast(rowBytes))
+                            val limit = buf.limit()
+                            for (row in 0 until outH) {
+                                val srcOffset = row * rowStride
+                                if (srcOffset >= limit) break
+                                val readable = min(rowBytes, limit - srcOffset)
+                                buf.position(srcOffset)
+                                if (pixelStride == 4) {
+                                    buf.get(packed, row * rowBytes, readable)
+                                } else {
+                                    val strideRead = min(rowStride, limit - srcOffset)
+                                    buf.get(rowBuf, 0, strideRead)
+                                    val dstBase = row * rowBytes
+                                    for (col in 0 until outW) {
+                                        val sIdx = col * pixelStride
+                                        if (sIdx + 3 >= strideRead) break
+                                        val dIdx = dstBase + col * 4
+                                        packed[dIdx] = rowBuf[sIdx]
+                                        packed[dIdx + 1] = rowBuf[sIdx + 1]
+                                        packed[dIdx + 2] = rowBuf[sIdx + 2]
+                                        packed[dIdx + 3] = rowBuf[sIdx + 3]
+                                    }
+                                }
+                            }
+                            outBmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
+                        }
+                        return outBmp
+                    } finally {
+                        runCatching { img.close() }
+                    }
+                }
+            }
+            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
+            val canvas = Canvas(bmp)
+            wv.draw(canvas)
+            return bmp
+        }
+
+        try {
+            postMainDelayed(0L) {
+                try {
+                    val activity = PiActivityTracker.currentActivity()
+                    val dm = if (transparentBg) null else context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                    var usePresentation = false
+                    var hostContext: Context = StudioGpuEffects.create160DpiContext(context)
+                    var vd: VirtualDisplay? = null
+
+                    if (!transparentBg && activity != null && !activity.isFinishing && !activity.isDestroyed && dm != null) {
+                        val r = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 2)
+                        val createdVd = dm.createVirtualDisplay(
+                            "PiStudioStill_${System.nanoTime()}",
+                            outW,
+                            outH,
+                            160,
+                            r.surface,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                        )
+                        if (createdVd != null) {
+                            vd = createdVd
+                            readerRef.set(r)
+                            vdRef.set(createdVd)
+                            hostContext = activity.createDisplayContext(createdVd.display)
+                            usePresentation = true
+                        } else {
+                            runCatching { r.close() }
+                        }
+                    }
+
+                    val wv = WebView(hostContext).apply {
+                        setBackgroundColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
+                        if (!usePresentation) setInitialScale(100)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = false
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        settings.textZoom = 100
+                        settings.offscreenPreRaster = true
+                        setLayerType(
+                            if (usePresentation) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE,
+                            null,
+                        )
+                    }
+                    wvRef.set(wv)
+
+                    fun triggerCapture() {
+                        if (!captureTriggered.compareAndSet(false, true) || disposed.get()) return
+                        wv.evaluateJavascript("(function(){try{window.__piStudioWaitReady&&window.__piStudioWaitReady();}catch(e){}})();") {
+                            var assetTries = 0
+                            fun seekAndGrab() {
+                                if (disposed.get()) return
+                                // 2-pass deterministic seek: pass 1 reveals timed clips/badges/stamps & triggers
+                                // font/CSS animation creation; pass 2 locks any newly created animations/rAF state
+                                // to exact `timeMs` before capture (fixes early-frame missing text/stamps in still).
+                                wv.evaluateJavascript("window.__piStudioSeek ? window.__piStudioSeek($timeMs) : '1';") { rawRes ->
+                                    val statusCode = rawRes?.trim()?.removeSurrounding("\"")?.toIntOrNull() ?: 1
+                                    fun settleAndGrab() {
+                                        if (disposed.get()) return
+                                        val firstSettleMs = if (usePresentation) 100L else 48L
+                                        postMainDelayed(firstSettleMs) {
+                                            wv.evaluateJavascript("window.__piStudioSeek ? window.__piStudioSeek($timeMs) : '1';") {
+                                                if (disposed.get()) return@evaluateJavascript
+                                                wv.invalidate()
+                                                val finalSettleMs = if (usePresentation) 48L else 16L
+                                                postMainDelayed(finalSettleMs) {
+                                                    try {
+                                                        bmpRef.set(readBitmapFromReaderOrView(wv, readerRef.get()))
+                                                    } catch (t: Throwable) {
+                                                        errRef.set(t)
+                                                    } finally {
+                                                        latch.countDown()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (statusCode == 2) {
+                                        var pTries = 0
+                                        fun pollSeek() {
+                                            if (disposed.get()) return
+                                            if (pTries >= 25) {
+                                                settleAndGrab()
+                                                return
+                                            }
+                                            pTries++
+                                            wv.evaluateJavascript("window.__piStudioSeekPending === 0 ? '1' : '0'") { d ->
+                                                if (d?.contains("1") == true) settleAndGrab() else postMainDelayed(16L) { pollSeek() }
+                                            }
+                                        }
+                                        postMainDelayed(12L) { pollSeek() }
+                                    } else {
+                                        settleAndGrab()
+                                    }
+                                }
+                            }
+                            fun pollAssets() {
+                                if (disposed.get()) return
+                                if (assetTries >= 150) {
+                                    seekAndGrab()
+                                    return
+                                }
+                                assetTries++
+                                wv.evaluateJavascript("window.__piStudioAssetsReady === true ? '1' : '0'") { res ->
+                                    if (res?.contains("1") == true) {
+                                        seekAndGrab()
+                                    } else {
+                                        postMainDelayed(40L) { pollAssets() }
+                                    }
+                                }
+                            }
+                            postMainDelayed(24L) { pollAssets() }
+                        }
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val req = request ?: return null
+                            return WebViewLocalMediaResponder.intercept(context, req, baseDir, allowLocalMedia = true, requestCwd = capturedCwd)
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            errRef.compareAndSet(null, IllegalStateException("WebView render process exited during still capture"))
+                            if (view != null && wvRef.compareAndSet(view, null)) {
+                                runCatching { view.destroy() }
+                            }
+                            latch.countDown()
+                            return true
+                        }
+
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            // Safety fallback ONLY if an external subresource stalls onPageFinished;
+                            // 4.5s avoids cutting off local stylesheet / @font-face loading on cold start.
+                            postMainDelayed(4500L) { triggerCapture() }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            triggerCapture()
+                        }
+                    }
+
+                    if (usePresentation && vd != null && activity != null) {
+                        val pres = object : android.app.Presentation(activity, vd.display) {
+                            override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                                super.onCreate(savedInstanceState)
+                                setContentView(wv, android.view.ViewGroup.LayoutParams(outW, outH))
+                            }
+                        }
+                        presRef.set(pres)
+                        try {
+                            pres.show()
+                        } catch (_: Throwable) {
+                            usePresentation = false
+                            runCatching { pres.dismiss() }
+                            presRef.set(null)
+                            runCatching { vdRef.getAndSet(null)?.release() }
+                            runCatching { readerRef.getAndSet(null)?.close() }
+                            wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                            wv.setInitialScale(100)
+                            wv.measure(
+                                View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY),
+                            )
+                            wv.layout(0, 0, outW, outH)
+                        }
+                    } else {
+                        wv.measure(
+                            View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY),
+                        )
+                        wv.layout(0, 0, outW, outH)
+                    }
+
+                    val prepared = StudioGpuEffects.injectDeterministicClockShim(
+                        html = stripped,
+                        authoredW = authoredW,
+                        authoredH = authoredH,
+                        renderW = outW,
+                        renderH = outH,
+                        transparentBg = transparentBg,
+                        disableWillChange = !usePresentation,
+                    )
+                    wv.loadDataWithBaseURL(baseUrl, prepared, "text/html", "UTF-8", null)
+                } catch (t: Throwable) {
+                    errRef.set(t)
+                    latch.countDown()
+                }
+            }
+
+            if (!latch.await(15, TimeUnit.SECONDS)) {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染超时（15s）。", stage = "still"))
+            }
+            errRef.get()?.let {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still"))
+            }
+            return bmpRef.get()
+                ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
+        } finally {
+            disposed.set(true)
+            mainHandler.removeCallbacksAndMessages(callbackToken)
+            val cleanLatch = CountDownLatch(1)
+            mainHandler.post {
+                runCatching { presRef.getAndSet(null)?.dismiss() }
+                runCatching {
+                    wvRef.getAndSet(null)?.let { wv ->
+                        wv.stopLoading()
+                        wv.onPause()
+                        wv.destroy()
+                    }
+                }
+                runCatching { vdRef.getAndSet(null)?.release() }
+                runCatching { readerRef.getAndSet(null)?.close() }
+                cleanLatch.countDown()
+            }
+            cleanLatch.await(1500, TimeUnit.MILLISECONDS)
+            PiStudioEngine.webViewSemaphore.release()
+        }
+    }
+
+    fun pdf(context: Context, spec: JSONObject): JSONObject {
+        PiWebViewBootstrap.ensureWholeDocumentDraw()
+        val rawHtml = spec.optString("html", "").trim()
+        val rawPath = spec.optString("htmlPath", "").ifBlank {
+            spec.optString("projectPath", "").ifBlank { spec.optString("entry", "") }
+        }.trim()
+        val rawProjectDir = spec.optString("projectDir", "").trim()
+        var baseDir: File? = null
+        val htmlContent = when {
+            rawHtml.isNotEmpty() -> {
+                if (rawProjectDir.isNotEmpty()) baseDir = MediaPathResolver.resolveExistingDirectory(context, rawProjectDir)
+                rawHtml
+            }
+            rawPath.isNotEmpty() -> {
+                val maybeDir = MediaPathResolver.resolveExistingDirectory(context, rawPath)
+                val f = if (maybeDir != null && maybeDir.isDirectory) {
+                    PiStudioEngine.resolveHtmlEntryInDirectory(maybeDir) ?: throw DeviceActionException(
+                        DeviceDenial(DeviceDenial.NOT_FOUND, "目录中未找到 index.html：$rawPath", stage = "validation"),
+                    )
+                } else {
+                    MediaPathResolver.resolveExistingFile(context, rawPath)
+                }
+                baseDir = f.parentFile
+                f.readText(Charsets.UTF_8)
+            }
+            rawProjectDir.isNotEmpty() -> {
+                val dir = MediaPathResolver.resolveExistingDirectory(context, rawProjectDir)
+                    ?: throw DeviceActionException(
+                        DeviceDenial(DeviceDenial.NOT_FOUND, "项目目录不存在：$rawProjectDir", stage = "validation"),
+                    )
+                val f = PiStudioEngine.resolveHtmlEntryInDirectory(dir)
+                    ?: throw DeviceActionException(
+                        DeviceDenial(DeviceDenial.NOT_FOUND, "项目目录中缺少 index.html：$rawProjectDir", stage = "validation"),
+                    )
+                baseDir = dir
+                f.readText(Charsets.UTF_8)
+            }
+            else -> throw DeviceActionException(
+                DeviceDenial(DeviceDenial.BAD_REQUEST, "pdf 需要提供 html 或 htmlPath。", stage = "validation"),
+            )
+        }
+        val outFile = MediaPathResolver.resolveOutputFile(
+            context = context,
+            raw = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.ifBlank { null },
+            defaultName = "studio_doc_${System.currentTimeMillis()}.pdf",
+        )
+        outFile.parentFile?.mkdirs()
+
+        if (!PiStudioEngine.webViewSemaphore.tryAcquire(20, TimeUnit.SECONDS)) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "PDF 渲染队列繁忙，请稍后重试。", stage = "pdf"))
+        }
+
+        val options = WebViewPdfExporter.parseOptions(spec, htmlContent)
+        val viewportW = spec.optInt("viewportWidth", 1080).coerceIn(320, 2400)
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val appContext = context.applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
+        val callbackToken = Any()
+        val disposed = AtomicBoolean(false)
+        val readyLatch = CountDownLatch(1)
+        val wvRef = AtomicReference<WebView?>(null)
+        val presRef = AtomicReference<android.app.Presentation?>(null)
+        val vdRef = AtomicReference<VirtualDisplay?>(null)
+        val readerRef = AtomicReference<ImageReader?>(null)
+        val readyTriggered = AtomicBoolean(false)
+        val docHeightRef = AtomicReference(1400)
+        val errRef = AtomicReference<Throwable?>(null)
+        val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
+
+        fun postMainDelayed(delayMs: Long, block: () -> Unit) {
+            if (disposed.get()) return
+            val msg = Message.obtain(mainHandler) {
+                if (!disposed.get()) block()
+            }
+            msg.obj = callbackToken
+            mainHandler.sendMessageDelayed(msg, delayMs.coerceAtLeast(0L))
+        }
+
+        try {
+            postMainDelayed(0L) {
+                try {
+                    val activity = PiActivityTracker.currentActivity()
+                    val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                    var usePresentation = false
+                    var hostContext: Context = StudioGpuEffects.create160DpiContext(appContext)
+                    var vd: VirtualDisplay? = null
+
+                    if (activity != null && !activity.isFinishing && !activity.isDestroyed && dm != null) {
+                        val r = ImageReader.newInstance(viewportW, 1600, PixelFormat.RGBA_8888, 2)
+                        val createdVd = dm.createVirtualDisplay(
+                            "PiStudioPdf_${System.nanoTime()}",
+                            viewportW,
+                            1600,
+                            160,
+                            r.surface,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                        )
+                        if (createdVd != null) {
+                            vd = createdVd
+                            readerRef.set(r)
+                            vdRef.set(createdVd)
+                            hostContext = activity.createDisplayContext(createdVd.display)
+                            usePresentation = true
+                        } else {
+                            runCatching { r.close() }
+                        }
+                    }
+
+                    val wv = WebView(hostContext).apply {
+                        setBackgroundColor(options.backgroundColor)
+                        if (!usePresentation) setInitialScale(100)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = false
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        settings.textZoom = 100
+                        settings.offscreenPreRaster = true
+                        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                    }
+                    wvRef.set(wv)
+
+                    fun triggerMeasure() {
+                        if (!readyTriggered.compareAndSet(false, true) || disposed.get()) return
+                        wv.evaluateJavascript("Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0, 600)") { raw ->
+                            val h = raw?.trim()?.toDoubleOrNull()?.roundToInt()?.coerceIn(400, 32000) ?: 1600
+                            docHeightRef.set(h)
+                            wv.measure(
+                                View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+                            )
+                            wv.layout(0, 0, viewportW, h)
+                            postMainDelayed(80L) { readyLatch.countDown() }
+                        }
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val req = request ?: return null
+                            return WebViewLocalMediaResponder.intercept(appContext, req, baseDir, allowLocalMedia = true, requestCwd = capturedCwd)
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            errRef.compareAndSet(null, IllegalStateException("WebView render process exited during PDF capture"))
+                            if (view != null && wvRef.compareAndSet(view, null)) {
+                                runCatching { view.destroy() }
+                            }
+                            readyLatch.countDown()
+                            return true
+                        }
+
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            postMainDelayed(900L) { triggerMeasure() }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            triggerMeasure()
+                        }
+                    }
+
+                    if (usePresentation && vd != null && activity != null) {
+                        val pres = object : android.app.Presentation(activity, vd.display) {
+                            override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                                super.onCreate(savedInstanceState)
+                                setContentView(wv, android.view.ViewGroup.LayoutParams(viewportW, 1600))
+                            }
+                        }
+                        presRef.set(pres)
+                        try {
+                            pres.show()
+                        } catch (_: Throwable) {
+                            runCatching { pres.dismiss() }
+                            presRef.set(null)
+                            runCatching { vdRef.getAndSet(null)?.release() }
+                            runCatching { readerRef.getAndSet(null)?.close() }
+                            wv.setInitialScale(100)
+                            wv.measure(
+                                View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
+                            )
+                            wv.layout(0, 0, viewportW, 1600)
+                        }
+                    } else {
+                        wv.measure(
+                            View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
+                        )
+                        wv.layout(0, 0, viewportW, 1600)
+                    }
+
+                    wv.loadDataWithBaseURL(baseUrl, htmlContent, "text/html", "UTF-8", null)
+                } catch (t: Throwable) {
+                    errRef.set(t)
+                    readyLatch.countDown()
+                }
+            }
+
+            if (!readyLatch.await(15, TimeUnit.SECONDS)) {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "PDF 页面加载超时（15s）。", stage = "pdf"))
+            }
+            errRef.get()?.let {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "PDF 页面加载失败：${it.message}", stage = "pdf"))
+            }
+            val wv = wvRef.get() ?: throw DeviceActionException(
+                DeviceDenial(DeviceDenial.ERROR, "PDF WebView 初始化失败。", stage = "pdf"),
+            )
+            val result = WebViewPdfExporter.export(
+                webView = wv,
+                viewportWidthPx = viewportW,
+                documentHeightPx = docHeightRef.get(),
+                outFile = outFile,
+                options = options,
+            )
+            val guestPdf = MediaPathResolver.toGuestPath(context, outFile)
+            result.put("path", guestPdf)
+            result.put("outputPath", guestPdf)
+            result.put("hostPath", outFile.absolutePath)
+            result.put("bytes", outFile.length())
+            result.put("sizeBytes", outFile.length())
+            return result
+        } finally {
+            disposed.set(true)
+            mainHandler.removeCallbacksAndMessages(callbackToken)
+            val cleanLatch = CountDownLatch(1)
+            mainHandler.post {
+                runCatching { presRef.getAndSet(null)?.dismiss() }
+                runCatching {
+                    wvRef.getAndSet(null)?.let { wv ->
+                        wv.stopLoading()
+                        wv.onPause()
+                        wv.destroy()
+                    }
+                }
+                runCatching { vdRef.getAndSet(null)?.release() }
+                runCatching { readerRef.getAndSet(null)?.close() }
+                cleanLatch.countDown()
+            }
+            cleanLatch.await(1500, TimeUnit.MILLISECONDS)
+            PiStudioEngine.webViewSemaphore.release()
+        }
+    }
+
+}

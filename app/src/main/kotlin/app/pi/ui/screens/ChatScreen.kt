@@ -1697,203 +1697,29 @@ internal fun ChatBody(
                 ),
                 verticalArrangement = Arrangement.Top,
             ) {
-                itemsIndexed(
-                    lazyItems,
-                    key = { _, item -> item.key },
-                    contentType = { _, item ->
-                        when (item) {
-                            is LazyChatItem.Row -> when (val row = item.row) {
-                                is ChatRow.Single -> row.item::class
-                                is ChatRow.ActivityGroup -> ChatRow.ActivityGroup::class
-                            }
-
-                            is LazyChatItem.ThinkingHeader -> if (item.inActivityGroup != null) "v_think_hdr_spine" else "v_think_hdr"
-                            is LazyChatItem.ThinkingChunk -> if (item.inActivityGroup != null) "v_think_chunk_spine" else "v_think_chunk"
-                            is LazyChatItem.AssistantChunk -> "v_asst_chunk"
-                            is LazyChatItem.ActivityHeader -> "v_act_hdr"
-                            is LazyChatItem.ActivityStep -> item.child::class
-                        }
-                    },
-                ) { index, lazyItem ->
-                    val topPad = lazyItem.topGap?.let { typographyProfile.gapFor(it) } ?: 0.dp
-                    val isMatch = searchHitsNow.present.contains(lazyItem.sourceRowIndex)
-                    val isCurrentMatch = isMatch && currentMatchSourceRow == lazyItem.sourceRowIndex
-                    val highlightModifier = when {
-                        isCurrentMatch -> Modifier
-                            .border(1.5.dp, PiTheme.palette.borderAccent, PiShapes.card)
-                            .background(PiTheme.palette.searchMatchBg, PiShapes.card)
-
-                        isMatch -> Modifier.background(PiTheme.palette.searchMatchBg, PiShapes.card)
-                        else -> Modifier
-                    }
-                    val sliceModifier = (if (topPad > 0.dp) Modifier.padding(top = topPad) else Modifier)
-                        .then(highlightModifier)
-
-                    when (lazyItem) {
-                        is LazyChatItem.ThinkingChunk -> {
-                            // 零锚点/零高度缓存/零 displayRows 捕获：已定稿 chunk 100% Compose Skipping。
-                            ThinkingVirtualChunkSlice(
-                                slice = lazyItem,
-                                modifier = sliceModifier,
-                            )
-                        }
-
-                        is LazyChatItem.AssistantChunk -> {
-                            AssistantVirtualChunkSlice(
-                                slice = lazyItem,
-                                resolveAssistantTarget = resolveAssistantTarget,
-                                onImageClick = singleImageClick,
-                                modifier = sliceModifier,
-                            )
-                        }
-
-                        is LazyChatItem.ThinkingHeader -> {
-                            ThinkingVirtualHeaderSlice(
-                                slice = lazyItem,
-                                onToggle = if (lazyItem.inActivityGroup != null) {
-                                    onToggleSpineThinking
-                                } else {
-                                    onToggleStandaloneThinking
-                                },
-                                modifier = sliceModifier,
-                            )
-                        }
-
-                        is LazyChatItem.ActivityHeader -> {
-                            ActivityGroupVirtualHeaderSlice(
-                                slice = lazyItem,
-                                onToggle = onToggleActivity,
-                                modifier = sliceModifier,
-                            )
-                        }
-
-                        is LazyChatItem.ActivityStep -> {
-                            val rowAnchor = remember(listState, index, lazyItem.key) {
-                                TranscriptRowAnchor(
-                                    listState = listState,
-                                    index = index,
-                                    isFollowing = { latestFollowing },
-                                    onLocalLayoutToggle = { tail.holdOnLocalLayoutToggle() },
-                                    onEvictHeight = { RowHeightCache.shared.evict(lazyItem.key) },
-                                )
-                            }
-                            CompositionLocalProvider(LocalTranscriptRowAnchor provides rowAnchor) {
-                                ActivityGroupVirtualStepSlice(
-                                    slice = lazyItem,
-                                    hideThinking = prefs.hideThinkingBlock,
-                                    showBilledCost = prefs.showCompactionCostNotices,
-                                    showTimestamps = prefs.showTimestamps,
-                                    onBranchClick = onBranchClick,
-                                    onForkFromMessage = onForkFromMessage,
-                                    onImageClick = onImageClick,
-                                    onToggleThinking = onToggleSpineThinking,
-                                    nowMs = if (lazyItem.child is ToolCall && lazyItem.child.status == ToolStatus.Pending) {
-                                        nowMs
-                                    } else {
-                                        null
-                                    },
-                                    pairedDiff = (lazyItem.child as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
-                                    modifier = sliceModifier,
-                                )
-                            }
-                        }
-
-                        is LazyChatItem.Row -> {
-                            val row = lazyItem.row
-                            val singleItem = (row as? ChatRow.Single)?.item
-                            val streamingRow = (singleItem as? AssistantText)?.streaming == true ||
-                                (singleItem as? ThinkingBlock)?.streaming == true ||
-                                (row as? ChatRow.ActivityGroup)?.summary?.isRunning == true
-                            val itemText = when (singleItem) {
-                                is AssistantText -> singleItem.text
-                                is UserMessage -> singleItem.text
-                                is ThinkingBlock -> singleItem.text
-                                else -> null
-                            }
-                            val hasMarkdownContent = !streamingRow &&
-                                (singleItem is AssistantText || singleItem is UserMessage) &&
-                                !itemText.isNullOrBlank()
-                            val enteringFromAbove = androidx.compose.runtime.snapshots.Snapshot
-                                .withoutReadObservation { index <= listState.firstVisibleItemIndex }
-                            val itemCharCount = itemText?.length ?: 0
-                            val docCached = !itemText.isNullOrEmpty() && hasPiMarkdownDocCached(itemText)
-                            val allowSyncFromAbove = enteringFromAbove &&
-                                !docCached &&
-                                itemCharCount <= 16_384 &&
-                                piMarkdownParseBudget.allow(System.nanoTime())
-                            val immediateMarkdown = !streamingRow && (
-                                allowSyncFromAbove || (
-                                    RowHeightCache.shared.of(row.key) == null &&
-                                        (row.key in freshRowKeys || restoring) &&
-                                        piMarkdownParseBudget.allow(System.nanoTime())
-                                    )
-                                )
-                            val syncReadyOnFrame0 = !hasMarkdownContent ||
-                                docCached ||
-                                immediateMarkdown ||
-                                itemCharCount <= app.pi.ui.render.PI_MARKDOWN_SYNC_SETTLED_LIMIT
-                            val markdownParsed = remember(row.key) { mutableStateOf(syncReadyOnFrame0) }
-                            val onMarkdownParsed: () -> Unit = remember(markdownParsed) { { markdownParsed.value = true } }
-                            val rowModifier = sliceModifier.rememberedRowHeight(
-                                rowKey = row.key,
-                                contentReady = markdownParsed.value,
-                                hasMarkdown = hasMarkdownContent,
-                            )
-                            val rowAnchor = remember(listState, index, row.key) {
-                                TranscriptRowAnchor(
-                                    listState = listState,
-                                    index = index,
-                                    isFollowing = { latestFollowing },
-                                    onLocalLayoutToggle = { tail.holdOnLocalLayoutToggle() },
-                                    onEvictHeight = { RowHeightCache.shared.evict(row.key) },
-                                )
-                            }
-                            CompositionLocalProvider(
-                                LocalTranscriptRowAnchor provides rowAnchor,
-                                LocalPiMarkdownImmediate provides immediateMarkdown,
-                                LocalPiMarkdownParsed provides if (markdownParsed.value) null else onMarkdownParsed,
-                            ) {
-                                when (row) {
-                                    is ChatRow.Single -> BlockRenderer(
-                                        item = row.item,
-                                        modifier = rowModifier,
-                                        hideThinking = prefs.hideThinkingBlock,
-                                        thinkingDefaultExpanded = thinkingDefaultExpanded,
-                                        toolsDefaultExpanded = toolsExpanded,
-                                        showBilledCost = prefs.showCompactionCostNotices,
-                                        showTimestamps = prefs.showTimestamps,
-                                        onBranchClick = onBranchClick,
-                                        onForkFromMessage = onForkFromMessage,
-                                        onImageClick = onImageClick,
-                                        nowMs = if (row.item is ToolCall && row.item.status == ToolStatus.Pending) nowMs else null,
-                                        pairedDiff = (row.item as? ToolCall)?.let { pairedDiffByCallId[it.toolCallId] },
-                                        onToggleThinking = onToggleStandaloneThinking,
-                                    )
-
-                                    is ChatRow.ActivityGroup -> {
-                                        val toggleGroup = remember(row.key, onToggleActivity) {
-                                            { onToggleActivity(row.key) }
-                                        }
-                                        ActivityGroupBlock(
-                                            group = row,
-                                            pairedDiffByCallId = pairedDiffByCallId,
-                                            modifier = rowModifier,
-                                            hideThinking = prefs.hideThinkingBlock,
-                                            defaultExpanded = toolsExpanded,
-                                            showBilledCost = prefs.showCompactionCostNotices,
-                                            showTimestamps = prefs.showTimestamps,
-                                            onBranchClick = onBranchClick,
-                                            onForkFromMessage = onForkFromMessage,
-                                            onImageClick = onImageClick,
-                                            nowMs = if (row.summary.hasPendingTool) nowMs else null,
-                                            onToggleOverride = toggleGroup,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                chatTranscriptItems(
+                    lazyItems = lazyItems,
+                    listState = listState,
+                    prefs = prefs,
+                    searchHitsNow = searchHitsNow,
+                    currentMatchSourceRow = currentMatchSourceRow,
+                    latestFollowing = latestFollowing,
+                    tail = tail,
+                    nowMs = nowMs,
+                    pairedDiffByCallId = pairedDiffByCallId,
+                    freshRowKeys = freshRowKeys,
+                    restoring = restoring,
+                    thinkingDefaultExpanded = thinkingDefaultExpanded,
+                    toolsExpanded = toolsExpanded,
+                    resolveAssistantTarget = resolveAssistantTarget,
+                    onBranchClick = onBranchClick,
+                    onForkFromMessage = onForkFromMessage,
+                    onImageClick = onImageClick,
+                    singleImageClick = singleImageClick,
+                    onToggleStandaloneThinking = onToggleStandaloneThinking,
+                    onToggleSpineThinking = onToggleSpineThinking,
+                    onToggleActivity = onToggleActivity,
+                )
             }
             }
 
@@ -2671,236 +2497,55 @@ internal fun ChatBody(
             }
     }
 
-    ChatSheetHost(sheet = sheet, onSheet = { sheet = it }, state = state, session = session)
-
-    if (attachmentSheetOpen) {
-        val clipImg = clipboardImageUri()
-        AttachmentPickerSheet(
-            hasClipboardImage = clipImg != null,
-            stagedCount = attachments.size,
-            maxPerMessage = state.meta.model?.inputLimits?.images?.maxPerMessage,
-            onPickPhotos = {
-                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-            },
-            onPickFiles = {
-                filePicker.launch(arrayOf("*/*"))
-            },
-            onPasteClipboardImage = {
-                val uri = clipboardImageUri()
-                if (uri != null) {
-                    handlePickedUris(listOf(uri))
-                } else {
-                    session.notifyUser(tr("剪贴板里当前没有可读取的图片。", "No readable image found in clipboard."), warning = true)
-                }
-            },
-            onInsertMention = {
-                if (mentionPrefix == null) {
-                    val start = draftSelection.min.coerceIn(0, draft.length)
-                    val end = draftSelection.max.coerceIn(start, draft.length)
-                    val next = draft.substring(0, start) + "@" + draft.substring(end)
-                    historyIndex = -1
-                    setDraftWithCursor(next, start + 1)
-                }
-            },
-            onDismiss = { attachmentSheetOpen = false },
-        )
-    }
-
-    if (promptHistoryOpen && recentPrompts.isNotEmpty()) {
-        PromptHistorySheet(
-            prompts = recentPrompts,
-            onPick = { picked ->
-                historyIndex = recentPrompts.indexOf(picked)
-                setDraftWithCursor(picked)
-                promptHistoryOpen = false
-            },
-            onDismiss = { promptHistoryOpen = false },
-        )
-    }
-
-    if (widgetsInspectorOpen) {
-        val hubShortcuts = remember(state.extensionShortcuts) {
-            state.extensionShortcuts.mapNotNull { sc ->
-                val key = sc.shortcut.trim()
-                if (key.isEmpty()) return@mapNotNull null
-                ExtensionHubShortcut(
-                    key = key,
-                    label = key,
-                    description = sc.description?.takeIf { it.isNotBlank() },
-                )
+    ChatModalsAndSheets(
+        state = state,
+        session = session,
+        sheet = sheet,
+        onSheet = { sheet = it },
+        attachmentSheetOpen = attachmentSheetOpen,
+        onDismissAttachmentSheet = { attachmentSheetOpen = false },
+        clipboardImageUri = { clipboardImageUri() },
+        attachments = attachments,
+        onUpdateAttachments = { attachments = it },
+        onPickPhotos = {
+            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        },
+        onPickFiles = {
+            filePicker.launch(arrayOf("*/*"))
+        },
+        onPasteClipboardImage = { uri -> handlePickedUris(listOf(uri)) },
+        onInsertMention = {
+            if (mentionPrefix == null) {
+                val start = draftSelection.min.coerceIn(0, draft.length)
+                val end = draftSelection.max.coerceIn(start, draft.length)
+                val next = draft.substring(0, start) + "@" + draft.substring(end)
+                historyIndex = -1
+                setDraftWithCursor(next, start + 1)
             }
-        }
-        ExtensionWidgetsSheet(
-            header = state.ext.header,
-            footer = state.ext.footer,
-            statuses = state.ext.statuses,
-            widgets = state.ext.widgets,
-            editorTakeover = state.ext.editorTakeover,
-            onOpenCustomEditor = {
-                widgetsInspectorOpen = false
-                session.openCustomEditor()
-            },
-            onInteract = { panel -> interactingWidgetKey = panel.key },
-            onDismiss = { widgetsInspectorOpen = false },
-            shortcuts = hubShortcuts,
-            hiddenWidgetKeys = hiddenWidgetSet,
-            onToggleHideWidget = { key ->
-                hiddenWidgetKeys = if (key in hiddenWidgetKeys) {
-                    hiddenWidgetKeys.filterNot { it == key }
-                } else {
-                    hiddenWidgetKeys + key
-                }
-            },
-            onTriggerShortcut = session::triggerExtensionShortcut,
-        )
-    }
-
-    interactingWidgetKey?.let { activeKey ->
-        val activePanel = (listOfNotNull(state.ext.header, state.ext.footer) + state.ext.widgets)
-            .firstOrNull { it.key == activeKey && it.surfaceId != null }
-        if (activePanel == null) {
-            interactingWidgetKey = null
-        } else {
-            ExtensionWidgetSurfaceSheet(
-                panel = activePanel,
-                onInput = session::sendSurfaceInput,
-                onMouse = session::sendSurfaceMouse,
-                onResize = session::resizeSurface,
-                onResetResize = session::resetSurfaceSize,
-                onDismiss = { interactingWidgetKey = null },
-            )
-        }
-    }
-
-    // Hosted here, at the top of the screen's own tree, for the same reason the
-    // sheets are: the tap can come from any block, and the surface that opens must
-    // not live inside the row it came from — a `LazyColumn` disposes a scrolled-away
-    // item, and a viewer whose state died with its row would vanish under the
-    // dialog. `PiImageViewer` is a `Dialog` (a separate window), so this placement
-    // does not overlay the list; it only decides who owns "which image is open".
-    viewedGallery?.let { gallery ->
-        when (gallery) {
-            is ViewedGallery.Static -> {
-                if (gallery.images.isNotEmpty()) {
-                    PiImageViewer(
-                        images = gallery.images,
-                        initialIndex = gallery.initialIndex.coerceIn(0, gallery.images.lastIndex),
-                        onDismiss = { viewedGallery = null },
-                        onMessage = { session.notifyUser(it) },
-                    )
-                } else {
-                    viewedGallery = null
-                }
+        },
+        promptHistoryOpen = promptHistoryOpen,
+        recentPrompts = recentPrompts,
+        onPickPromptHistory = { picked ->
+            historyIndex = recentPrompts.indexOf(picked)
+            setDraftWithCursor(picked)
+            promptHistoryOpen = false
+        },
+        onDismissPromptHistory = { promptHistoryOpen = false },
+        widgetsInspectorOpen = widgetsInspectorOpen,
+        onDismissWidgetsInspector = { widgetsInspectorOpen = false },
+        hiddenWidgetKeys = hiddenWidgetKeys,
+        hiddenWidgetSet = hiddenWidgetSet,
+        onToggleHideWidget = { key ->
+            hiddenWidgetKeys = if (key in hiddenWidgetKeys) {
+                hiddenWidgetKeys.filterNot { it == key }
+            } else {
+                hiddenWidgetKeys + key
             }
-            is ViewedGallery.Staged -> {
-                if (attachments.isNotEmpty()) {
-                    PiImageViewer(
-                        images = attachments,
-                        initialIndex = gallery.initialIndex.coerceIn(0, attachments.lastIndex),
-                        onDismiss = { viewedGallery = null },
-                        onMessage = { session.notifyUser(it) },
-                        onRemoveAt = { removeIdx ->
-                            val next = attachments.filterIndexed { i, _ -> i != removeIdx }
-                            attachments = next
-                            if (next.isEmpty()) viewedGallery = null
-                        },
-                    )
-                } else {
-                    viewedGallery = null
-                }
-            }
-        }
-    }
-}
-
-private sealed interface ViewedGallery {
-    data class Static(val images: List<PiImage>, val initialIndex: Int = 0) : ViewedGallery
-    data class Staged(val initialIndex: Int = 0) : ViewedGallery
-}
-
-@Composable
-private fun PromptHistorySheet(
-    prompts: List<String>,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val palette = PiTheme.palette
-    PiSheet(onDismiss = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = PiSpacing.pageHorizontal)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = tr("历史消息", "Prompt History"),
-                    modifier = Modifier.weight(1f),
-                    style = PiType.title,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = tr("最近 ${prompts.size} 条", "Last ${prompts.size}"),
-                    style = PiTheme.text.meta,
-                    color = palette.muted,
-                )
-            }
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 380.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                itemsIndexed(prompts, key = { idx, text -> "$idx:$text" }, contentType = { _, _ -> "history_prompt" }) { _, text ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .piInteractiveSurface(
-                                depth = PiDepth.Flat,
-                                shape = PiShapes.card,
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                borderColor = palette.borderMuted.copy(alpha = 0.5f),
-                                borderWidth = PiSpacing.hairlineThin,
-                                onClickLabel = tr("填入输入框", "Fill composer"),
-                                haptic = PiHaptic.Tick,
-                            
-                            ) { onPick(text) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                    ) {
-                        Text(
-                            text = text,
-                            style = PiTheme.text.prose,
-                            color = palette.text,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private class LiveScrollAnchor(
-    var key: String? = null,
-    var fallbackKey: String? = null,
-    var offset: Int = 0,
-) {
-    fun set(key: String?, fallbackKey: String?, offset: Int) {
-        this.key = key
-        this.fallbackKey = fallbackKey
-        this.offset = offset
-    }
-
-    fun clear() {
-        key = null
-        fallbackKey = null
-        offset = 0
-    }
+        },
+        interactingWidgetKey = interactingWidgetKey,
+        onInteractingWidgetKey = { interactingWidgetKey = it },
+        viewedGallery = viewedGallery,
+        onDismissGallery = { viewedGallery = null },
+    )
 }
 

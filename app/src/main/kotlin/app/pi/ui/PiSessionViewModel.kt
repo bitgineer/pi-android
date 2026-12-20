@@ -1719,33 +1719,11 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      * because that is what the user is waiting for; the difference is what the chat's
      * empty state explains.
      */
-    fun engineLabel(current: UiState = _state.value): String = when {
-        current.busy != null -> current.busy
-        // 扩展用 ctx.ui.setWorkingMessage 给的一句话（"索引中 3/12"）取代泛泛的「工作中」；只取第一行、去掉颜色码。
-        current.streaming -> current.ext.working.message?.takeIf { current.ext.working.visible }?.let { chromeText(it).lineSequence().firstOrNull()?.trim() }
-            ?.takeIf { it.isNotEmpty() } ?: tr("工作中", "Working")
-        current.boot !is Boot.Ready -> tr("启动中", "Starting")
-        current.engine == PiEngineSession.EngineState.Failed -> tr("引擎已退出", "Engine exited")
-        current.engine == PiEngineSession.EngineState.Stopped -> tr("引擎已停止", "Engine stopped")
-        current.engine == PiEngineSession.EngineState.Starting -> tr("启动中", "Starting")
-        current.queueSteering > 0 || current.queueFollowUp > 0 -> tr("排队中", "Queued")
-        else -> tr("就绪", "Ready")
-    }
+    fun engineLabel(current: UiState = _state.value): String =
+        app.pi.ui.session.PiSessionStatusCoordinator.formatEngineLabel(current)
 
-    /**
-     * True while the engine exists but has not yet answered its first command.
-     *
-     * Kept though nothing calls it today: it is the single readable statement of the
-     * "engine up, not serving yet" window, and the *reason* a message sent there is
-     * safe is that pi does not read stdin until its startup is over, so the bubble
-     * appears at once and the answer follows. The empty-state paragraph that used to
-     * ask this question is deleted (D31), and the strictly earlier window — no engine
-     * at all — is now handled by [pendingPrompts] instead of by a boot screen. Both
-     * are still this one question's neighbours, so the predicate stays until
-     * something else needs to ask it.
-     */
     fun engineStarting(current: UiState = _state.value): Boolean =
-        current.boot is Boot.Ready && current.engine == PiEngineSession.EngineState.Starting
+        app.pi.ui.session.PiSessionStatusCoordinator.isEngineStarting(current)
 
     /**
      * Resolve the current workspace before anything can read it, and publish it.
@@ -1865,7 +1843,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      * displayed as `one-at-a-time`.
      */
     internal fun queueModeOf(wire: String?): QueueMode? =
-        QueueMode.entries.firstOrNull { it.wire == wire }
+        app.pi.ui.session.PiSessionStatusCoordinator.parseQueueMode(wire)
 
     /**
      * The guest spelling of a session file the app found on disk.
@@ -1886,13 +1864,12 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    internal fun guestSessionPath(file: File): String? {
-        val sessionsRoot = runCatching { File(host.paths().agentDir, "sessions").canonicalPath }.getOrNull() ?: return null
-        val path = runCatching { file.canonicalPath }.getOrNull() ?: return null
-        if (path != sessionsRoot && !path.startsWith(sessionsRoot + File.separator)) return null
-        val relative = path.removePrefix(sessionsRoot).trimStart('/')
-        return "${host.guestAgentDir}/sessions/$relative"
-    }
+    internal fun guestSessionPath(file: File): String? =
+        app.pi.ui.session.PiSessionStatusCoordinator.resolveGuestSessionPath(
+            file = file,
+            hostAgentDir = host.paths().agentDir,
+            guestAgentDir = host.guestAgentDir,
+        )
 
     private val viewModelGeneration: Long = activeViewModelGeneration.incrementAndGet()
 
