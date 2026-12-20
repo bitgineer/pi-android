@@ -1,5 +1,7 @@
 package app.pi.engine
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.content.Context
 import android.util.Log
 import app.pi.bridge.DeviceBridgeController
@@ -110,7 +112,7 @@ class PiEngineHost(private val appContext: Context) {
     private fun captureEngineTree(launch: ProrootLaunchHandle?): GuestTreeReaper.Snapshot? {
         val handle = launch ?: return null
         val pid = handle.launcherPid ?: return null
-        return runCatching { GuestTreeReaper.capture(pid, handle.launcherStartTime) }.getOrNull()
+        return runSuspendCatching { GuestTreeReaper.capture(pid, handle.launcherStartTime) }.getOrNull()
     }
 
     /**
@@ -135,7 +137,7 @@ class PiEngineHost(private val appContext: Context) {
             }
             return
         }
-        runCatching {
+        runSuspendCatching {
             GuestTreeReaper.reapInBackground(captured) { report ->
                 when {
                     report.skippedReason != null ->
@@ -373,10 +375,10 @@ class PiEngineHost(private val appContext: Context) {
                 exitWatcherJob = null
                 val previousLaunch = engineLaunch
                 val previousTree = captureEngineTree(previousLaunch)
-                runCatching { existing.closeAfterSettling() }
+                runSuspendCatching { existing.closeAfterSettling() }
                 if (rebuild || repair) {
                     if (previousTree != null) {
-                        runCatching { GuestTreeReaper.reap(previousTree) }
+                        runSuspendCatching { GuestTreeReaper.reap(previousTree) }
                     }
                     previousLaunch?.deleteConfig()
                 } else {
@@ -423,7 +425,7 @@ class PiEngineHost(private val appContext: Context) {
 
             // 1b. Durable boot audit (async, never blocks cold start).
             scope.launch {
-                val reason = runCatching {
+                val reason = runSuspendCatching {
                     BootAudit.recordIfUpgraded(
                         persistDir = paths.persist,
                         apk = apkStamp(),
@@ -499,13 +501,13 @@ class PiEngineHost(private val appContext: Context) {
             val androidExtEnabled = app.pi.bridge.DeviceCapabilityStore.get(appContext).isExtensionEnabled()
             val preSpawnExternalEntries = coroutineScope {
                 val bridgeJob = async(Dispatchers.IO) {
-                    runCatching { DeviceBridgeController.syncLifecycle(appContext) }
+                    runSuspendCatching { DeviceBridgeController.syncLifecycle(appContext) }
                         .onFailure { lastBridgeError = it.message }
                 }
                 val scandirJob = async(Dispatchers.IO) { installScandirFix(revision) }
                 val sdkHostJob = async(Dispatchers.IO) { installSdkHost(revision) }
                 val workspacesJob = async(Dispatchers.IO) {
-                    runCatching { WorkspaceStore.listForSystem(appContext, activeLayout.system) }
+                    runSuspendCatching { WorkspaceStore.listForSystem(appContext, activeLayout.system) }
                         .getOrDefault(emptyList())
                 }
                 bridgeJob.await()
@@ -528,7 +530,7 @@ class PiEngineHost(private val appContext: Context) {
             }
 
             // Background maintenance: sweep stale `proot-*` scratch dirs in PROOT_TMP_DIR.
-            scope.launch { runCatching { paths.sweepStaleProotTmp() } }
+            scope.launch { runSuspendCatching { paths.sweepStaleProotTmp() } }
 
             // 4. Spawn sdk-host inside Ubuntu container.
             val workspace = workspaceProvider()
@@ -606,7 +608,7 @@ class PiEngineHost(private val appContext: Context) {
             }
 
             var engineHandle = firstPlan.armHandle(paths)
-            val first = runCatching {
+            val first = runSuspendCatching {
                 PiEngineSession.spawn(
                     argv = firstPlan.argv,
                     env = firstPlan.environment,
@@ -652,7 +654,7 @@ class PiEngineHost(private val appContext: Context) {
                             val err = handshake.exceptionOrNull()
                             val capturedStderr = session.stderrSnapshot()
                             val tree = captureEngineTree(handleForSession)
-                            runCatching { session.close() }
+                            runSuspendCatching { session.close() }
                             reapEngineTree(tree, handleForSession, "握手失败回收进程树")
                             engineLaunch = null
                             activeEngine = null
@@ -742,7 +744,7 @@ class PiEngineHost(private val appContext: Context) {
                 exitWatcherJob = null
                 val previousLaunch = engineLaunch
                 val previousTree = captureEngineTree(previousLaunch)
-                runCatching { current.closeAfterSettling() }
+                runSuspendCatching { current.closeAfterSettling() }
                 reapEngineTree(previousTree, previousLaunch, "引擎重启（$reason）")
                 engineLaunch = null
                 _session.value = null
@@ -778,7 +780,7 @@ class PiEngineHost(private val appContext: Context) {
             exitWatcherJob = null
             val launch = engineLaunch
             val tree = captureEngineTree(launch)
-            runCatching { current.closeAfterSettling() }
+            runSuspendCatching { current.closeAfterSettling() }
             reapEngineTree(tree, launch, "引擎停止")
             engineLaunch = null
             activeEngine = null
@@ -813,15 +815,15 @@ class PiEngineHost(private val appContext: Context) {
         val target = paths.scandirFix()
         val stampFile = File(paths.runtime, ".scandir-fix.stamp")
         val expectedStamp = "${apkStamp()}\n$revision"
-        if (target.isFile && stampFile.isFile && runCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)) {
+        if (target.isFile && stampFile.isFile && runSuspendCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)) {
             return null
         }
-        return runCatching {
+        return runSuspendCatching {
             val bytes = appContext.assets
                 .open(SCANDIR_FIX_ASSET, android.content.res.AssetManager.ACCESS_BUFFER)
                 .use { it.readBytes() }
             app.pi.runtime.AtomicFiles.writeBytesIfChanged(target, bytes, worldReadable = true)
-            runCatching {
+            runSuspendCatching {
                 app.pi.runtime.AtomicFiles.writeText(stampFile, expectedStamp + "\n")
             }
             null
@@ -832,16 +834,16 @@ class PiEngineHost(private val appContext: Context) {
     }
 
     /** 把 `assets/guest/sdk-host/` 同步进 `<rootfs>/opt/pi/sdk-host/`；返回 `null` 或一句失败原因。 */
-    private fun installSdkHost(revision: String): String? = runCatching {
+    private fun installSdkHost(revision: String): String? = runSuspendCatching {
         val target = File(paths.rootfs, SdkHostLaunch.GUEST_DIR.removePrefix("/"))
         val entry = File(target, SdkHostLaunch.BUNDLE_FILE)
         val stampFile = File(paths.runtime, ".sdk-host.stamp")
         val expectedStamp = "${apkStamp()}\n$revision"
-        if (entry.isFile && stampFile.isFile && runCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)) {
-            return@runCatching null
+        if (entry.isFile && stampFile.isFile && runSuspendCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)) {
+            return@runSuspendCatching null
         }
         SdkHostInstaller(AndroidHostAssetSource(appContext.assets)).install(target)
-        runCatching {
+        runSuspendCatching {
             app.pi.runtime.AtomicFiles.writeText(stampFile, expectedStamp + "\n")
         }
         null
@@ -864,7 +866,7 @@ class PiEngineHost(private val appContext: Context) {
         if (next == null) activeEngine = null
         _session.value = next
         if (previous != null && previous !== next) {
-            runCatching { previous.close() }
+            runSuspendCatching { previous.close() }
         }
     }
 
@@ -892,7 +894,7 @@ class PiEngineHost(private val appContext: Context) {
         awaitHandshake: Boolean = false,
     ): Boot = withContext(Dispatchers.IO) {
         val termuxPaths = activeLayout.termux
-        val provisionError = runCatching {
+        val provisionError = runSuspendCatching {
             app.pi.runtime.termux.TermuxProvisioner(appContext, termuxPaths).ensureReady(
                 revision = revision,
                 apkStamp = apkStamp(),
@@ -912,7 +914,7 @@ class PiEngineHost(private val appContext: Context) {
 
         // Durable boot audit for Termux upgrades (async, never blocks cold start).
         scope.launch {
-            runCatching {
+            runSuspendCatching {
                 BootAudit.recordIfUpgraded(
                     persistDir = paths.persist,
                     apk = apkStamp(),
@@ -928,7 +930,7 @@ class PiEngineHost(private val appContext: Context) {
         val androidExtEnabled = app.pi.bridge.DeviceCapabilityStore.get(appContext).isExtensionEnabled()
         val workspace = coroutineScope {
             val bridgeJob = async(Dispatchers.IO) {
-                runCatching {
+                runSuspendCatching {
                     DeviceBridgeController.syncLifecycle(appContext)
                 }.onFailure { lastBridgeError = it.message }
             }
@@ -974,7 +976,7 @@ class PiEngineHost(private val appContext: Context) {
         ) + launch.environment()
 
         val env = app.pi.runtime.termux.TermuxEnvironment.environment(termuxPaths, extraEnv)
-        val spawned = runCatching {
+        val spawned = runSuspendCatching {
             PiEngineSession.spawn(
                 argv = guestArgv,
                 env = env,
@@ -995,7 +997,7 @@ class PiEngineHost(private val appContext: Context) {
                     if (handshake.isFailure) {
                         val err = handshake.exceptionOrNull()
                         val capturedStderr = session.stderrSnapshot()
-                        runCatching { session.close() }
+                        runSuspendCatching { session.close() }
                         publish(null)
                         val detailText = buildString {
                             append(err?.message ?: "Termux 宿主握手失败")
@@ -1073,7 +1075,7 @@ class PiEngineHost(private val appContext: Context) {
             ?: return "无（还没有按载荷状态）"
         if (files.isEmpty()) return "无（还没有按载荷状态）"
         return files.sortedBy { it.name }.joinToString(",") { file ->
-            val digest = runCatching { file.readText().trim() }.getOrNull() ?: "读不到"
+            val digest = runSuspendCatching { file.readText().trim() }.getOrNull() ?: "读不到"
             "${file.name.removeSuffix(".digest")}:$digest"
         }
     }

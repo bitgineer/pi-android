@@ -290,8 +290,9 @@ object StudioSmartPlanner {
     fun probeUri(context: Context, uri: Uri): StreamProbe {
         val extractor = MediaExtractor()
         return try {
-            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                extractor.setDataSource(uri.path!!)
+            val filePath = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
+            if (filePath != null) {
+                extractor.setDataSource(filePath)
             } else {
                 extractor.setDataSource(context, uri, null)
             }
@@ -597,15 +598,17 @@ object StudioSmartPlanner {
         md.update(ir.contentFingerprint().toByteArray(Charsets.UTF_8))
         for (c in ir.videoClips) {
             val uri = runCatching { resolveMediaUri(context, baseDir, c.src) }.getOrNull()
-            if (uri?.scheme == "file" && uri.path != null) {
-                val f = File(uri.path!!)
+            val vPath = uri?.path?.takeIf { uri.scheme == "file" }
+            if (vPath != null) {
+                val f = File(vPath)
                 md.update("F:${f.length()}:${f.lastModified()}|".toByteArray(Charsets.UTF_8))
             }
         }
         for (a in ir.audioTracks) {
             val uri = runCatching { resolveMediaUri(context, baseDir, a.src) }.getOrNull()
-            if (uri?.scheme == "file" && uri.path != null) {
-                val f = File(uri.path!!)
+            val aPath = uri?.path?.takeIf { uri.scheme == "file" }
+            if (aPath != null) {
+                val f = File(aPath)
                 md.update("AF:${f.length()}:${f.lastModified()}|".toByteArray(Charsets.UTF_8))
             }
         }

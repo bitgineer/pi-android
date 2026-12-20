@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import android.content.res.Configuration
 import android.net.Uri
@@ -350,7 +352,7 @@ internal fun PiSessionViewModel.sendFollowUpImpl(text: String, images: List<PiIm
 internal fun PiSessionViewModel.stopImpl(onRestored: (List<String>) -> Unit = {}) {
     val engine = session ?: return
     viewModelScope.launch {
-        val restored = runCatching { engine.stopAndDrainQueue() }.getOrDefault(emptyList())
+        val restored = runSuspendCatching { engine.stopAndDrainQueue() }.getOrDefault(emptyList())
         syncTranscript(engine, engine.publication.value)
         // viewModelScope already runs on the main dispatcher, so this is
         // called from the UI thread without needing Dispatchers.Main.
@@ -381,7 +383,7 @@ internal fun PiSessionViewModel.stopImpl(onRestored: (List<String>) -> Unit = {}
 internal fun PiSessionViewModel.restoreQueueImpl(onRestored: (List<String>) -> Unit = {}) {
     val engine = session ?: return
     viewModelScope.launch {
-        val restored = runCatching { engine.drainQueue() }.getOrDefault(emptyList())
+        val restored = runSuspendCatching { engine.drainQueue() }.getOrDefault(emptyList())
         syncTranscript(engine, engine.publication.value)
         if (restored.isEmpty()) {
             pushNotice(tr("队列里没有待收回的消息", "No queued messages to restore"), Notice.Tone.Warning)

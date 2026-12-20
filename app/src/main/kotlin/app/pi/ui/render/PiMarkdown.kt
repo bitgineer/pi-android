@@ -288,6 +288,7 @@ internal fun PiMarkdownText(
         LocalPiMarkdownStreaming provides false,
         LocalPiInlineMathTable provides activeInlineMath,
     ) {
+        val lastStreamingSplit = lastStreamingSplitRef.value
         when {
             activeDoc != null -> {
                 PiMarkdownDocument(
@@ -301,11 +302,11 @@ internal fun PiMarkdownText(
                     modifier = modifier,
                 )
             }
-            lastStreamingSplitRef.value != null -> {
+            lastStreamingSplit != null -> {
                 // Zero-flash handoff right after streaming stops while Dispatchers.Default builds
                 // the final settled full-document AST in the background (~15–60 ms).
                 StreamingMarkdownDocument(
-                    split = lastStreamingSplitRef.value!!,
+                    split = lastStreamingSplit,
                     colors = colors,
                     typography = baseTypography,
                     palette = palette,

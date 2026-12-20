@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -103,7 +105,7 @@ internal fun PiSessionViewModel.deleteSessionImpl(summary: SessionSummary) {
                 pushNotice(tr("引擎未就绪，暂时无法删除当前会话", "Engine not ready to delete active session"), Notice.Tone.Warning)
                 return@launch
             }
-            val switched = runCatching {
+            val switched = runSuspendCatching {
                 withInternalSessionTransition {
                     val created = activeApi.newSession()
                     if (created.cancelled) {
@@ -235,7 +237,7 @@ internal fun PiSessionViewModel.resolveCwdMissingContinueImpl() {
         }
         is CwdMissingAction.Import -> {
             val api = this.api ?: run {
-                runCatching { action.stagedFile?.delete() }
+                runSuspendCatching { action.stagedFile?.delete() }
                 fail(tr("引擎还没有就绪，请重试导入。", "Engine is not ready yet; retry import."))
                 return
             }
@@ -257,7 +259,7 @@ internal fun PiSessionViewModel.resolveCwdMissingContinueImpl() {
                 } catch (error: Throwable) {
                     fail(SessionImport.failureSentence((error as? HostCommandException)?.reason ?: error.message))
                 } finally {
-                    runCatching { action.stagedFile?.delete() }
+                    runSuspendCatching { action.stagedFile?.delete() }
                     releaseBusy(token)
                 }
             }
@@ -272,7 +274,7 @@ internal fun PiSessionViewModel.resolveCwdMissingForkImpl() {
         is CwdMissingAction.Switch -> forkSessionToCurrentWorkspace(action.summary)
         is CwdMissingAction.Import -> {
             val api = this.api ?: run {
-                runCatching { action.stagedFile?.delete() }
+                runSuspendCatching { action.stagedFile?.delete() }
                 fail(tr("引擎还没有就绪，请重试导入。", "Engine is not ready yet; retry import."))
                 return
             }
@@ -295,7 +297,7 @@ internal fun PiSessionViewModel.resolveCwdMissingForkImpl() {
                 } catch (error: Throwable) {
                     fail(error.message ?: tr("分支会话失败", "Failed to branch session"))
                 } finally {
-                    runCatching { action.stagedFile?.delete() }
+                    runSuspendCatching { action.stagedFile?.delete() }
                     releaseBusy(token)
                 }
             }
@@ -307,7 +309,7 @@ internal fun PiSessionViewModel.dismissCwdMissingImpl() {
     val prompt = _cwdMissing.value ?: return
     _cwdMissing.value = null
     if (prompt.action is CwdMissingAction.Import) {
-        runCatching { prompt.action.stagedFile?.delete() }
+        runSuspendCatching { prompt.action.stagedFile?.delete() }
     }
 }
 
@@ -452,7 +454,7 @@ internal fun PiSessionViewModel.importSessionImpl(source: Uri) {
             fail(SessionImport.failureSentence((error as? HostCommandException)?.reason ?: error.message))
         } finally {
             if (!deferCleanup) {
-                runCatching { stagedFile?.delete() }
+                runSuspendCatching { stagedFile?.delete() }
             }
             releaseBusy(importToken)
         }
@@ -535,7 +537,7 @@ private fun PiSessionViewModel.prepareImport(source: Uri): ImportPrep {
     val destinationSeed = sourceName
         ?: "session-import-${System.currentTimeMillis()}${SessionImport.SUFFIX}"
 
-    val head = runCatching {
+    val head = runSuspendCatching {
         resolver.openInputStream(source)?.use { input ->
             String(readBoundedBytes(input, SessionImport.HEAD_SCAN_CHARS), Charsets.UTF_8)
         }
@@ -547,20 +549,20 @@ private fun PiSessionViewModel.prepareImport(source: Uri): ImportPrep {
     tmpDir.mkdirs()
     val keepPath = (_cwdMissing.value?.action as? CwdMissingAction.Import)?.stagedFile?.absolutePath
     tmpDir.listFiles()?.forEach { old ->
-        if (old.isFile && old.absolutePath != keepPath) runCatching { old.delete() }
+        if (old.isFile && old.absolutePath != keepPath) runSuspendCatching { old.delete() }
     }
     val stagedName = "${sessionOpSeq.incrementAndGet()}-${destinationSeed.substringAfterLast('/')}"
     val stagedFile = File(tmpDir, stagedName)
 
-    val copied = runCatching {
-        val input = resolver.openInputStream(source) ?: return@runCatching false
+    val copied = runSuspendCatching {
+        val input = resolver.openInputStream(source) ?: return@runSuspendCatching false
         input.use { from ->
             stagedFile.outputStream().use { to -> from.copyTo(to) }
         }
         true
     }.getOrDefault(false)
     if (!copied) {
-        runCatching { stagedFile.delete() }
+        runSuspendCatching { stagedFile.delete() }
         return ImportPrep.Rejected(SessionImport.unreadableSentence())
     }
 
@@ -578,7 +580,7 @@ private fun PiSessionViewModel.prepareImport(source: Uri): ImportPrep {
  */
 private fun PiSessionViewModel.displayNameOf(source: Uri): String? {
     val resolver = getApplication<Application>().contentResolver
-    val published = runCatching {
+    val published = runSuspendCatching {
         resolver.query(source, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         }
@@ -834,7 +836,7 @@ internal fun PiSessionViewModel.navigateToImpl(
         // 因此不再在调用 SDK 前凭 `before == entryId` 提前短路，统一交由官方 `navigateTree()` 判定。
         val before = api.getTree().leafId
         if (engine.transcript.streaming) {
-            val restored = runCatching { engine.stopAndDrainQueue() }.getOrDefault(emptyList())
+            val restored = runSuspendCatching { engine.stopAndDrainQueue() }.getOrDefault(emptyList())
             if (restored.isNotEmpty()) {
                 composerFillSeq += 1
                 _state.update { s -> s.copy(
@@ -1146,10 +1148,10 @@ internal suspend fun PiSessionViewModel.exportedSessionFile(name: String? = null
     val base = defaultWorkspace()
     val target = File(base, safeName)
     val copied = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val baseCanon = base.canonicalFile.toPath()
             val targetCanon = target.canonicalFile.toPath()
-            if (!targetCanon.startsWith(baseCanon) || targetCanon == baseCanon) return@runCatching null
+            if (!targetCanon.startsWith(baseCanon) || targetCanon == baseCanon) return@runSuspendCatching null
             target.parentFile?.mkdirs()
             source.copyTo(target, overwrite = true)
         }.getOrNull()?.takeIf { it.isFile }

@@ -1682,14 +1682,14 @@ class TranscriptReducer(
                 lastTextPublishAt.remove(delta.contentIndex)
                 val current = if (index == null) null else items.getOrNull(index) as? AssistantText
                 val wasSuppressed = index != null && suppressedMessageIndices.remove(index)
-                if (current == null) {
+                if (index == null || current == null) {
                     TranscriptChange.None
                 } else {
                     val finalText = content?.takeIf { it.isNotEmpty() } ?: acc?.toString() ?: current.text
                     if (current.text == finalText && !wasSuppressed) {
                         TranscriptChange.None
                     } else {
-                        items[index!!] = current.copy(text = finalText)
+                        items[index] = current.copy(text = finalText)
                         TranscriptChange.Updated(index)
                     }
                 }
@@ -1717,7 +1717,7 @@ class TranscriptReducer(
                 val startedAt = thinkingStartedAtByContentIndex.remove(delta.contentIndex)
                 val current = if (index == null) null else items.getOrNull(index) as? ThinkingBlock
                 if (index != null) suppressedMessageIndices.remove(index)
-                if (current != null) {
+                if (index != null && current != null) {
                     // Guard against empty string `""` in `thinking_end.content` from some providers:
                     // never wipe accumulated streaming deltas with an empty string.
                     // If the block was already settled implicitly when answer text started (e.g.
@@ -1729,7 +1729,7 @@ class TranscriptReducer(
                     if (!current.streaming && current.text == finalText && current.elapsedMs == finalElapsed) {
                         TranscriptChange.None
                     } else {
-                        items[index!!] = current.copy(
+                        items[index] = current.copy(
                             text = finalText,
                             streaming = false,
                             elapsedMs = finalElapsed,

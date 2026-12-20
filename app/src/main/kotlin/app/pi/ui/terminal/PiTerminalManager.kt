@@ -1,5 +1,7 @@
 package app.pi.ui.terminal
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -252,6 +254,7 @@ object PiTerminalManager {
                 activeTabId = id
                 lastPalette?.applyTo(session.emulator)
             } catch (t: Throwable) {
+                t.rethrowIfCancellation()
                 Log.w(TAG, "创建终端标签失败", t)
                 lastError = t.message ?: t::class.java.simpleName
             } finally {

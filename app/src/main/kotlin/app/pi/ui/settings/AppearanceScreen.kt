@@ -255,6 +255,12 @@ fun AppearanceScreen(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = listState,
+            cacheWindow = remember {
+                androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                    aheadFraction = 0.5f,
+                    behindFraction = 0.2f,
+                )
+            },
             contentPadding = PaddingValues(
                 top = 10.dp,
                 bottom = contentPadding.calculateBottomPadding() + PiSpacing.scrollBottom,
@@ -914,7 +920,7 @@ private fun UiScaleControlRow() {
         draftPercent = committedPercent
     }
     val baseWidthDp = LocalPiBaseScaleSource.current?.configuration?.screenWidthDp
-        ?: LocalConfiguration.current.screenWidthDp
+        ?: app.pi.ui.theme.piWindowWidthDp()
     val effectiveWidthDp = PiUiScale.effectiveWidthDp(baseWidthDp, draftPercent)
 
     Column(

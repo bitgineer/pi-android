@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import android.content.res.Configuration
 import android.net.Uri
@@ -150,7 +152,7 @@ internal fun PiSessionViewModel.refreshStateImpl() {
  * `get_entries` 回落，而 `call` 版本的报错行为一点没变。
  */
 internal suspend fun PiSessionViewModel.refreshStateNow(api: HostEngineApi) {
-    runCatching { loadState(api) }
+    runSuspendCatching { loadState(api) }
 }
 
 internal fun PiSessionViewModel.applySessionState(
@@ -237,7 +239,7 @@ internal fun PiSessionViewModel.refreshModelsImpl() {
 /** 对齐官方 ModelSelectorComponent：主动从各已连接供应商拉取最新模型目录并刷新列表。 */
 internal fun PiSessionViewModel.refreshModelsCatalogImpl() {
     call(tr("刷新模型目录", "Refresh models")) { api ->
-        session?.auth?.let { auth -> runCatching { auth.refreshModels() } }
+        session?.auth?.let { auth -> runSuspendCatching { auth.refreshModels() } }
         val models = api.getAvailableModels()
         _state.update { s -> s.copy(models = models) }
     }
@@ -322,7 +324,7 @@ internal fun PiSessionViewModel.generateBugReportImpl(hint: String?, deliver: (S
     pushNotice(tr("正在生成问题报告，要等模型回一轮…", "Generating bug report…"), Notice.Tone.Info)
     viewModelScope.launch {
         try {
-            runCatching { adv.bugReport(hint) }
+            runSuspendCatching { adv.bugReport(hint) }
                 .onSuccess { text ->
                     if (text.isBlank()) pushNotice(tr("模型没有给出报告内容。", "Model returned an empty report."), Notice.Tone.Warning) else deliver(text)
                 }
@@ -346,7 +348,7 @@ internal fun PiSessionViewModel.cancelBugReportImpl() {
     _state.update { s -> if (s.bugReportRunning) s.copy(bugReportRunning = false) else s }
     if (adv == null) return
     viewModelScope.launch {
-        runCatching { adv.cancelBugReport() }
+        runSuspendCatching { adv.cancelBugReport() }
     }
 }
 
@@ -366,7 +368,7 @@ internal fun PiSessionViewModel.reloadResourcesImpl() {
     viewModelScope.launch {
         val token = claimBusy(tr("正在重新加载扩展与资源", "Reloading extensions & resources"))
         try {
-            runCatching { ext.reload() }
+            runSuspendCatching { ext.reload() }
                 .onSuccess {
                     refreshCommands()
                     refreshPrefs()
@@ -394,7 +396,7 @@ internal fun PiSessionViewModel.resolveEntryThen(item: TranscriptItem, what: Str
         else -> return
     }
     viewModelScope.launch {
-        val id = runCatching {
+        val id = runSuspendCatching {
             val raw = api.getEntriesRaw().entries
             MessageEntryResolver.resolve(raw.mapNotNull { entryText(it) }, item.key, role, text)
         }.getOrNull()
@@ -440,7 +442,7 @@ internal fun PiSessionViewModel.setPanelColumnsImpl(columns: Int) {
     panelResizeJob?.cancel()
     panelResizeJob = viewModelScope.launch {
         delay(PANEL_RESIZE_DEBOUNCE_MS)
-        runCatching { session?.commands?.uiResize(target) }
+        runSuspendCatching { session?.commands?.uiResize(target) }
     }
 }
 
@@ -448,7 +450,7 @@ internal fun PiSessionViewModel.syncPanelColumnsTo(engine: PiEngineSession) {
     val cols = extensionRenderColumns()
     viewModelScope.launch {
         if (session !== engine) return@launch
-        runCatching { engine.commands.uiResize(cols) }
+        runSuspendCatching { engine.commands.uiResize(cols) }
     }
 }
 
@@ -467,7 +469,7 @@ internal fun PiSessionViewModel.extensionsAccessImpl(): app.pi.host.ExtensionsAc
 internal fun PiSessionViewModel.refreshTrustPrompt() {
     val c = session?.commands ?: return
     viewModelScope.launch {
-        val st = runCatching { app.pi.packages.PiProjectTrust.parse(c.trustState().data) }.getOrNull()
+        val st = runSuspendCatching { app.pi.packages.PiProjectTrust.parse(c.trustState().data) }.getOrNull()
         _trustPrompt.value = st?.takeIf { it.undecided }
     }
 }
@@ -491,7 +493,7 @@ internal fun PiSessionViewModel.openProjectTrustPromptImpl() {
         return
     }
     viewModelScope.launch {
-        val st = runCatching { app.pi.packages.PiProjectTrust.parse(c.trustState().data) }.getOrNull()
+        val st = runSuspendCatching { app.pi.packages.PiProjectTrust.parse(c.trustState().data) }.getOrNull()
         if (st != null) {
             _trustPrompt.value = st
         } else {
@@ -509,7 +511,7 @@ internal fun PiSessionViewModel.logoutProviderImpl(providerId: String) {
     val target = providerId.trim()
     if (target.isEmpty()) return
     viewModelScope.launch {
-        runCatching { auth.logout(target) }
+        runSuspendCatching { auth.logout(target) }
             .onSuccess {
                 refreshModels()
                 pushNotice(tr("已退出「$target」的登录凭据。", "Logged out of \"$target\"."), Notice.Tone.Info)
@@ -530,7 +532,7 @@ internal fun PiSessionViewModel.logoutProviderImpl(providerId: String) {
  */
 internal fun PiSessionViewModel.pushExtensionPaletteImpl(palette: Map<String, String>, themeName: String? = null) {
     val commands = hostCommands() ?: return
-    viewModelScope.launch { runCatching { commands.uiPalette(palette, themeName) } }
+    viewModelScope.launch { runSuspendCatching { commands.uiPalette(palette, themeName) } }
 }
 
 internal fun PiSessionViewModel.probeEntryTypes(transcript: List<TranscriptItem>, changedIndices: List<Int>? = null) =
@@ -539,7 +541,7 @@ internal fun PiSessionViewModel.probeEntryTypes(transcript: List<TranscriptItem>
 /** 键盘 / 文本 → 一个交互式表面（`ctx.ui.custom()` / 工厂 widget）。宿主喂给组件的 `handleInput` 后重绘。 */
 internal fun PiSessionViewModel.sendSurfaceInputImpl(surfaceId: String, data: String) {
     val commands = session?.commands ?: return
-    viewModelScope.launch { runCatching { commands.uiInput(surfaceId, data) } }
+    viewModelScope.launch { runSuspendCatching { commands.uiInput(surfaceId, data) } }
 }
 
 /** 触控事件 → 组件 `handleMouse`（`ui.mouse`，支持 press / click / release / wheel）。 */
@@ -554,7 +556,7 @@ internal fun PiSessionViewModel.sendSurfaceMouseImpl(
 ) {
     val commands = session?.commands ?: return
     viewModelScope.launch {
-        runCatching {
+        runSuspendCatching {
             commands.uiMouse(
                 surfaceId = surfaceId,
                 x = x,
@@ -573,7 +575,7 @@ internal fun PiSessionViewModel.resizeSurfaceImpl(surfaceId: String, columns: In
     surfaceResizeJob?.cancel()
     surfaceResizeJob = viewModelScope.launch {
         delay(PANEL_RESIZE_DEBOUNCE_MS)
-        runCatching { session?.commands?.uiResize(columns, rows.takeIf { it > 0 }, surfaceId = surfaceId) }
+        runSuspendCatching { session?.commands?.uiResize(columns, rows.takeIf { it > 0 }, surfaceId = surfaceId) }
     }
 }
 
@@ -581,7 +583,7 @@ internal fun PiSessionViewModel.resizeSurfaceImpl(surfaceId: String, columns: In
 internal fun PiSessionViewModel.resetSurfaceSizeImpl(surfaceId: String) {
     surfaceResizeJob?.cancel()
     viewModelScope.launch {
-        runCatching { session?.commands?.uiResetSurfaceSize(surfaceId) }
+        runSuspendCatching { session?.commands?.uiResetSurfaceSize(surfaceId) }
     }
 }
 
@@ -593,14 +595,14 @@ internal fun PiSessionViewModel.syncEditorStateImpl(text: String) {
         delay(150)
         val commands = session?.commands ?: return@launch
         lastSyncedEditorText = text
-        runCatching { commands.uiEditorState(text) }
+        runSuspendCatching { commands.uiEditorState(text) }
     }
 }
 
 /** 将用户在 App 中切换的工具展开态同步回宿主（`ctx.ui.getToolsExpanded()` 一致）。 */
 internal fun PiSessionViewModel.setToolsExpandedRemoteImpl(expanded: Boolean) {
     val commands = session?.commands ?: return
-    viewModelScope.launch { runCatching { commands.uiSetToolsExpanded(expanded) } }
+    viewModelScope.launch { runSuspendCatching { commands.uiSetToolsExpanded(expanded) } }
 }
 
 /** 触屏触发扩展通过 `pi.registerShortcut(shortcut, ...)` 注册的快捷键。 */
@@ -615,7 +617,7 @@ internal fun PiSessionViewModel.dispatchTerminalInputImpl(
 ) {
     val commands = session?.commands ?: return
     viewModelScope.launch {
-        val res = runCatching { commands.uiTerminalInput(data) }.getOrNull() ?: return@launch
+        val res = runSuspendCatching { commands.uiTerminalInput(data) }.getOrNull() ?: return@launch
         onResult?.invoke(res.first, res.second)
     }
 }
@@ -627,7 +629,7 @@ internal fun PiSessionViewModel.sendTerminalInputImpl(data: String) = dispatchTe
 internal fun PiSessionViewModel.openCustomEditorImpl() {
     val commands = session?.commands ?: return
     viewModelScope.launch {
-        val opened = runCatching { commands.uiOpenCustomEditor() }.getOrDefault(false)
+        val opened = runSuspendCatching { commands.uiOpenCustomEditor() }.getOrDefault(false)
         if (!opened) {
             pushNotice(
                 tr("当前没有扩展注册自定义编辑器。", "No extension has registered a custom editor."),
@@ -641,10 +643,10 @@ internal fun PiSessionViewModel.openCustomEditorImpl() {
 internal fun PiSessionViewModel.closeSurfaceImpl(surfaceId: String) {
     val commands = session?.commands ?: return
     viewModelScope.launch {
-        runCatching { commands.uiInput(surfaceId, "\u001b") }
+        runSuspendCatching { commands.uiInput(surfaceId, "\u001b") }
         delay(SURFACE_ESC_GRACE_MS)
         if (_state.value.ext.customStack.any { it.surfaceId == surfaceId }) {
-            runCatching { commands.uiClose(surfaceId) }
+            runSuspendCatching { commands.uiClose(surfaceId) }
         }
     }
 }
@@ -730,13 +732,13 @@ internal fun PiSessionViewModel.replaceEntryInContextImpl(entryId: String, text:
 /** 停止正在进行的上下文压缩（SDK `abortCompaction`）；聊天页的状态卡直接用。 */
 internal fun PiSessionViewModel.abortCompactionImpl() {
     val engine = session ?: return
-    viewModelScope.launch { runCatching { engine.advanced.abortCompaction() } }
+    viewModelScope.launch { runSuspendCatching { engine.advanced.abortCompaction() } }
 }
 
 /** 停止正在进行的分支摘要（SDK `abortBranchSummary`）。 */
 internal fun PiSessionViewModel.abortBranchSummaryImpl() {
     val engine = session ?: return
-    viewModelScope.launch { runCatching { engine.advanced.abortBranchSummary() } }
+    viewModelScope.launch { runSuspendCatching { engine.advanced.abortBranchSummary() } }
 }
 
 internal fun PiSessionViewModel.refreshTreeImpl() {

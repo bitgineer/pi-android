@@ -6,7 +6,9 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.widget.FrameLayout
-import androidx.activity.compose.BackHandler
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -53,8 +55,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -73,6 +79,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -385,7 +392,11 @@ private fun ActiveBrowserOverlay(uiState: BrowserUiState) {
     }
 
     // Intercept system Back only in Full-Screen so Chat remains fully responsive in Floating mode.
-    BackHandler(enabled = uiState.overlayMode == BrowserOverlayMode.FullScreen) {
+    val browserBackState = rememberPiPredictiveBackState()
+    PiPredictiveBackHandler(
+        enabled = uiState.overlayMode == BrowserOverlayMode.FullScreen,
+        state = browserBackState,
+    ) {
         when {
             urlFocused -> {
                 focusManager.clearFocus(force = true)
@@ -418,35 +429,41 @@ private fun ActiveBrowserOverlay(uiState: BrowserUiState) {
     }
 
     when (uiState.overlayMode) {
-        BrowserOverlayMode.FullScreen -> FullScreenBrowserOverlay(
-            uiState = uiState,
-            activeTab = activeTab,
-            pendingReq = pendingReq,
-            urlDraft = urlDraft,
-            onUrlDraftChange = { urlDraft = it },
-            urlFocused = urlFocused,
-            onUrlFocusChange = { nowFocused ->
-                if (nowFocused && !urlFocused) {
-                    urlDraft = activeTab?.url.orEmpty()
-                }
-                urlFocused = nowFocused
-            },
-            urlFocusRequester = urlFocusRequester,
-            menuExpanded = menuExpanded,
-            onMenuExpandedChange = { menuExpanded = it },
-            tabStripExpanded = tabStripExpanded,
-            onTabStripExpandedChange = { tabStripExpanded = it },
-            clearedNotice = clearedNotice,
-            onClearedNotice = { clearedNotice = true },
-            onSubmitUrl = submitUrl,
-            onShrinkToFloating = {
-                focusManager.clearFocus(force = true)
-                keyboardController?.hide()
-                HeadlessBrowserEngine.setOverlayMode(BrowserOverlayMode.Floating)
-            },
-            onMinimize = minimizeOverlay,
-            webViewSlot = webViewSlot,
-        )
+        BrowserOverlayMode.FullScreen -> Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .piPredictiveBackTransform(browserBackState),
+        ) {
+            FullScreenBrowserOverlay(
+                uiState = uiState,
+                activeTab = activeTab,
+                pendingReq = pendingReq,
+                urlDraft = urlDraft,
+                onUrlDraftChange = { urlDraft = it },
+                urlFocused = urlFocused,
+                onUrlFocusChange = { nowFocused ->
+                    if (nowFocused && !urlFocused) {
+                        urlDraft = activeTab?.url.orEmpty()
+                    }
+                    urlFocused = nowFocused
+                },
+                urlFocusRequester = urlFocusRequester,
+                menuExpanded = menuExpanded,
+                onMenuExpandedChange = { menuExpanded = it },
+                tabStripExpanded = tabStripExpanded,
+                onTabStripExpandedChange = { tabStripExpanded = it },
+                clearedNotice = clearedNotice,
+                onClearedNotice = { clearedNotice = true },
+                onSubmitUrl = submitUrl,
+                onShrinkToFloating = {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    HeadlessBrowserEngine.setOverlayMode(BrowserOverlayMode.Floating)
+                },
+                onMinimize = minimizeOverlay,
+                webViewSlot = webViewSlot,
+            )
+        }
 
         BrowserOverlayMode.Floating -> FloatingBrowserWindow(
             uiState = uiState,
@@ -751,39 +768,18 @@ private fun FloatingBrowserWindow(
                                 .padding(horizontal = 9.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            BasicTextField(
-                                value = if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft },
-                                onValueChange = onUrlDraftChange,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(urlFocusRequester)
-                                    .onFocusChanged { onUrlFocusChange(it.isFocused) },
-                                singleLine = true,
-                                textStyle = PiType.caption.copy(
-                                    color = palette.text,
-                                    fontWeight = if (urlFocused) FontWeight.Normal else FontWeight.Medium,
-                                ),
-                                cursorBrush = SolidColor(palette.accent),
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Uri,
-                                    imeAction = ImeAction.Go,
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onGo = { onSubmitUrl(urlDraft) },
-                                    onDone = { onSubmitUrl(urlDraft) },
-                                ),
-                                decorationBox = { inner ->
-                                    if ((if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft }).isEmpty()) {
-                                        Text(
-                                            text = tr("搜索或输入网址", "Search or enter URL"),
-                                            style = PiType.caption,
-                                            color = palette.dim,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    inner()
-                                },
+                            BrowserOmniboxField(
+                                urlDraft = urlDraft,
+                                displayHost = displayHost,
+                                urlFocused = urlFocused,
+                                onUrlDraftChange = onUrlDraftChange,
+                                onUrlFocusChange = onUrlFocusChange,
+                                onSubmitUrl = onSubmitUrl,
+                                focusRequester = urlFocusRequester,
+                                textStyle = PiType.caption,
+                                accentColor = palette.accent,
+                                textColor = palette.text,
+                                placeholderColor = palette.dim,
                             )
                         }
 
@@ -1304,39 +1300,18 @@ private fun FullScreenBrowserOverlay(
                                 modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.CenterStart,
                             ) {
-                                BasicTextField(
-                                    value = if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft },
-                                    onValueChange = onUrlDraftChange,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(urlFocusRequester)
-                                        .onFocusChanged { onUrlFocusChange(it.isFocused) },
-                                    singleLine = true,
-                                    textStyle = PiType.body.copy(
-                                        color = palette.text,
-                                        fontWeight = if (urlFocused) FontWeight.Normal else FontWeight.Medium,
-                                    ),
-                                    cursorBrush = SolidColor(palette.accent),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Uri,
-                                        imeAction = ImeAction.Go,
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onGo = { onSubmitUrl(urlDraft) },
-                                        onDone = { onSubmitUrl(urlDraft) },
-                                    ),
-                                    decorationBox = { inner ->
-                                        if ((if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft }).isEmpty()) {
-                                            Text(
-                                                text = tr("搜索或输入网址", "Search or enter URL"),
-                                                style = PiType.body,
-                                                color = palette.dim,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        inner()
-                                    },
+                                BrowserOmniboxField(
+                                    urlDraft = urlDraft,
+                                    displayHost = displayHost,
+                                    urlFocused = urlFocused,
+                                    onUrlDraftChange = onUrlDraftChange,
+                                    onUrlFocusChange = onUrlFocusChange,
+                                    onSubmitUrl = onSubmitUrl,
+                                    focusRequester = urlFocusRequester,
+                                    textStyle = PiType.body,
+                                    accentColor = palette.accent,
+                                    textColor = palette.text,
+                                    placeholderColor = palette.dim,
                                 )
                             }
                             if (urlFocused && urlDraft.isNotEmpty()) {
@@ -2310,6 +2285,72 @@ private fun BrowserDockSlot(
     ) {
         content()
     }
+}
+
+@Composable
+private fun BrowserOmniboxField(
+    urlDraft: String,
+    displayHost: String,
+    urlFocused: Boolean,
+    onUrlDraftChange: (String) -> Unit,
+    onUrlFocusChange: (Boolean) -> Unit,
+    onSubmitUrl: (String) -> Unit,
+    focusRequester: FocusRequester,
+    textStyle: androidx.compose.ui.text.TextStyle,
+    accentColor: Color,
+    textColor: Color,
+    placeholderColor: Color,
+) {
+    val shownText = if (urlFocused) urlDraft else displayHost.ifEmpty { urlDraft }
+    val fieldState = rememberTextFieldState(initialText = shownText)
+    val latestFocused by rememberUpdatedState(urlFocused)
+    val latestUrlDraft by rememberUpdatedState(urlDraft)
+    val latestOnDraftChange by rememberUpdatedState(onUrlDraftChange)
+    val latestOnSubmit by rememberUpdatedState(onSubmitUrl)
+    LaunchedEffect(shownText) {
+        if (fieldState.text.toString() != shownText) {
+            fieldState.setTextAndPlaceCursorAtEnd(shownText)
+        }
+    }
+    LaunchedEffect(fieldState) {
+        snapshotFlow { fieldState.text.toString() }.collect { current ->
+            if (latestFocused && current != latestUrlDraft) {
+                latestOnDraftChange(current)
+            }
+        }
+    }
+    BasicTextField(
+        state = fieldState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(focusRequester)
+            .onFocusChanged { onUrlFocusChange(it.isFocused) },
+        lineLimits = TextFieldLineLimits.SingleLine,
+        textStyle = textStyle.copy(
+            color = textColor,
+            fontWeight = if (urlFocused) FontWeight.Normal else FontWeight.Medium,
+        ),
+        cursorBrush = SolidColor(accentColor),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Uri,
+            imeAction = ImeAction.Go,
+        ),
+        onKeyboardAction = KeyboardActionHandler {
+            latestOnSubmit(fieldState.text.toString())
+        },
+        decorator = TextFieldDecorator { inner ->
+            if (fieldState.text.isEmpty()) {
+                Text(
+                    text = tr("搜索或输入网址", "Search or enter URL"),
+                    style = textStyle,
+                    color = placeholderColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            inner()
+        },
+    )
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

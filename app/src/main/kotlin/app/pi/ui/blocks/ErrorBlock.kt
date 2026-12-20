@@ -111,7 +111,7 @@ fun ErrorBlock(
                                     onClickLabel = tr("重新生成", "Regenerate"),
                                     pressedScale = PiMotion.pressScale,
                                     haptic = PiHaptic.Click,
-                                    onClick = actions!!.retry,
+                                    onClick = { actions?.retry?.invoke() },
                                 )
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -196,7 +196,7 @@ fun ErrorBlock(
                         if (canRetry) {
                             RestrainedRetryChip(
                                 label = tr("重试", "Retry"),
-                                onClick = actions!!.retry,
+                                onClick = { actions?.retry?.invoke() },
                             )
                         }
                     }
@@ -367,7 +367,7 @@ fun ErrorBlock(
                             ) {
                                 RestrainedRetryChip(
                                     label = tr("重试上一条消息", "Retry last message"),
-                                    onClick = actions!!.retry,
+                                    onClick = { actions?.retry?.invoke() },
                                 )
                             }
                         }

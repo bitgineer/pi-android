@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.app.Application
 import android.content.res.Configuration
 import android.net.Uri
@@ -469,6 +471,7 @@ internal suspend fun PiSessionViewModel.replayHistory(engine: PiEngineSession, b
         fail(tr("读取会话内容失败：${e.reason}。", "Failed to read session: ${e.reason}."))
         return
     } catch (e: Exception) {
+        e.rethrowIfCancellation()
         fail(tr("引擎没能返回这个会话的内容，可以重新打开这个会话再试一次。", "Engine did not return session contents. Reopen the session and try again."))
         return
     }
@@ -526,6 +529,7 @@ internal fun PiSessionViewModel.expandEarlierHistoryImpl() {
             }
             return@launch
         } catch (e: Exception) {
+            e.rethrowIfCancellation()
             val detail = e.message?.trim()?.take(100)?.takeIf { it.isNotEmpty() }
             val msg = if (detail != null) {
                 tr("读取更早记录失败：$detail", "Failed to load earlier history: $detail")
@@ -608,6 +612,7 @@ internal fun PiSessionViewModel.loadAllEarlierHistoryImpl() {
                 }
                 return@launch
             } catch (e: Exception) {
+                e.rethrowIfCancellation()
                 if (session !== engine) return@launch
                 val detail = e.message?.trim()?.take(100)?.takeIf { it.isNotEmpty() }
                 val msg = if (detail != null) {

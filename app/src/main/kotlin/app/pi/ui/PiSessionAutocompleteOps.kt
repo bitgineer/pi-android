@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import android.content.res.Configuration
 import android.net.Uri
@@ -168,7 +170,7 @@ internal fun PiSessionViewModel.requestArgCompletionsImpl(name: String, prefix: 
     val api = this.api ?: return
     viewModelScope.launch {
         if (!awaitServing(engine)) return@launch
-        val items = runCatching { api.getCommandCompletions(name, prefix) }.getOrNull() ?: return@launch
+        val items = runSuspendCatching { api.getCommandCompletions(name, prefix) }.getOrNull() ?: return@launch
         if (id != autocompleteRepo.currentArgSeq()) return@launch
         _state.update { s -> s.copy(argCompletions = ArgCompletions(name, prefix, items)) }
     }
@@ -187,7 +189,7 @@ internal fun PiSessionViewModel.requestExtensionAutocompleteImpl(draft: String, 
     val clamped = cursorOffset.coerceIn(0, draft.length)
     viewModelScope.launch {
         val (lines, cursorLine, cursorCol) = autocompleteRepo.lineColOf(draft, clamped)
-        val reply = runCatching { commands.uiAutocomplete(lines, cursorLine, cursorCol) }.getOrNull() ?: return@launch
+        val reply = runSuspendCatching { commands.uiAutocomplete(lines, cursorLine, cursorCol) }.getOrNull() ?: return@launch
         if (id != autocompleteRepo.currentExtSeq()) return@launch
         _state.update { s -> s.copy(
             extCompletions = if (reply.items.isNotEmpty()) {
@@ -219,7 +221,7 @@ internal fun PiSessionViewModel.applyExtensionCompletionImpl(
     }
     viewModelScope.launch {
         val (lines, cursorLine, cursorCol) = autocompleteRepo.lineColOf(draft, clamped)
-        val applied = runCatching {
+        val applied = runSuspendCatching {
             commands.uiAutocompleteApply(lines, cursorLine, cursorCol, item, prefix)
         }.getOrNull()
         if (applied != null) {

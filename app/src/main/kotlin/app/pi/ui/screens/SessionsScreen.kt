@@ -584,6 +584,12 @@ fun SessionsScreen(
                             )
                             else -> LazyColumn(
                                 state = listState,
+                                cacheWindow = remember {
+                                    androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                                        aheadFraction = 0.5f,
+                                        behindFraction = 0.2f,
+                                    )
+                                },
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
                                     top = 2.dp,

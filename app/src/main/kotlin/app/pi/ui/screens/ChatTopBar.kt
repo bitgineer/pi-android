@@ -108,7 +108,7 @@ internal fun ChatTopBar(
 ) {
     var commandCenterOpen by remember { mutableStateOf(false) }
     val palette = PiTheme.palette
-    val wideScreen = LocalConfiguration.current.screenWidthDp >= 520
+    val wideScreen = app.pi.ui.theme.piWindowWidthDp() >= 520
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val hideIme = {

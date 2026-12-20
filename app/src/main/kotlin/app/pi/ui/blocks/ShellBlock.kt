@@ -388,7 +388,7 @@ private fun ShellPreviewBody(
     // Compute available text width deterministically from screenWidthDp (no BoxWithConstraints / SubcomposeLayout
     // inside chat LazyColumn rows — avoids measurement-pass height jitter during scrolling).
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
     val widthPx = with(density) {
         (screenWidthDp.dp - PiSpacing.pageHorizontal * 2 - 24.dp).coerceAtLeast(120.dp).roundToPx()
     }

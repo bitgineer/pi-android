@@ -417,8 +417,7 @@ class DeviceBridgeHttpServer(
         val bearer = headers["authorization"]
         val supplied = when {
             bearer != null && bearer.startsWith("Bearer ", ignoreCase = true) -> bearer.substring(7).trim()
-            headers["x-pi-android-token"] != null -> headers["x-pi-android-token"]!!.trim()
-            else -> return false
+            else -> headers["x-pi-android-token"]?.trim() ?: return false
         }
         if (supplied.isEmpty()) return false
         return MessageDigest.isEqual(

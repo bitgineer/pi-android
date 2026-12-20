@@ -224,9 +224,9 @@ fun ToolCallBlock(
     }
     ToolActionMenu(command = commandText, output = item.output, fullOutputPath = fullOutputPath) {
         BlockColumn(modifier) {
-            if (isSelfShell) {
+            val selfRender = rendered
+            if (isSelfShell && selfRender != null) {
                 // `renderShell: "self"` — 扩展工具自绘完整框架，避免外层再套一层重复状态卡和标题行。
-                val selfRender = rendered!!
                 ToolRailFrame {
                     BlockCard(
                         color = palette.cardBg,

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Explicit network security policy for Pi Android:
+  - Loopback (127.0.0.1 / localhost) is explicitly permitted for the local DeviceBridge
+    HTTP endpoint and local MCP callbacks.
+  - Cleartext remains enabled at base-config level ONLY because Pi includes an embedded
+    developer WebView browser (AgentBrowserOverlay) that visits arbitrary LAN dev servers
+    (e.g. http://192.168.x.x:3000) and supports user-configured LAN LLM/Ollama endpoints;
+    Android's domain-config does not support RFC1918 CIDR ranges.
+  - Platform system CAs and user-installed dev/proxy CAs are explicitly trusted.
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

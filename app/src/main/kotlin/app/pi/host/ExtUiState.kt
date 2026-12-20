@@ -376,7 +376,7 @@ class ExtUiReducer {
         val id = str(d["surfaceId"]) ?: return
         frames.remove(id)
         markClosed(id)
-        when (str(d["mode"])) {
+        when (val slot = str(d["mode"])) {
             "widget" -> {
                 val key = (str(d["key"]) ?: return).removePrefix("widget:")
                 if (widgetSurface[key] == id) {
@@ -386,7 +386,6 @@ class ExtUiReducer {
                 }
             }
             "header", "footer" -> {
-                val slot = str(d["mode"])!!
                 if (slotSurface[slot] == id) {
                     slotSurface.remove(slot)
                     setSlot(slot, null)

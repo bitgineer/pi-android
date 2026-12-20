@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -52,19 +53,46 @@ enum class PiWidthClass {
     val isTwoPane: Boolean get() = this != Compact
 }
 
-/** The current width class, read once per configuration change. */
-@Composable
-@ReadOnlyComposable
-fun piWidthClass(): PiWidthClass = when (LocalConfiguration.current.screenWidthDp) {
-    in 0 until 600 -> PiWidthClass.Compact
-    in 600 until 840 -> PiWidthClass.Medium
+/** Pure Material window-width classifier (600 / 840 dp breakpoints) for unit testing and adaptive UI. */
+internal fun classifyWindowWidth(widthDp: Int): PiWidthClass = when {
+    widthDp < 600 -> PiWidthClass.Compact
+    widthDp < 840 -> PiWidthClass.Medium
     else -> PiWidthClass.Expanded
 }
 
-/** The current height class: a phone in landscape is short, and a dialog must know that. */
+/** Pure height classifier: windows shorter than 480 dp (landscape phones, split-screen) need compact chrome. */
+internal fun isShortWindowHeight(heightDp: Int): Boolean = heightDp < 480
+
+/**
+ * Current window width in dp via Compose 1.13 [LocalWindowInfo.current.containerDpSize],
+ * tracking Android 17 multi-window & desktop freeform resizing without legacy `LocalConfiguration`.
+ */
 @Composable
 @ReadOnlyComposable
-fun piIsShortWindow(): Boolean = LocalConfiguration.current.screenHeightDp < 480
+fun piWindowWidthDp(): Int {
+    val w = LocalWindowInfo.current.containerDpSize.width.value.toInt()
+    return if (w > 0) w else LocalConfiguration.current.screenWidthDp
+}
+
+/**
+ * Current window height in dp via Compose 1.13 [LocalWindowInfo.current.containerDpSize].
+ */
+@Composable
+@ReadOnlyComposable
+fun piWindowHeightDp(): Int {
+    val h = LocalWindowInfo.current.containerDpSize.height.value.toInt()
+    return if (h > 0) h else LocalConfiguration.current.screenHeightDp
+}
+
+/** The current width class, reacting live to window resize and foldable posture changes. */
+@Composable
+@ReadOnlyComposable
+fun piWidthClass(): PiWidthClass = classifyWindowWidth(piWindowWidthDp())
+
+/** The current height class: a phone in landscape or split-screen is short, and dialogs/sheets adapt. */
+@Composable
+@ReadOnlyComposable
+fun piIsShortWindow(): Boolean = isShortWindowHeight(piWindowHeightDp())
 
 /** Pane metrics for the list/detail pattern. */
 object PiPanes {

@@ -78,8 +78,8 @@ fun ImageGridBlock(
 ) {
     if (images.isEmpty()) return
     val density = LocalDensity.current
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
+    val screenHeightDp = app.pi.ui.theme.piWindowHeightDp()
     val availableWidthDp = (maxWidthDp ?: (screenWidthDp.dp - PiSpacing.pageHorizontal * 2)).coerceAtLeast(120.dp)
     val spacing = PiSpacing.gutter
 
@@ -373,7 +373,7 @@ private fun DecodedImageSurface(
                             lineHeight = 22.sp,
                             fontWeight = FontWeight.Bold,
                         ),
-                        color = Color(0xFFF7F8FA),
+                        color = Color.White,
                     )
                 }
             }

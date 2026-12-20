@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import app.pi.engine.EngineFailureClassify
@@ -46,11 +48,11 @@ internal fun PiSessionViewModel.refreshThemeImpl(systemDark: Boolean = lastSyste
     lastSystemDark = systemDark
     viewModelScope.launch {
         val configured = configuredThemePaths()
-        val setting = runCatching { settingsStore.readString("theme") }.getOrNull()
+        val setting = runSuspendCatching { settingsStore.readString("theme") }.getOrNull()
         val activeLayout = host.paths().layout()
         val packageThemes: List<PiThemeEntry> = if (session?.state?.value == PiEngineSession.EngineState.Ready) {
             val loaded = withTimeoutOrNull(400) {
-                runCatching { extensionsAccess()?.resources?.loaded() }.getOrNull()
+                runSuspendCatching { extensionsAccess()?.resources?.loaded() }.getOrNull()
             }
             val rawThemes = when (loaded) {
                 is PiResourceCatalog.Parsed.Ok -> loaded.value.themes
@@ -81,7 +83,7 @@ internal fun PiSessionViewModel.refreshThemeImpl(systemDark: Boolean = lastSyste
             )
         }
         val entries = withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 PiThemeLoader.discover(activeLayout.hostAgentDir, defaultWorkspace(), configured, packageThemes)
             }.getOrDefault(emptyList())
         }
@@ -92,7 +94,7 @@ internal fun PiSessionViewModel.refreshThemeImpl(systemDark: Boolean = lastSyste
 
 /** The `themes` setting, verbatim; used for discovery and for name lookup. */
 private fun PiSessionViewModel.configuredThemePaths(): List<String> =
-    runCatching {
+    runSuspendCatching {
         (settingsStore.read("themes") as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content }
             .orEmpty()
@@ -183,7 +185,7 @@ internal fun PiSessionViewModel.onSettingWrittenImpl(key: String) {
                 val adv = session?.advanced ?: return@let
                 syncedViaDirectRpc = true
                 viewModelScope.launch {
-                    runCatching { adv.setCacheMode(mode) }
+                    runSuspendCatching { adv.setCacheMode(mode) }
                     invalidateSettingsCache()
                 }
             }
@@ -217,13 +219,13 @@ private fun PiSessionViewModel.syncEngineSetting(key: String? = null, forceReloa
     viewModelScope.launch {
         if (sdkCall != null) {
             val (method, params) = sdkCall
-            val ok = runCatching { c.settingsSet(method, params) }.isSuccess
+            val ok = runSuspendCatching { c.settingsSet(method, params) }.isSuccess
             if (ok) {
                 invalidateSettingsCache()
                 return@launch
             }
         }
-        runCatching { c.settingsReload() }
+        runSuspendCatching { c.settingsReload() }
         invalidateSettingsCache()
     }
 }

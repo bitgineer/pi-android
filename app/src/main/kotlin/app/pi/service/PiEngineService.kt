@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -54,6 +55,8 @@ class PiEngineService : Service() {
         val indeterminate: Boolean,
         val showProgress: Boolean,
         val urgentTransition: Boolean,
+        val promoteLiveUpdate: Boolean = false,
+        val shortCriticalText: String? = null,
     )
 
     @Volatile
@@ -171,6 +174,13 @@ class PiEngineService : Service() {
                     indeterminate = false,
                     showProgress = false,
                     urgentTransition = true,
+                    promoteLiveUpdate = true,
+                    shortCriticalText = formatShortCriticalText(
+                        phase = null,
+                        mediaKind = mediaJob.kind,
+                        progress = 0,
+                        indeterminate = true,
+                    ),
                 )
             }
             val progress = mediaJob.progress.coerceIn(0, 100)
@@ -189,6 +199,13 @@ class PiEngineService : Service() {
                 indeterminate = indeterminate,
                 showProgress = true,
                 urgentTransition = urgent,
+                promoteLiveUpdate = true,
+                shortCriticalText = formatShortCriticalText(
+                    phase = null,
+                    mediaKind = mediaJob.kind,
+                    progress = progress,
+                    indeterminate = indeterminate,
+                ),
             )
         }
 
@@ -202,6 +219,8 @@ class PiEngineService : Service() {
                 indeterminate = true,
                 showProgress = false,
                 urgentTransition = true,
+                promoteLiveUpdate = true,
+                shortCriticalText = formatShortCriticalText(phase = AgentPhase.Booting),
             )
             AgentPhase.RunningTool -> {
                 val tool = status.detail?.trim().orEmpty().ifEmpty { "tool" }
@@ -214,6 +233,8 @@ class PiEngineService : Service() {
                     indeterminate = false,
                     showProgress = false,
                     urgentTransition = true,
+                    promoteLiveUpdate = true,
+                    shortCriticalText = formatShortCriticalText(phase = AgentPhase.RunningTool, detail = tool),
                 )
             }
             AgentPhase.Thinking -> RenderedNotif(
@@ -224,6 +245,8 @@ class PiEngineService : Service() {
                 indeterminate = false,
                 showProgress = false,
                 urgentTransition = true,
+                promoteLiveUpdate = true,
+                shortCriticalText = formatShortCriticalText(phase = AgentPhase.Thinking),
             )
             AgentPhase.Replying -> RenderedNotif(
                 key = "replying|active",
@@ -233,6 +256,8 @@ class PiEngineService : Service() {
                 indeterminate = false,
                 showProgress = false,
                 urgentTransition = true,
+                promoteLiveUpdate = true,
+                shortCriticalText = formatShortCriticalText(phase = AgentPhase.Replying),
             )
             AgentPhase.Busy -> {
                 val detail = status.detail?.trim()?.takeIf { it.isNotEmpty() }
@@ -249,6 +274,8 @@ class PiEngineService : Service() {
                     indeterminate = false,
                     showProgress = false,
                     urgentTransition = true,
+                    promoteLiveUpdate = true,
+                    shortCriticalText = formatShortCriticalText(phase = AgentPhase.Busy, detail = detail),
                 )
             }
             AgentPhase.Idle -> {
@@ -265,6 +292,12 @@ class PiEngineService : Service() {
                     indeterminate = false,
                     showProgress = false,
                     urgentTransition = true,
+                    promoteLiveUpdate = desiredWorkActive,
+                    shortCriticalText = if (desiredWorkActive) {
+                        formatShortCriticalText(phase = AgentPhase.Busy)
+                    } else {
+                        null
+                    },
                 )
             }
         }
@@ -291,7 +324,7 @@ class PiEngineService : Service() {
                 } else {
                     style.setProgress(rendered.progress)
                 }
-                return Notification.Builder(this, PiApplication.CHANNEL_ENGINE)
+                val liveBuilder = Notification.Builder(this, PiApplication.CHANNEL_ENGINE)
                     .setSmallIcon(R.drawable.ic_launcher_monochrome)
                     .setContentTitle(rendered.title)
                     .setContentText(rendered.text)
@@ -301,7 +334,15 @@ class PiEngineService : Service() {
                     .setContentIntent(open)
                     .setStyle(style)
                     .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                    .build()
+                if (rendered.promoteLiveUpdate) {
+                    liveBuilder.addExtras(
+                        Bundle().apply {
+                            putBoolean(Notification.EXTRA_REQUEST_PROMOTED_ONGOING, true)
+                        },
+                    )
+                    rendered.shortCriticalText?.let { liveBuilder.setShortCriticalText(it) }
+                }
+                return liveBuilder.build()
             }
             return NotificationCompat.Builder(this, PiApplication.CHANNEL_ENGINE)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
@@ -315,6 +356,27 @@ class PiEngineService : Service() {
                 .setProgress(100, rendered.progress, rendered.indeterminate)
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 .build()
+        }
+
+        if (Build.VERSION.SDK_INT >= 36 && rendered.promoteLiveUpdate) {
+            val liveBuilder = Notification.Builder(this, PiApplication.CHANNEL_ENGINE)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                .setContentTitle(rendered.title)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setContentIntent(open)
+                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                .addExtras(
+                    Bundle().apply {
+                        putBoolean(Notification.EXTRA_REQUEST_PROMOTED_ONGOING, true)
+                    },
+                )
+            if (!rendered.text.isNullOrBlank()) {
+                liveBuilder.setContentText(rendered.text)
+            }
+            rendered.shortCriticalText?.let { liveBuilder.setShortCriticalText(it) }
+            return liveBuilder.build()
         }
 
         val builder = NotificationCompat.Builder(this, PiApplication.CHANNEL_ENGINE)
@@ -637,6 +699,43 @@ class PiEngineService : Service() {
                 "running" -> if (isZh) "执行中" else "Running"
                 else -> trimmed
             }
+        }
+
+        /**
+         * Formats the compact (<= 7 chars) Android 16/17 Live Update status-bar chip text.
+         */
+        internal fun formatShortCriticalText(
+            phase: AgentPhase?,
+            mediaKind: String? = null,
+            progress: Int = 0,
+            indeterminate: Boolean = false,
+            detail: String? = null,
+            isZh: Boolean = PiLocale.isZh,
+        ): String {
+            val raw = when {
+                mediaKind == "shizuku_exec" -> if (isZh) "命令" else "Shell"
+                mediaKind != null -> if (indeterminate) {
+                    if (isZh) "准备中" else "Prep"
+                } else {
+                    "${progress.coerceIn(0, 100)}%"
+                }
+                phase == AgentPhase.Booting -> if (isZh) "启动中" else "Boot"
+                phase == AgentPhase.Thinking -> if (isZh) "思考中" else "Think"
+                phase == AgentPhase.Replying -> if (isZh) "回复中" else "Reply"
+                phase == AgentPhase.RunningTool -> {
+                    val shortTool = detail?.trim()?.takeIf { it.isNotEmpty() }
+                    if (shortTool != null && shortTool.length <= 7) {
+                        shortTool
+                    } else if (isZh) {
+                        "执行中"
+                    } else {
+                        "Tool"
+                    }
+                }
+                phase == AgentPhase.Busy -> if (isZh) "处理中" else "Work"
+                else -> "Pi"
+            }
+            return raw.take(7)
         }
     }
 }

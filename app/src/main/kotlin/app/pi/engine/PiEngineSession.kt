@@ -1,5 +1,9 @@
 package app.pi.engine
 
+import app.pi.concurrency.runSuspendCatching
+
+import app.pi.concurrency.rethrowIfCancellation
+
 import app.pi.host.HostCommands
 import app.pi.host.HostAdvanced
 import app.pi.host.ExtUiReducer
@@ -520,7 +524,7 @@ class PiEngineSession(
         // reads the pipe, the ~64 KB kernel buffer fills and the engine blocks
         // forever mid-turn — a failure that looks like "the model hung".
         stderrJob = scope.launch(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 process.errorStream.bufferedReader().forEachLine { line ->
                     synchronized(stderrBuf) {
                         stderrBuf.append(line).append('\n')
@@ -534,7 +538,7 @@ class PiEngineSession(
             }
         }
         waitJob = scope.launch {
-            val code = runCatching { process.waitFor() }.getOrDefault(-1)
+            val code = runSuspendCatching { process.waitFor() }.getOrDefault(-1)
             lastExitCode = code
             val reason = buildString {
                 append("engine exited with code ").append(code)
@@ -626,6 +630,7 @@ class PiEngineSession(
                     }
                 }
             } catch (e: Throwable) {
+                e.rethrowIfCancellation()
                 handshakeResult.complete(Result.failure(e))
                 if (!closing && stopCause != StopCause.Intentional) {
                     lastOpenError = e.message
@@ -773,7 +778,7 @@ class PiEngineSession(
         when (signal) {
             is HostSignal.Resync -> {
                 reportProblem("事件流不连续（${signal.reason}），正在向宿主对账", rateLimited = true)
-                scope.launch { runCatching { commands.snapshot() } }
+                scope.launch { runSuspendCatching { commands.snapshot() } }
             }
             is HostSignal.Event -> {
                 when (signal.name) {
@@ -920,7 +925,7 @@ class PiEngineSession(
             val at = droppedCount.get()
             if (at != 1L && at % DROP_LOG_EVERY != 0L) return
         }
-        runCatching { hook(message) }
+        runSuspendCatching { hook(message) }
     }
 
     /**
@@ -1100,7 +1105,7 @@ class PiEngineSession(
         if (writeBroken.get()) throw IOException("引擎 stdin 已断开")
         try {
             writeQueue.execute {
-                runCatching {
+                runSuspendCatching {
                     writer.write(line)
                     writer.write("\n")
                     writer.flush()
@@ -1127,7 +1132,7 @@ class PiEngineSession(
             value != null -> JsonPrimitive(value)
             else -> null
         }
-        scope.launch { runCatching { client.respond(uiId, answer, cancelled) } }
+        scope.launch { runSuspendCatching { client.respond(uiId, answer, cancelled) } }
         return true
     }
 
@@ -1468,7 +1473,7 @@ class PiEngineSession(
             !cachedState.isStreaming &&
             !cachedState.isCompacting
         if (!knownIdle) {
-            runCatching {
+            runSuspendCatching {
                 val snapshot = withTimeout(minOf(timeoutMs, 5_000L)) { commands.snapshot() }
                 val streaming = (snapshot["isStreaming"] as? JsonPrimitive)?.content == "true"
                 val isCompacting = (snapshot["isCompacting"] as? JsonPrimitive)?.content == "true"
@@ -1479,10 +1484,10 @@ class PiEngineSession(
         }
         // Ask sdk-host to run `runtime.dispose()` & extension `session_shutdown` hooks cleanly
         // before hard-killing the process.
-        runCatching {
+        runSuspendCatching {
             withTimeout(2_500L) { commands.shutdown(2_500L) }
         }
-        runCatching {
+        runSuspendCatching {
             withContext(Dispatchers.IO) { process.waitFor(2, TimeUnit.SECONDS) }
         }
         close()
@@ -1502,13 +1507,13 @@ class PiEngineSession(
         messageDeltaFlushJob?.cancel()
         messageDeltaFlushJob = null
         val drainAndDestroy = {
-            runCatching {
-                writeQueue.execute { runCatching { writer.close() } }
+            runSuspendCatching {
+                writeQueue.execute { runSuspendCatching { writer.close() } }
                 writeQueue.shutdown()
                 writeQueue.awaitTermination(WRITER_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             }
-            runCatching { process.destroy() }
-            runCatching { writeQueue.shutdownNow() }
+            runSuspendCatching { process.destroy() }
+            runSuspendCatching { writeQueue.shutdownNow() }
         }
         // 绝不在主线程阻塞等待 1s 管道排空；若调用方在主线程则移交独立守护线程异步收尾。
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
@@ -1530,9 +1535,9 @@ class PiEngineSession(
         // in (the host's IO scope outlives every session). Closing the channel ends
         // the `for` loop, and the cancel covers the case where the drain is parked in
         // `emit` because a collector is behind.
-        runCatching { rescue.close() }
+        runSuspendCatching { rescue.close() }
         rescueJob?.cancel()
-        runCatching { rescueRequests.close() }
+        runSuspendCatching { rescueRequests.close() }
         rescueRequestJob?.cancel()
         _state.value = EngineState.Stopped
     }

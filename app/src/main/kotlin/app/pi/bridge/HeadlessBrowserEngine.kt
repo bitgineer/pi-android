@@ -259,6 +259,7 @@ object HeadlessBrowserEngine {
         @Volatile var lastNetworkEventMs: Long = System.currentTimeMillis(),
         @Volatile var destroyed: Boolean = false,
         @Volatile var renderProcessGone: Boolean = false,
+        val abortLatch: CountDownLatch = CountDownLatch(1),
     ) {
         fun touch() {
             lastUsedMs = System.currentTimeMillis()
@@ -270,6 +271,23 @@ object HeadlessBrowserEngine {
             activeNav.getAndSet(null)?.latch?.countDown()
             msgBridge.cancelAll()
             frameWaitLatch.getAndSet(null)?.countDown()
+        }
+    }
+
+    /**
+     * Interrupt- and teardown-aware wait backed by [BrowserSession.abortLatch].
+     * Wakes immediately (0 ms) if the tab is closed, the renderer crashes, or the
+     * worker thread is interrupted instead of blocking blindly in `Thread.sleep`.
+     */
+    private fun awaitSessionPause(session: BrowserSession, durationMs: Long): Boolean {
+        if (durationMs <= 0L) return !session.destroyed && !session.renderProcessGone
+        if (session.destroyed || session.renderProcessGone) return false
+        return try {
+            val aborted = session.abortLatch.await(durationMs, TimeUnit.MILLISECONDS)
+            !aborted && !session.destroyed && !session.renderProcessGone
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 
@@ -442,7 +460,7 @@ object HeadlessBrowserEngine {
         return withSessionLock(session, actionLabel = "正在执行页面脚本…") {
             val rawResult = evalJsAsyncAware(session, script, timeoutMs)
             // Sleep BEFORE reading final location.href so post-click/SPA navigations are reflected accurately.
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             val rawUrl = evalJsSync(session, "location.href", 3_000L)
             val parsedResult = decodeJsValue(rawResult)
             val parsedUrl = (decodeJsValue(rawUrl) as? String)?.takeIf { it.isNotEmpty() } ?: session.currentUrl
@@ -732,7 +750,7 @@ object HeadlessBrowserEngine {
                     val vh = raw.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
                     dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh)
                     if (doubleClick) {
-                        Thread.sleep(60L)
+                        if (!awaitSessionPause(session, 60L)) return@withSessionLock raw
                         dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh)
                     }
                     raw.remove("needNativeTouch")
@@ -764,7 +782,7 @@ object HeadlessBrowserEngine {
                 if (nativeTouch) {
                     dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble())
                     if (doubleClick) {
-                        Thread.sleep(60L)
+                        awaitSessionPause(session, 60L)
                         dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble())
                     }
                     JSONObject().put("clicked", true).put("nativeTouch", true).put("x", vx).put("y", vy)
@@ -848,7 +866,7 @@ object HeadlessBrowserEngine {
                     }
                 }
             }
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("clicked", false))
         }
@@ -898,7 +916,7 @@ object HeadlessBrowserEngine {
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("hovered", false))
         }
@@ -964,7 +982,7 @@ object HeadlessBrowserEngine {
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("ok", false))
         }
@@ -1083,7 +1101,7 @@ object HeadlessBrowserEngine {
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("typed", false))
         }
@@ -1152,7 +1170,7 @@ object HeadlessBrowserEngine {
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("selected", false))
         }
@@ -1228,7 +1246,7 @@ object HeadlessBrowserEngine {
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
             val res = parseJson(evalJsSync(session, script, 5_000L))
-            if (waitMs > 0L) Thread.sleep(waitMs)
+            if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("pressed", false))
         }
@@ -1250,7 +1268,7 @@ object HeadlessBrowserEngine {
         return withSessionLock(session, actionLabel = "正在等待页面就绪…") {
             if (!hasDomCondition && networkIdleMs <= 0L) {
                 val sleepMs = if (waitMs > 0L) waitMs else 1_000L
-                Thread.sleep(sleepMs)
+                awaitSessionPause(session, sleepMs)
                 val meta = readPostActionMeta(session)
                 val url = meta.optString("url").ifEmpty { session.currentUrl }
                 val title = meta.optString("title").ifEmpty { session.title }
@@ -1330,10 +1348,10 @@ object HeadlessBrowserEngine {
                     break
                 }
                 val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 120L)
-                if (pause > 0L) Thread.sleep(pause)
+                if (pause > 0L && !awaitSessionPause(session, pause)) break
             }
             if (matched && waitMs > 0L) {
-                Thread.sleep(waitMs.coerceAtMost(5_000L))
+                awaitSessionPause(session, waitMs.coerceAtMost(5_000L))
             }
             if (lastMeta.length() == 0) lastMeta = readPostActionMeta(session)
             val url = lastMeta.optString("url").ifEmpty { session.currentUrl }
@@ -1393,7 +1411,7 @@ object HeadlessBrowserEngine {
                 triggerLatch.await(2_000L, TimeUnit.MILLISECONDS)
                 if (triggered.get()) {
                     waiter.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-                    if (waitMs > 0L) Thread.sleep(waitMs)
+                    if (waitMs > 0L) awaitSessionPause(session, waitMs)
                 }
             } finally {
                 session.activeNav.compareAndSet(waiter, null)
@@ -3408,6 +3426,7 @@ object HeadlessBrowserEngine {
                             val s = sessionHolder.get()
                             if (s != null) {
                                 s.renderProcessGone = true
+                                s.abortLatch.countDown()
                                 s.lastError = if (detail.didCrash()) {
                                     "WebView render process crashed"
                                 } else {
@@ -3431,7 +3450,7 @@ object HeadlessBrowserEngine {
 
                 var useHardware = false
                 if (vDisplay != null && activeActivity != null) {
-                    val pres = object : Presentation(activeActivity, vDisplay!!.display) {}
+                    val pres = object : Presentation(activeActivity, vDisplay.display) {}
                     pres.window?.apply {
                         setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                         setFormat(PixelFormat.TRANSLUCENT)
@@ -3525,8 +3544,9 @@ object HeadlessBrowserEngine {
                 }
                 runCatching { readerThread?.quitSafely() }
                 runCatching { wv?.destroy() }
-                if (isolatedProfile && createdProfileName != null && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    runCatching { ProfileStore.getInstance().deleteProfile(createdProfileName!!) }
+                val orphanProfile = createdProfileName
+                if (isolatedProfile && orphanProfile != null && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    runCatching { ProfileStore.getInstance().deleteProfile(orphanProfile) }
                 }
                 throw t
             }
@@ -3647,17 +3667,71 @@ object HeadlessBrowserEngine {
 
         if (waitMs > 0L) {
             val sleepMs = remainingBudgetMs(deadlineMs, waitMs)
-            if (sleepMs > 0L) Thread.sleep(sleepMs)
+            if (sleepMs > 0L) awaitSessionPause(session, sleepMs)
         }
         if (waitForSelector != null) {
-            val checkJs = "(() => { ${buildTargetResolveJs(ref = null, selector = waitForSelector)}; return Boolean(el); })()"
             val selectorBudget = remainingBudgetMs(deadlineMs, 10_000L)
-            val pollDeadline = System.currentTimeMillis() + selectorBudget
-            while (System.currentTimeMillis() < pollDeadline && !session.destroyed && !session.renderProcessGone) {
-                val evalTimeout = (pollDeadline - System.currentTimeMillis()).coerceIn(500L, 3_000L)
-                if (evalJsSync(session, checkJs, evalTimeout) == "true") break
-                val pause = (pollDeadline - System.currentTimeMillis()).coerceIn(0L, 150L)
-                if (pause > 0L) Thread.sleep(pause)
+            if (selectorBudget > 0L && !session.destroyed && !session.renderProcessGone) {
+                if (session.supportsWebMessageListener) {
+                    val (token, latch, _) = session.msgBridge.register()
+                    val secretQ = JSONObject.quote(session.msgBridge.secret)
+                    val tokenQ = JSONObject.quote(token)
+                    val observerScript = """
+                        (() => {
+                          const check = () => {
+                            ${buildTargetResolveJs(ref = null, selector = waitForSelector)}
+                            return Boolean(el);
+                          };
+                          const done = (found) => {
+                            try {
+                              if (typeof $WEB_MSG_BRIDGE_NAME !== 'undefined' && $WEB_MSG_BRIDGE_NAME.postMessage) {
+                                $WEB_MSG_BRIDGE_NAME.postMessage(JSON.stringify({ secret: $secretQ, token: $tokenQ, payload: found ? 'true' : 'false' }));
+                              }
+                            } catch (_) {}
+                          };
+                          if (check()) { done(true); return; }
+                          let finished = false;
+                          let timer = null;
+                          const finish = (found) => {
+                            if (finished) return;
+                            finished = true;
+                            try { obs.disconnect(); } catch (_) {}
+                            if (timer !== null) clearTimeout(timer);
+                            done(found);
+                          };
+                          const obs = new MutationObserver(() => {
+                            try { if (check()) finish(true); } catch (_) {}
+                          });
+                          try {
+                            obs.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true });
+                          } catch (_) { finish(false); return; }
+                          timer = setTimeout(() => finish(check()), $selectorBudget);
+                        })()
+                    """.trimIndent()
+                    mainHandler.post {
+                        if (session.destroyed || session.renderProcessGone) {
+                            session.msgBridge.remove(token)
+                            latch.countDown()
+                            return@post
+                        }
+                        runCatching { session.webView.evaluateJavascript(observerScript, null) }
+                            .onFailure {
+                                session.msgBridge.remove(token)
+                                latch.countDown()
+                            }
+                    }
+                    runCatching { latch.await(selectorBudget + 250L, TimeUnit.MILLISECONDS) }
+                    session.msgBridge.remove(token)
+                } else {
+                    val checkJs = "(() => { ${buildTargetResolveJs(ref = null, selector = waitForSelector)}; return Boolean(el); })()"
+                    val pollDeadline = System.currentTimeMillis() + selectorBudget
+                    while (System.currentTimeMillis() < pollDeadline && !session.destroyed && !session.renderProcessGone) {
+                        val evalTimeout = (pollDeadline - System.currentTimeMillis()).coerceIn(500L, 3_000L)
+                        if (evalJsSync(session, checkJs, evalTimeout) == "true") break
+                        val pause = (pollDeadline - System.currentTimeMillis()).coerceIn(0L, 150L)
+                        if (pause > 0L && !awaitSessionPause(session, pause)) break
+                    }
+                }
             }
         }
     }
@@ -4624,7 +4698,7 @@ object HeadlessBrowserEngine {
     private fun waitRafSettle(session: BrowserSession) {
         if (session.destroyed || session.renderProcessGone) return
         if (!session.supportsWebMessageListener) {
-            Thread.sleep(50L)
+            awaitSessionPause(session, 50L)
             return
         }
         val (token, latch, _) = session.msgBridge.register()
@@ -5117,6 +5191,7 @@ object HeadlessBrowserEngine {
 
     private fun teardownSession(s: BrowserSession) {
         s.destroyed = true
+        s.abortLatch.countDown()
         s.isHeaded = false
         s.attachedHostContainer = null
         cancelIdleFreeze(s)

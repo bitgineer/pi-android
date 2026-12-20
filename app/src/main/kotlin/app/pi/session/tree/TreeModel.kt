@@ -149,7 +149,12 @@ object TreeModel {
         val toolCalls = HashMap<String, Pair<String, JsonObject?>>()
         for (f in flat) {
             val m = (f.node.entry as? SessionEntry.Message)?.message as? PiMessage.Assistant ?: continue
-            for (b in m.content) if (b is PiContentBlock.ToolCall && b.id != null) toolCalls[b.id!!] = (b.name ?: "") to b.arguments
+            for (b in m.content) {
+                if (b is PiContentBlock.ToolCall) {
+                    val callId = b.id ?: continue
+                    toolCalls[callId] = (b.name ?: "") to b.arguments
+                }
+            }
         }
 
         // ---- applyFilter ----
@@ -186,7 +191,7 @@ object TreeModel {
             visibleParent[f.id] = a
             visibleChildren.getOrPut(a) { ArrayList() }.add(f.id)
         }
-        val rootIds = visibleChildren[null]!!
+        val rootIds = visibleChildren[null].orEmpty()
         val multipleRoots = rootIds.size > 1
         val layout = HashMap<String, Layout>(filtered.size * 2)
 
@@ -405,7 +410,7 @@ object TreeModel {
                 val m = e.message
                 parts.add(m.role)
                 contentOf(m)?.let { parts.add(content200(it)) }
-                if (m is PiMessage.BashExecution && !m.command.isNullOrEmpty()) parts.add(m.command!!)
+                if (m is PiMessage.BashExecution) m.command?.takeIf { it.isNotEmpty() }?.let(parts::add)
             }
             is SessionEntry.CustomMessage -> { parts.add(e.customType.orEmpty()); parts.add(fullText(e.content)) }
             is SessionEntry.Compaction -> parts.add("compaction")
@@ -429,10 +434,11 @@ object TreeModel {
             is PiMessage.User -> Display("user: ", TreeTone.User, normalize(content200(m.content)), TreeTone.Plain)
             is PiMessage.Assistant -> {
                 val text = normalize(content200(m.content))
+                val errMsg = m.errorMessage?.takeIf { it.isNotEmpty() }
                 when {
                     text.isNotEmpty() -> Display("assistant: ", TreeTone.Assistant, text, TreeTone.Plain)
                     m.stopReason == "aborted" -> Display("assistant: ", TreeTone.Assistant, "(aborted)", TreeTone.Muted)
-                    !m.errorMessage.isNullOrEmpty() -> Display("assistant: ", TreeTone.Assistant, normalize(m.errorMessage!!).take(80), TreeTone.Error)
+                    errMsg != null -> Display("assistant: ", TreeTone.Assistant, normalize(errMsg).take(80), TreeTone.Error)
                     else -> Display("assistant: ", TreeTone.Assistant, "(no content)", TreeTone.Muted)
                 }
             }

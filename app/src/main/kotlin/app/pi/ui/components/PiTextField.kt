@@ -14,6 +14,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -156,6 +163,123 @@ fun PiTextField(
 }
 
 /**
+ * Compose 1.13 state-based [PiTextField] backed directly by [TextFieldState] for zero-copy
+ * IME composition, native Undo/Redo, and synchronous state edits without recomposition lag.
+ */
+@Composable
+fun PiTextField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    label: String? = null,
+    supporting: String? = null,
+    isError: Boolean = false,
+    enabled: Boolean = true,
+    readOnly: Boolean = false,
+    lineLimits: TextFieldLineLimits = TextFieldLineLimits.SingleLine,
+    minHeight: Dp = 44.dp,
+    shape: Shape = FIELD_SHAPE,
+    textStyle: TextStyle = PiTheme.text.prose,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    onKeyboardAction: KeyboardActionHandler? = null,
+    inputTransformation: InputTransformation? = null,
+    outputTransformation: OutputTransformation? = null,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val palette = PiTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val singleLine = lineLimits is TextFieldLineLimits.SingleLine
+
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isError -> palette.error
+            focused -> palette.accent
+            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)
+        },
+        animationSpec = PiMotion.tweenFast(),
+        label = "pi-field-state-border",
+    )
+    val borderWidth = if (focused || isError) 1.25.dp else PiSpacing.hairlineThin
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                style = PiTheme.text.meta,
+                color = if (isError) palette.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = minHeight)
+                .piSurface(
+                    depth = if (focused) PiDepth.Card else PiDepth.Flat,
+                    shape = shape,
+                    containerColor = containerColor,
+                    borderColor = borderColor,
+                    borderWidth = borderWidth,
+                )
+                .then(if (!focused) Modifier.piTrackRecess(shape, isDark = PiTheme.isDark) else Modifier)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (leading != null) leading()
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
+            ) {
+                BasicTextField(
+                    state = state,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused },
+                    enabled = enabled,
+                    readOnly = readOnly,
+                    lineLimits = lineLimits,
+                    textStyle = textStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(palette.accent),
+                    keyboardOptions = keyboardOptions,
+                    onKeyboardAction = onKeyboardAction,
+                    inputTransformation = inputTransformation,
+                    outputTransformation = outputTransformation,
+                    decorator = TextFieldDecorator { innerTextField ->
+                        Box(contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart) {
+                            if (state.text.isEmpty() && placeholder.isNotEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = textStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            innerTextField()
+                        }
+                    },
+                )
+            }
+            if (trailing != null) trailing()
+        }
+        if (!supporting.isNullOrBlank()) {
+            Text(
+                text = supporting,
+                style = PiTheme.text.meta,
+                color = if (isError) palette.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
  * Unified tactile search field with leading magnifying glass and one-tap clear button.
  */
 @Composable
@@ -194,6 +318,62 @@ fun PiSearchField(
                             pressedScale = PiMotion.pressScaleStrong,
                             haptic = PiHaptic.Tick,
                             onClick = { onValueChange("") },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PiIcons.Close,
+                        contentDescription = tr("清空搜索", "Clear search"),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        } else {
+            null
+        },
+    )
+}
+
+/**
+ * Compose 1.13 state-based search field backed by [TextFieldState].
+ */
+@Composable
+fun PiSearchField(
+    state: TextFieldState,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    minHeight: Dp = 40.dp,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    onKeyboardAction: KeyboardActionHandler? = null,
+) {
+    PiTextField(
+        state = state,
+        modifier = modifier,
+        placeholder = placeholder,
+        lineLimits = TextFieldLineLimits.SingleLine,
+        minHeight = minHeight,
+        shape = SEARCH_SHAPE,
+        containerColor = containerColor,
+        onKeyboardAction = onKeyboardAction,
+        leading = {
+            Icon(
+                imageVector = PiIcons.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+        trailing = if (state.text.isNotEmpty()) {
+            {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .piClickable(
+                            pressedScale = PiMotion.pressScaleStrong,
+                            haptic = PiHaptic.Tick,
+                            onClick = { state.clearText() },
                         ),
                     contentAlignment = Alignment.Center,
                 ) {

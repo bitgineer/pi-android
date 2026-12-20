@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import android.content.res.Configuration
 import android.net.Uri
@@ -191,7 +193,7 @@ internal suspend fun PiSessionViewModel.resetStateForSystemChange(application: A
             bugReportRunning = false,
         )
     }
-    runCatching { app.pi.bridge.DeviceBridgeController.refreshTokenSnapshot(application) }
+    runSuspendCatching { app.pi.bridge.DeviceBridgeController.refreshTokenSnapshot(application) }
     val nextWorkspace = withContext(Dispatchers.IO) {
         val ws = app.pi.runtime.WorkspaceStore.refresh(application).name
         app.pi.bridge.DeviceWorkspace.refresh(application)
@@ -482,7 +484,7 @@ internal fun PiSessionViewModel.launchOptions(
  * 它只在**冷启动**这条路上说话：进程内重启由 [launchOptions] 的 `continueSessionId` 精确
  * 钉住，与这个开关无关（id 优先于 `-c`）。
  */
-internal fun PiSessionViewModel.resumeLastEnabled(store: PiSettingsStore = settingsStore): Boolean = runCatching {
+internal fun PiSessionViewModel.resumeLastEnabled(store: PiSettingsStore = settingsStore): Boolean = runSuspendCatching {
     PiSettingsCatalog.settings
         .firstOrNull { it.key == PiSessionViewModel.RESUME_LAST_SETTING_KEY }
         ?.boolIn(store)
@@ -523,7 +525,7 @@ internal suspend fun PiSessionViewModel.resumeTarget(): ResumeTarget {
     val guestPath = meta.sessionFile
     return withContext(Dispatchers.IO) {
         val file = hostSessionFile(guestPath)
-        val header = file?.let { runCatching { SessionFileReader.readHeader(it) }.getOrNull() }
+        val header = file?.let { runSuspendCatching { SessionFileReader.readHeader(it) }.getOrNull() }
         fun field(key: String): String? =
             (header?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
         val root = File(host.paths().agentDir, "sessions")
@@ -1161,7 +1163,7 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                         )
                         viewModelScope.launch {
                             delay(EngineCrashRecovery.RESTART_DELAY_MS)
-                            if (session == null && !engineTransition) runCatching { boot() }
+                            if (session == null && !engineTransition) runSuspendCatching { boot() }
                         }
                     } else {
                         syncEngineService(engineAttached = false, bootInProgress = false)

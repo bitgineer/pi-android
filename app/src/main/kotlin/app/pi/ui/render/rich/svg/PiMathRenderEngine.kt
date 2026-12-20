@@ -34,6 +34,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellableContinuation
+import app.pi.concurrency.rethrowIfCancellation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -429,6 +430,7 @@ internal object PiMathRenderEngine : PiSvgEngine {
         val created = try {
             createHost()
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             throw MathHostUnavailableException(
                 "无法创建公式渲染宿主：${error.message ?: error::class.java.simpleName}",
             )
@@ -437,6 +439,7 @@ internal object PiMathRenderEngine : PiSvgEngine {
         try {
             created.load()
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             disposeHost("宿主加载失败")
             throw MathHostUnavailableException(
                 "公式宿主加载失败：${error.message ?: error::class.java.simpleName}",

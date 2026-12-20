@@ -1,6 +1,8 @@
 package app.pi.ui.resources
 
-import androidx.activity.compose.BackHandler
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -99,7 +101,8 @@ internal fun ResourcesHubScreen(
     var editReturn by rememberSaveable { mutableStateOf("hub") }
     var showFlagsSheet by remember { mutableStateOf(false) }
     val edit: (String) -> Unit = { path -> editReturn = page; editPath = path; page = "edit" }
-    BackHandler(enabled = page != "hub" && page != "edit") { page = "hub" }
+    val backState = rememberPiPredictiveBackState()
+    PiPredictiveBackHandler(enabled = page != "hub" && page != "edit", state = backState) { page = "hub" }
 
     val host = access()
     val scope = rememberCoroutineScope()
@@ -112,7 +115,7 @@ internal fun ResourcesHubScreen(
     // 回到枢纽（例如从包页回来）时数字可能变了：重读一次。
     DisposableEffect(page) { onDispose { if (page != "hub") model?.refresh() } }
 
-    Column(Modifier.fillMaxSize().settingsPageTopInset(contentPadding)) {
+    Column(Modifier.fillMaxSize().settingsPageTopInset(contentPadding).piPredictiveBackTransform(backState)) {
         if (host == null || model == null) {
             PiTopBar(title = tr("扩展与资源", "Extensions & Resources"), onBack = onBack)
             PiInfoNote(tr("引擎还没起来。资源由引擎里的 pi 加载与管理，起来之后这里才有内容。", "Engine is not running yet. Resources are loaded and managed by pi once the engine starts."))
@@ -250,6 +253,12 @@ private fun Hub(
     val played = remember { mutableSetOf<Any>() }
     LazyColumn(
         state = listState,
+        cacheWindow = remember {
+            androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                aheadFraction = 0.5f,
+                behindFraction = 0.2f,
+            )
+        },
         modifier = Modifier.weight(1f).fillMaxWidth(),
         contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding() + PiSpacing.scrollBottom),
         verticalArrangement = Arrangement.spacedBy(PiSettingsMetrics.groupGap),

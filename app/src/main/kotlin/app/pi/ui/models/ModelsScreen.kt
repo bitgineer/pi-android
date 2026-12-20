@@ -318,6 +318,12 @@ fun ModelsScreen(
         val played = remember { mutableSetOf<Any>() }
         LazyColumn(
             state = listState,
+            cacheWindow = remember {
+                androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                    aheadFraction = 0.5f,
+                    behindFraction = 0.2f,
+                )
+            },
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = PiSpacing.small * 2, bottom = contentPadding.calculateBottomPadding() + PiSpacing.scrollBottom),
             verticalArrangement = Arrangement.spacedBy(PiSpacing.small),

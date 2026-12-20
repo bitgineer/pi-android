@@ -365,7 +365,7 @@ fun PiSwitch(
     )
     val knobTravelPx = with(density) { 18.dp.toPx() }
     val isDark = PiTheme.isDark
-    val knobColor = if (checked) PiTheme.palette.contrastOn(accent) else if (isDark) Color(0xFFD6DCE6) else Color.White
+    val knobColor = if (checked) PiTheme.palette.contrastOn(accent) else if (isDark) MaterialTheme.colorScheme.onSurface else Color.White
     val interactive = if (onCheckedChange != null) {
         Modifier.toggleable(
             value = checked,

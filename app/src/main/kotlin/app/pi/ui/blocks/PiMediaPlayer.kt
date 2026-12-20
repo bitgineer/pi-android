@@ -1,5 +1,9 @@
 package app.pi.ui.blocks
 
+import app.pi.concurrency.runSuspendCatching
+
+import app.pi.concurrency.rethrowIfCancellation
+
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -190,7 +194,7 @@ internal fun extractToolOutputMediaFile(details: JsonElement?): File? {
 
 internal fun extractToolOutputMediaFile(detailsJson: String?): File? {
     if (detailsJson.isNullOrBlank()) return null
-    return runCatching { extractToolOutputMediaFile(Json.parseToJsonElement(detailsJson)) }.getOrNull()
+    return runSuspendCatching { extractToolOutputMediaFile(Json.parseToJsonElement(detailsJson)) }.getOrNull()
 }
 
 private fun formatDurationClock(ms: Long): String {
@@ -213,13 +217,13 @@ private fun formatFileBytes(bytes: Long): String = when {
 
 private fun resolveShareableMediaFile(context: Context, file: File): File {
     val authority = "${context.packageName}.fileprovider"
-    if (runCatching { FileProvider.getUriForFile(context, authority, file) }.isSuccess) {
+    if (runSuspendCatching { FileProvider.getUriForFile(context, authority, file) }.isSuccess) {
         return file
     }
     val cacheDir = File(context.filesDir, "pi/share-cache").apply { mkdirs() }
     val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
     cacheDir.listFiles()?.forEach { stale ->
-        if (stale.isFile && stale.lastModified() < cutoffMs) runCatching { stale.delete() }
+        if (stale.isFile && stale.lastModified() < cutoffMs) runSuspendCatching { stale.delete() }
     }
     val safeName = AppFileExport.sanitizeName(file.name.ifBlank { "media" })
     val staged = File(cacheDir, "${System.currentTimeMillis()}_$safeName")
@@ -227,7 +231,7 @@ private fun resolveShareableMediaFile(context: Context, file: File): File {
     return staged
 }
 
-internal fun shareLocalMediaFile(context: Context, file: File): Boolean = runCatching {
+internal fun shareLocalMediaFile(context: Context, file: File): Boolean = runSuspendCatching {
     val shareFile = resolveShareableMediaFile(context, file)
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareFile)
     val mime = AppFileExport.mimeTypeForFile(file)
@@ -270,7 +274,7 @@ internal fun PiInlineMediaCard(
                 retriever.setDataSource(file.absolutePath)
                 val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 val bmp = if (!isAudio) {
-                    runCatching {
+                    runSuspendCatching {
                         val sampleUs = if (dur > 400L) minOf((dur * 1000L) / 4L, 600_000L) else 0L
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             val params = MediaMetadataRetriever.BitmapParams().apply {
@@ -323,10 +327,11 @@ internal fun PiInlineMediaCard(
                     null
                 }
                 dur to bmp
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                t.rethrowIfCancellation()
                 0L to null
             } finally {
-                runCatching { retriever.release() }
+                runSuspendCatching { retriever.release() }
             }
         }
         durationMs = probed.first
@@ -493,7 +498,7 @@ internal fun PiInlineMediaCard(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         scope.launch {
                             val ready = withContext(Dispatchers.IO) {
-                                runCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
+                                runSuspendCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
                             }
                             shareLocalMediaFile(context, ready)
                         }
@@ -628,7 +633,7 @@ internal fun PiMediaPlayerDialog(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         scope.launch {
                                             val res = withContext(Dispatchers.IO) {
-                                                runCatching {
+                                                runSuspendCatching {
                                                     MediaLibraryEngine.saveToGallery(
                                                         context = context,
                                                         sourcePath = file.absolutePath,
@@ -658,7 +663,7 @@ internal fun PiMediaPlayerDialog(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         scope.launch {
                                             val ready = withContext(Dispatchers.IO) {
-                                                runCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
+                                                runSuspendCatching { resolveShareableMediaFile(context, file) }.getOrDefault(file)
                                             }
                                             shareLocalMediaFile(context, ready)
                                         }
@@ -677,7 +682,7 @@ internal fun PiMediaPlayerDialog(
 
                     AnimatedVisibility(
                         visible = statusBanner != null,
-                        enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+                        enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.94f, animationSpec = PiMotion.quick()),
                         exit = fadeOut(tween(160)),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -748,7 +753,7 @@ internal fun PiMediaPlayerSurface(
     var audioWaveform by remember(file.absolutePath) { mutableStateOf<List<Float>>(emptyList()) }
 
     val playerResult = remember(file.absolutePath) {
-        runCatching<Player> {
+        runSuspendCatching<Player> {
             val audioAttrs = AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(if (isAudioOnly) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -789,7 +794,7 @@ internal fun PiMediaPlayerSurface(
             .setUri(Uri.fromFile(file))
             .setSubtitleConfigurations(listOf(subConfig))
             .build()
-        runCatching {
+        runSuspendCatching {
             val resumePos = activePlayer.currentPosition.coerceAtLeast(0L)
             val wasPlaying = activePlayer.playWhenReady
             activePlayer.setMediaItem(itemWithSub, resumePos)
@@ -808,7 +813,7 @@ internal fun PiMediaPlayerSurface(
         val cancelHook = AtomicReference<(() -> Unit)?>(null)
         try {
             val peaks = withContext(Dispatchers.IO) {
-                runCatching {
+                runSuspendCatching {
                     MediaAnalyzerEngine.analyzeAudio(
                         context = context.applicationContext,
                         source = file.absolutePath,
@@ -843,7 +848,7 @@ internal fun PiMediaPlayerSurface(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                val dur = runCatching { activePlayer.duration }.getOrDefault(0L)
+                val dur = runSuspendCatching { activePlayer.duration }.getOrDefault(0L)
                 if (dur > 0L) durationMs = dur
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 isEnded = playbackState == Player.STATE_ENDED
@@ -895,17 +900,17 @@ internal fun PiMediaPlayerSurface(
                 errorMessage = error.message ?: tr("无法播放此媒体文件", "Unable to play this media file")
             }
         }
-        runCatching { activePlayer.addListener(listener) }
+        runSuspendCatching { activePlayer.addListener(listener) }
         onDispose {
-            runCatching { activePlayer.removeListener(listener) }
-            runCatching { activePlayer.release() }
+            runSuspendCatching { activePlayer.removeListener(listener) }
+            runSuspendCatching { activePlayer.release() }
         }
     }
 
     DisposableEffect(lifecycleOwner, player) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
-                runCatching { player?.pause() }
+                runSuspendCatching { player?.pause() }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -916,14 +921,14 @@ internal fun PiMediaPlayerSurface(
         val activePlayer = player ?: return@LaunchedEffect
         while (true) {
             if (!isScrubbing) {
-                val cur = runCatching { activePlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
-                val dur = runCatching { activePlayer.duration }.getOrDefault(0L).coerceAtLeast(0L)
+                val cur = runSuspendCatching { activePlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+                val dur = runSuspendCatching { activePlayer.duration }.getOrDefault(0L).coerceAtLeast(0L)
                 positionMs = cur
                 if (dur > 0L) durationMs = dur
                 val a = loopAMs
                 val b = loopBMs
                 if (isPlaying && a != null && b != null && b > a + 100L && cur >= b) {
-                    runCatching { activePlayer.seekTo(a) }
+                    runSuspendCatching { activePlayer.seekTo(a) }
                     positionMs = a
                 }
             }
@@ -934,7 +939,7 @@ internal fun PiMediaPlayerSurface(
     fun togglePlayback() {
         val activePlayer = player ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        runCatching {
+        runSuspendCatching {
             if (activePlayer.isPlaying) {
                 activePlayer.pause()
             } else {
@@ -950,7 +955,7 @@ internal fun PiMediaPlayerSurface(
     fun seekBy(deltaMs: Long) {
         val activePlayer = player ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        runCatching {
+        runSuspendCatching {
             (activePlayer as? ExoPlayer)?.setSeekParameters(SeekParameters.DEFAULT)
             val dur = activePlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
             val target = (activePlayer.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
@@ -963,7 +968,7 @@ internal fun PiMediaPlayerSurface(
     fun stepFrame(direction: Int) {
         val activePlayer = player ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        runCatching {
+        runSuspendCatching {
             if (activePlayer.isPlaying) activePlayer.pause()
             (activePlayer as? ExoPlayer)?.setSeekParameters(SeekParameters.EXACT)
             val dur = activePlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
@@ -977,17 +982,17 @@ internal fun PiMediaPlayerSurface(
     fun cycleAbLoop() {
         val activePlayer = player ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        val cur = runCatching { activePlayer.currentPosition }.getOrDefault(positionMs).coerceAtLeast(0L)
+        val cur = runSuspendCatching { activePlayer.currentPosition }.getOrDefault(positionMs).coerceAtLeast(0L)
         when {
             loopAMs == null -> {
                 loopAMs = cur
                 loopBMs = null
             }
             loopBMs == null -> {
-                val a = loopAMs!!
+                val a = loopAMs ?: return
                 if (cur > a + 150L) {
                     loopBMs = cur
-                    runCatching { activePlayer.seekTo(a) }
+                    runSuspendCatching { activePlayer.seekTo(a) }
                     positionMs = a
                 } else {
                     loopAMs = null
@@ -1050,7 +1055,7 @@ internal fun PiMediaPlayerSurface(
                             color = MaterialTheme.colorScheme.error,
                         )
                         Text(
-                            text = errorMessage!!,
+                            text = errorMessage.orEmpty(),
                             style = PiTheme.text.meta,
                             color = mutedFg,
                         )
@@ -1165,7 +1170,7 @@ internal fun PiMediaPlayerSurface(
                                 val activePlayer = player
                                 if (activePlayer != null) {
                                     tag = activePlayer
-                                    runCatching { activePlayer.setVideoTextureView(this) }
+                                    runSuspendCatching { activePlayer.setVideoTextureView(this) }
                                 }
                             }
                         },
@@ -1173,14 +1178,14 @@ internal fun PiMediaPlayerSurface(
                             val activePlayer = player
                             if (activePlayer != null && tv.tag !== activePlayer) {
                                 tv.tag = activePlayer
-                                runCatching { activePlayer.setVideoTextureView(tv) }
+                                runSuspendCatching { activePlayer.setVideoTextureView(tv) }
                             }
                         },
                         onRelease = { tv ->
                             tv.tag = null
                             val activePlayer = player
                             if (activePlayer != null) {
-                                runCatching { activePlayer.clearVideoTextureView(tv) }
+                                runSuspendCatching { activePlayer.clearVideoTextureView(tv) }
                             }
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -1228,8 +1233,8 @@ internal fun PiMediaPlayerSurface(
 
                     androidx.compose.animation.AnimatedVisibility(
                         visible = !isPlaying && !isBuffering,
-                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.86f, animationSpec = tween(150)),
-                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.9f, animationSpec = tween(120)),
+                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.86f, animationSpec = PiMotion.quick()),
+                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.9f, animationSpec = PiMotion.quick()),
                     ) {
                         Box(
                             modifier = Modifier
@@ -1274,7 +1279,7 @@ internal fun PiMediaPlayerSurface(
                     },
                     onValueChangeFinished = {
                         val target = (scrubFraction * safeDur).toLong().coerceIn(0L, safeDur)
-                        runCatching {
+                        runSuspendCatching {
                             (player as? ExoPlayer)?.setSeekParameters(SeekParameters.DEFAULT)
                             player?.seekTo(target)
                         }
@@ -1323,7 +1328,7 @@ internal fun PiMediaPlayerSurface(
                             .clickable(interactionSource = speedInteraction, indication = null) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 speedIndex = (speedIndex + 1) % SPEED_STEPS.size
-                                runCatching { player?.setPlaybackSpeed(SPEED_STEPS[speedIndex]) }
+                                runSuspendCatching { player?.setPlaybackSpeed(SPEED_STEPS[speedIndex]) }
                             },
                     ) {
                         Text(
@@ -1368,8 +1373,8 @@ internal fun PiMediaPlayerSurface(
                                 AnimatedContent(
                                     targetState = if (isPlaying) 1 else if (isEnded) 2 else 0,
                                     transitionSpec = {
-                                        (fadeIn(tween(110)) + scaleIn(initialScale = 0.82f, animationSpec = tween(110))) togetherWith
-                                            (fadeOut(tween(90)) + scaleOut(targetScale = 0.82f, animationSpec = tween(90)))
+                                        (fadeIn(tween(110)) + scaleIn(initialScale = 0.82f, animationSpec = PiMotion.quick())) togetherWith
+                                            (fadeOut(tween(90)) + scaleOut(targetScale = 0.82f, animationSpec = PiMotion.quick()))
                                     },
                                     label = "media-play-pause",
                                 ) { mode ->
@@ -1414,7 +1419,7 @@ internal fun PiMediaPlayerSurface(
                                     val next = !ccEnabled
                                     ccEnabled = next
                                     if (!next) activeSubtitleText = ""
-                                    runCatching {
+                                    runSuspendCatching {
                                         player?.let { p ->
                                             p.trackSelectionParameters = p.trackSelectionParameters
                                                 .buildUpon()
@@ -1432,7 +1437,7 @@ internal fun PiMediaPlayerSurface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 muted = !muted
-                                runCatching { player?.volume = if (muted) 0f else 1f }
+                                runSuspendCatching { player?.volume = if (muted) 0f else 1f }
                             },
                         )
                         if (onExport != null) {

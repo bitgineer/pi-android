@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.layout.layout
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -17,8 +18,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -32,6 +35,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -115,9 +119,12 @@ import app.pi.ui.settings.PiSettingsStack
 import app.pi.ui.theme.LocalPiSharedKey
 import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiPanes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.PiWidthClass
 import app.pi.ui.theme.piSharedBounds
+import app.pi.ui.theme.piWidthClass
 import app.pi.ui.theme.StateTone
 import app.pi.ui.theme.engineStateTone
 import app.pi.ui.theme.stateToneColor
@@ -636,6 +643,17 @@ fun PiRoot() {
     // the local engine.
     val session: PiSessionViewModel = viewModel()
     LaunchedEffect(Unit) { session.boot() }
+    val firstMeaningfulFrameReady by remember(session) {
+        session.state.map {
+            it.boot is Boot.Ready ||
+                it.boot is Boot.ChooseSystem ||
+                it.boot is Boot.Failed ||
+                it.transcript.isNotEmpty()
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    // Reports real Time-To-Full-Display (TTFD) to Android / Macrobenchmark once PiRoot
+    // reaches an interactive chat or boot-progress state rather than an empty first frame.
+    ReportDrawnWhen { firstMeaningfulFrameReady || current != PiRoute.Chat }
 
     /**
      * 关掉覆盖层 —— **不管打断还是怎么的，关掉之后不许它自己回来。**
@@ -822,19 +840,60 @@ fun PiRoot() {
                     entryProvider = entryProvider {
                     entry<PiRoute.Chat> {
                         val chatVm: ChatRouteViewModel = viewModel()
+                        val expandedLayout = piWidthClass() == PiWidthClass.Expanded
+                        var wideSidebarOpen by rememberSaveable { mutableStateOf(true) }
                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                        ChatScreen(
-                            contentPadding = padding,
-                            session = session,
-                            onOpenSessions = {
-                                latestDismissIme()
-                                chatVm.navOverlay.raiseOverlay(OverlaySlot.SessionList, OverlayView.List)
-                            },
-                            onOpenWorkspace = openWorkspace,
-                            onOpenSettings = openSettings,
-                        )
-                    }
-
+                            if (expandedLayout) {
+                                Row(Modifier.fillMaxSize()) {
+                                    AnimatedVisibility(
+                                        visible = wideSidebarOpen,
+                                        enter = expandHorizontally(PiMotion.standard()) + fadeIn(PiMotion.quick()),
+                                        exit = shrinkHorizontally(PiMotion.standard()) + fadeOut(PiMotion.quick()),
+                                    ) {
+                                        Row(Modifier.fillMaxHeight()) {
+                                            Box(Modifier.width(PiPanes.listMedium).fillMaxHeight()) {
+                                                SessionsScreen(
+                                                    contentPadding = padding,
+                                                    session = session,
+                                                    onOpenChat = { latestDismissIme() },
+                                                    onBack = { wideSidebarOpen = false },
+                                                    initialView = SessionsView.List,
+                                                )
+                                            }
+                                            Box(
+                                                Modifier
+                                                    .width(PiSpacing.hairlineThin)
+                                                    .fillMaxHeight()
+                                                    .background(PiTheme.palette.borderMuted.copy(alpha = 0.55f)),
+                                            )
+                                        }
+                                    }
+                                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                                        ChatScreen(
+                                            contentPadding = padding,
+                                            session = session,
+                                            onOpenSessions = {
+                                                latestDismissIme()
+                                                wideSidebarOpen = !wideSidebarOpen
+                                            },
+                                            onOpenWorkspace = openWorkspace,
+                                            onOpenSettings = openSettings,
+                                        )
+                                    }
+                                }
+                            } else {
+                                ChatScreen(
+                                    contentPadding = padding,
+                                    session = session,
+                                    onOpenSessions = {
+                                        latestDismissIme()
+                                        chatVm.navOverlay.raiseOverlay(OverlaySlot.SessionList, OverlayView.List)
+                                    },
+                                    onOpenWorkspace = openWorkspace,
+                                    onOpenSettings = openSettings,
+                                )
+                            }
+                        }
                     }
                     entry<PiRoute.Workbench> {
                         val workbenchVm: WorkbenchRouteViewModel = viewModel()
@@ -1085,8 +1144,8 @@ fun PiRoot() {
 @Composable
 private fun CwdMissingHost(session: PiSessionViewModel) {
     val missingPrompt by session.cwdMissing.collectAsStateWithLifecycle()
-    if (missingPrompt != null) {
-        val prompt = missingPrompt!!
+    val prompt = missingPrompt
+    if (prompt != null) {
         PiDialog(onDismissRequest = { session.dismissCwdMissing() }) {
             PiDialogTitle(
                 title = tr("原工作目录不可用", "Original Directory Unavailable"),

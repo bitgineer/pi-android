@@ -778,7 +778,7 @@ internal fun ToolImages(
     modifier: Modifier = Modifier,
 ) {
     if (images.isEmpty()) return
-    val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
     val inSpine = LocalInActivitySpine.current
     val horizontalOverhead = if (inSpine) 44.dp else 28.dp
     val maxWidthDp = (screenWidthDp.dp - PiSpacing.pageHorizontal * 2 - horizontalOverhead)

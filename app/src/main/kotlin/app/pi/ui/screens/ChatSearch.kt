@@ -5,6 +5,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -19,8 +23,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
@@ -191,6 +198,19 @@ internal fun SearchBar(
     val palette = PiTheme.palette
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
     app.pi.ui.components.PiAutoFocus(focusRequester)
+    val searchState = rememberTextFieldState(initialText = query)
+    val latestQuery by rememberUpdatedState(query)
+    val latestOnQueryChange by rememberUpdatedState(onQueryChange)
+    LaunchedEffect(query) {
+        if (searchState.text.toString() != query) {
+            searchState.setTextAndPlaceCursorAtEnd(query)
+        }
+    }
+    LaunchedEffect(searchState) {
+        snapshotFlow { searchState.text.toString() }.collect { current ->
+            if (current != latestQuery) latestOnQueryChange(current)
+        }
+    }
     val promptNavMode = query.isBlank() && hasPrompts
     val countLabel = if (matchCount == 0) {
         if (query.isBlank()) "" else "0 / 0"
@@ -226,17 +246,16 @@ internal fun SearchBar(
                 tint = palette.muted,
             )
             BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
+                state = searchState,
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(focusRequester),
-                singleLine = true,
+                lineLimits = TextFieldLineLimits.SingleLine,
                 textStyle = PiTheme.text.prose.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(palette.accent),
-                decorationBox = { inner ->
+                decorator = TextFieldDecorator { inner ->
                     Box {
-                        if (query.isEmpty()) {
+                        if (searchState.text.isEmpty()) {
                             Text(
                                 text = if (hasPrompts) {
                                     tr("搜索对话，或点 ↑↓ 跳提问…", "Search chat, or ↑↓ for prompts…")

@@ -1442,9 +1442,11 @@ private fun PiBlockImage(
     }
     val alt = remember(imgSlice) { resolveAstImageAlt(content, node) }
 
-    piMediaKind(link)?.let { kind ->
-        PiMediaCard(link!!, kind)
-        return
+    if (link != null) {
+        piMediaKind(link)?.let { kind ->
+            PiMediaCard(link, kind)
+            return
+        }
     }
 
     val loadState = if (!link.isNullOrBlank()) imageLoader.loadState(link) else PiImageLoadState.Failed
@@ -1644,7 +1646,7 @@ private fun PiTable(
     }
 
     val nestedInsetDp = (quoteDepth * 26 + listDepth * 22 + detailsDepth * 28).dp
-    val available = (LocalConfiguration.current.screenWidthDp.dp - 32.dp - nestedInsetDp).coerceAtLeast(180.dp)
+    val available = (app.pi.ui.theme.piWindowWidthDp().dp - 32.dp - nestedInsetDp).coerceAtLeast(180.dp)
 
     val tableFontSp = typography.table.fontSize.value.takeIf { it.isFinite() && it > 0f } ?: 14f
     val charWidthDp = (tableFontSp * 0.58f).coerceIn(6.8f, 11.5f)
@@ -2437,13 +2439,10 @@ private class AsyncCodeHighlightSnapshot(
 internal fun rememberPiHighlightedCode(code: String, language: String?): PiHighlightedCode {
     val palette = PiTheme.palette
     val streaming = LocalPiMarkdownStreaming.current
-    val unspecified = PiCodeLanguage.isUnspecified(language)
-    if (unspecified) {
-        return remember(code) {
+    val lang = language?.takeUnless { PiCodeLanguage.isUnspecified(it) }
+        ?: return remember(code) {
             PiHighlightedCode(text = AnnotatedString(code), languageKnown = false)
         }
-    }
-    val lang = language!!
     val langKey = remember(lang) { lang.lowercase() }
     val cachedHighlight = remember(code, langKey) {
         PiCodeHighlightCache.get(PiCodeHighlightKey(code, langKey))

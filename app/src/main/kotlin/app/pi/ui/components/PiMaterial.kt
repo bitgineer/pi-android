@@ -406,15 +406,14 @@ fun PiIconTile(
     depth: PiDepth = PiDepth.Flat,
     contentDescription: String? = null,
 ) {
-    val semantic = tone != null
     Box(
         modifier = modifier
             .size(size)
             .piSurface(
                 depth = depth,
                 shape = shape,
-                containerColor = if (semantic) tone!!.copy(alpha = 0.12f) else containerColor,
-                borderColor = if (semantic) tone!!.copy(alpha = 0.28f) else null,
+                containerColor = tone?.copy(alpha = 0.12f) ?: containerColor,
+                borderColor = tone?.copy(alpha = 0.28f),
             ),
         contentAlignment = Alignment.Center,
     ) {

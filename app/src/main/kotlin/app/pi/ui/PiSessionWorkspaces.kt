@@ -1,5 +1,7 @@
 package app.pi.ui
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import app.pi.bridge.DeviceWorkspace
@@ -344,7 +346,7 @@ internal fun PiSessionViewModel.rebuildWorkspaceScopedCaches() {
 internal fun PiSessionViewModel.publishWorkspaceState(name: String, note: String?, bumped: Boolean) {
     val current = _state.value.workspace
     val app = getApplication<Application>()
-    val entry = runCatching { WorkspaceStore.existing(app, name) }.getOrNull()
+    val entry = runSuspendCatching { WorkspaceStore.existing(app, name) }.getOrNull()
     val owned = WorkspaceStore.isOwned(name)
     val guestPath = entry?.guestPath ?: if (owned) {
         "${host.paths().guestProjectsRoot()}/$name"

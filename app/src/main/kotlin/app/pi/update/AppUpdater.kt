@@ -1,5 +1,7 @@
 package app.pi.update
 
+import app.pi.concurrency.runSuspendCatching
+
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -90,7 +92,7 @@ object AppUpdater {
     }
 
     fun installedVersionName(context: Context): String =
-        runCatching {
+        runSuspendCatching {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageInfo(
                     context.packageName,
@@ -118,7 +120,7 @@ object AppUpdater {
         val currentVer = installedVersionName(context)
         val targetSdk = installedTargetSdk(context)
         return withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 val release = fetchLatestRelease(currentVer)
                 val asset = release?.let { pickBestApkAsset(it.assets, targetSdk) }
                 val hasUpdate = release != null && isNewerVersion(current = currentVer, candidate = release.version)
@@ -141,7 +143,7 @@ object AppUpdater {
         asset: ReleaseAsset,
         onProgress: (DownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             val safeName = asset.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
@@ -151,12 +153,12 @@ object AppUpdater {
             // 若上次已完整下载且大小/哈希完全吻合，直接秒级复用，不重复跑流量
             if (finalFile.isFile && verifyFile(finalFile, asset.sizeBytes, asset.sha256)) {
                 onProgress(DownloadProgress(finalFile.length(), finalFile.length()))
-                return@runCatching finalFile
+                return@runSuspendCatching finalFile
             }
 
             // 清理旧包与残片，避免占满应用缓存目录
             dir.listFiles()?.forEach { f ->
-                if (f != partFile) runCatching { f.delete() }
+                if (f != partFile) runSuspendCatching { f.delete() }
             }
 
             val conn = openRedirectingGet(
@@ -224,7 +226,7 @@ object AppUpdater {
                 }
                 finalFile
             } catch (t: Throwable) {
-                runCatching { partFile.delete() }
+                runSuspendCatching { partFile.delete() }
                 throw t
             } finally {
                 conn.disconnect()
@@ -235,7 +237,7 @@ object AppUpdater {
     fun canInstallPackages(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
 
-    fun openInstallPermissionSettings(context: Context): Boolean = runCatching {
+    fun openInstallPermissionSettings(context: Context): Boolean = runSuspendCatching {
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${context.packageName}"),
@@ -244,7 +246,7 @@ object AppUpdater {
         true
     }.getOrDefault(false)
 
-    fun launchApkInstaller(context: Context, apkFile: File): Result<Unit> = runCatching {
+    fun launchApkInstaller(context: Context, apkFile: File): Result<Unit> = runSuspendCatching {
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -331,7 +333,7 @@ object AppUpdater {
     }
 
     fun parseReleaseJson(rawJson: String): ReleaseInfo? {
-        val obj = runCatching { Json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return null
+        val obj = runSuspendCatching { Json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return null
         return parseReleaseObject(obj)
     }
 
@@ -387,7 +389,7 @@ object AppUpdater {
             parseReleaseJson(direct)?.let { return it }
         }
         val listRaw = fetchJsonString(LIST_API_URL, ua) ?: return null
-        val arr = runCatching { Json.parseToJsonElement(listRaw) as? JsonArray }.getOrNull() ?: return null
+        val arr = runSuspendCatching { Json.parseToJsonElement(listRaw) as? JsonArray }.getOrNull() ?: return null
         return arr.mapNotNull { (it as? JsonObject)?.let(::parseReleaseObject) }
             .maxWithOrNull { a, b -> compareVersions(a.version, b.version) }
     }
@@ -445,7 +447,7 @@ object AppUpdater {
         if (!file.isFile) return false
         if (expectedSize > 0L && file.length() != expectedSize) return false
         if (expectedSha256 == null) return file.length() > 0L
-        return runCatching {
+        return runSuspendCatching {
             val md = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->
                 val buf = ByteArray(32 * 1024)

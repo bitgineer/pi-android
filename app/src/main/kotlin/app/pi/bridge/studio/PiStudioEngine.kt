@@ -315,8 +315,9 @@ object PiStudioEngine {
             }
             if (opts.outWidth > 0 && opts.outHeight > 0) {
                 val orient = runCatching {
-                    if (uri.scheme == "file" && uri.path != null) {
-                        ExifInterface(uri.path!!).getAttributeInt(
+                    val filePath = uri.path
+                    if (uri.scheme == "file" && filePath != null) {
+                        ExifInterface(filePath).getAttributeInt(
                             ExifInterface.TAG_ORIENTATION,
                             ExifInterface.ORIENTATION_NORMAL,
                         )
@@ -383,7 +384,7 @@ object PiStudioEngine {
                         message = "${label}不存在或无法访问：$src",
                     ),
                 )
-            } else if (uri.scheme == "file" && uri.path != null && !File(uri.path!!).isFile) {
+            } else if (uri.scheme == "file" && uri.path?.let { !File(it).isFile } == true) {
                 allIssues.add(
                     StudioTimelineIr.LintIssue(
                         severity = "error",
@@ -934,7 +935,7 @@ object PiStudioEngine {
     ): Bitmap? {
         val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
         return if (clip.isImage) {
-            val sourceSpec = if (uri.scheme == "file" && uri.path != null) uri.path!! else uri.toString()
+            val sourceSpec = uri.path?.takeIf { uri.scheme == "file" } ?: uri.toString()
             runCatching {
                 MediaPathResolver.decodeBitmap(
                     context = context,
@@ -1714,8 +1715,8 @@ object PiStudioEngine {
                 spec.optJSONObject("output")?.optBoolean("saveToGallery", false) == true
             val overwriteGallery = when {
                 spec.has("overwrite") && !spec.isNull("overwrite") -> spec.optBoolean("overwrite", true)
-                spec.optJSONObject("output")?.has("overwrite") == true && !spec.optJSONObject("output")!!.isNull("overwrite") ->
-                    spec.optJSONObject("output")!!.optBoolean("overwrite", true)
+                spec.optJSONObject("output")?.let { it.has("overwrite") && !it.isNull("overwrite") } == true ->
+                    spec.optJSONObject("output")?.optBoolean("overwrite", true) ?: true
                 else -> true
             }
             val galleryAlbum = spec.optString("album", "").takeIf { !spec.isNull("album") && it.isNotBlank() }

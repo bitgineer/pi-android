@@ -99,7 +99,7 @@ fun UserMessageBlock(
     showTimestamps: Boolean = false,
 ) {
     val palette = PiTheme.palette
-    val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
     val imageOnly = item.text.isEmpty() && item.images.isNotEmpty()
     val horizontalPad = if (imageOnly) 6.dp else 14.dp
     val verticalPad = if (imageOnly) 6.dp else 10.dp

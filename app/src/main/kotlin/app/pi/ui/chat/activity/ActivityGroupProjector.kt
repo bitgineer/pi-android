@@ -557,27 +557,30 @@ internal class IncrementalChatProjection {
             toolDisplayMode == prevToolDisplayMode &&
             entryRenderable == prevEntryRenderable
 
-        if (settingsSame && transcript === prevTranscript) {
-            return prev!!
+        if (settingsSame && prev != null && transcript === prevTranscript) {
+            return prev
         }
 
         val tailOnlyInPlace = settingsSame &&
+            prev != null &&
             transcript.isNotEmpty() &&
             transcript.size == prevTranscript.size &&
             isPrefixIdentical(transcript, prevTranscript, transcript.lastIndex)
 
         val tailOnlyAppend = settingsSame &&
+            prev != null &&
             transcript.size == prevTranscript.size + 1 &&
             isPrefixIdentical(transcript, prevTranscript, prevTranscript.size)
 
         // 1. Paired edit diffs: reuse exact StableToolDiffMap when the changed/appended tail
         //    cannot affect edit<->ToolDiff pairing (covers 100% of ThinkingBlock & AssistantText deltas!).
         val pairedDiffs: StableToolDiffMap = when {
-            tailOnlyInPlace &&
+            prev != null &&
+                tailOnlyInPlace &&
                 !affectsEditPairing(prevTranscript.last()) &&
-                !affectsEditPairing(transcript.last()) -> prev!!.pairedDiffs
+                !affectsEditPairing(transcript.last()) -> prev.pairedDiffs
 
-            tailOnlyAppend && !affectsEditPairing(transcript.last()) -> prev!!.pairedDiffs
+            prev != null && tailOnlyAppend && !affectsEditPairing(transcript.last()) -> prev.pairedDiffs
 
             else -> {
                 val map = pairEditDiffs(transcript)
@@ -594,32 +597,32 @@ internal class IncrementalChatProjection {
 
         // 2. Visible items: O(1) tail replacement/append when only the last item changed.
         val visibleItems: List<TranscriptItem> = when {
-            tailOnlyInPlace && samePairedDiffs -> {
+            prev != null && tailOnlyInPlace && samePairedDiffs -> {
                 val oldLast = prevTranscript.last()
                 val newLast = transcript.last()
                 val oldVis = isVisible(oldLast, pairedDiffs, showTimestamps, hideThinking, entryRenderable)
                 val newVis = isVisible(newLast, pairedDiffs, showTimestamps, hideThinking, entryRenderable)
                 when {
-                    oldVis && newVis && prev!!.visibleItems.isNotEmpty() -> {
+                    oldVis && newVis && prev.visibleItems.isNotEmpty() -> {
                         val next = ArrayList<TranscriptItem>(prev.visibleItems.size)
                         for (i in 0 until prev.visibleItems.lastIndex) next += prev.visibleItems[i]
                         next += newLast
                         next
                     }
-                    !oldVis && !newVis -> prev!!.visibleItems
+                    !oldVis && !newVis -> prev.visibleItems
                     else -> filterVisible(transcript, pairedDiffs, showTimestamps, hideThinking, entryRenderable)
                 }
             }
 
-            tailOnlyAppend && samePairedDiffs -> {
+            prev != null && tailOnlyAppend && samePairedDiffs -> {
                 val added = transcript.last()
                 if (isVisible(added, pairedDiffs, showTimestamps, hideThinking, entryRenderable)) {
-                    val next = ArrayList<TranscriptItem>(prev!!.visibleItems.size + 1)
+                    val next = ArrayList<TranscriptItem>(prev.visibleItems.size + 1)
                     next.addAll(prev.visibleItems)
                     next += added
                     next
                 } else {
-                    prev!!.visibleItems
+                    prev.visibleItems
                 }
             }
 
@@ -695,10 +698,10 @@ internal class IncrementalChatProjection {
 
         // 5. Recent user prompts: only rescan when a UserMessage could have been added/changed/removed.
         val recentPrompts: List<String> = when {
-            tailOnlyInPlace && prevTranscript.last() !is UserMessage && transcript.last() !is UserMessage ->
-                prev!!.recentPrompts
-            tailOnlyAppend && transcript.last() !is UserMessage ->
-                prev!!.recentPrompts
+            prev != null && tailOnlyInPlace && prevTranscript.last() !is UserMessage && transcript.last() !is UserMessage ->
+                prev.recentPrompts
+            prev != null && tailOnlyAppend && transcript.last() !is UserMessage ->
+                prev.recentPrompts
             else -> collectRecentPrompts(transcript)
         }
 

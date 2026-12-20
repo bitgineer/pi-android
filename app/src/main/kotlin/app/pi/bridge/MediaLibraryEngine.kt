@@ -790,8 +790,9 @@ object MediaLibraryEngine {
                         if (ci.lumaBitdepth > 0) videoBitDepth = ci.lumaBitdepth
                     }
                     if (ColorInfo.isTransferHdr(fmt.colorInfo)) isHdr = true
-                    if (primaryColorInfo == null && fmt.colorInfo != null) {
-                        primaryColorInfo = colorInfoToJson(fmt.colorInfo!!)
+                    val fmtColorInfo = fmt.colorInfo
+                    if (primaryColorInfo == null && fmtColorInfo != null) {
+                        primaryColorInfo = colorInfoToJson(fmtColorInfo)
                     }
                 } else if (trackType == "audio") {
                     hasAudio = true
@@ -1991,7 +1992,7 @@ object MediaLibraryEngine {
                 candidate
             }
         }
-        val srcFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        val srcFile = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }?.let(::File)
         val sameFile = srcFile != null && runCatching { srcFile.canonicalFile == destFile.canonicalFile }.getOrDefault(false)
         if (!sameFile) {
             destFile.parentFile?.mkdirs()
@@ -2038,7 +2039,7 @@ object MediaLibraryEngine {
         overwrite: Boolean = true,
     ): JSONObject {
         val sourceUri = MediaPathResolver.resolveInputUri(context, sourcePath)
-        val localFile = if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) File(sourceUri.path!!) else null
+        val localFile = sourceUri.path?.takeIf { sourceUri.scheme == "file" && it.isNotBlank() }?.let(::File)
         val sourceFallbackName = localFile?.name
             ?: queryDisplayName(context, sourceUri)
             ?: sourceUri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
@@ -2179,7 +2180,7 @@ object MediaLibraryEngine {
                 }
             }
 
-            val finalUri = uri!!
+            val finalUri = checkNotNull(uri) { "MediaStore insert succeeded without returning a URI" }
             // Query back actual DISPLAY_NAME & DATA path because MediaStore auto-renames unowned collisions (e.g. "clip (1).mp4").
             var actualDisplayName = safeName
             var resolvedMediaPath: String? = null

@@ -126,7 +126,12 @@ class ProrootLaunchHandle private constructor(
             // If the launched process already exited, do not burn the remaining 1.5 s polling.
             if (process != null && !runCatching { process.isAlive }.getOrDefault(false)) return null
             if (System.nanoTime() >= deadline) return null
-            runCatching { Thread.sleep(POLL_MS) }
+            try {
+                Thread.sleep(POLL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
         }
     }
 

@@ -361,9 +361,9 @@ data class ProviderForm(
                     k in MODEL_THINKING_LEVEL_SET &&
                         (v is JsonNull || (v is JsonPrimitive && v.isString && v.content.isNotBlank()))
                 }
-                val parsedThinkingMap = if (tMapIsPlain) {
+                val parsedThinkingMap = if (tMapObj != null && tMapIsPlain) {
                     orderedThinkingLevelMap(
-                        tMapObj!!.mapValues { (_, v) ->
+                        tMapObj.mapValues { (_, v) ->
                             when (v) {
                                 is JsonNull -> null
                                 is JsonPrimitive -> v.content.trim()

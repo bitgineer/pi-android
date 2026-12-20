@@ -89,7 +89,7 @@ internal object WebViewPdfExporter {
             cssPaper ?: "a4"
         }
         val (baseW, baseH) = when {
-            !hasExplicitPaper && cssWidthPt != null && cssHeightPt != null -> cssWidthPt!! to cssHeightPt!!
+            !hasExplicitPaper && cssWidthPt != null && cssHeightPt != null -> cssWidthPt to cssHeightPt
             paper == "letter" -> 612 to 792
             paper == "legal" -> 612 to 1008
             paper == "a3" -> 842 to 1191

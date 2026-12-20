@@ -1,5 +1,11 @@
 package app.pi.ui.screens
 
+import app.pi.concurrency.runSuspendCatching
+import app.pi.concurrency.rethrowIfCancellation
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
+
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -376,7 +382,8 @@ internal fun WorkspaceViewer(
         }
     }
 
-    androidx.activity.compose.BackHandler(enabled = embedded) {
+    val viewerBackState = rememberPiPredictiveBackState()
+    PiPredictiveBackHandler(enabled = embedded, state = viewerBackState) {
         leave()
     }
 
@@ -411,7 +418,12 @@ internal fun WorkspaceViewer(
 
     val isDark = PiTheme.isDark
     val viewerContent: @Composable () -> Unit = {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Surface(
+            Modifier.fillMaxSize().then(
+                if (embedded) Modifier.piPredictiveBackTransform(viewerBackState) else Modifier,
+            ),
+            color = MaterialTheme.colorScheme.surface,
+        ) {
             Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
                 ViewerTopBar(
                     name = target.file.name,
@@ -1443,8 +1455,8 @@ private class PdfSession(
         closed = true
         withContext(Dispatchers.IO + NonCancellable) {
             mutex.withLock {
-                runCatching { renderer.close() }
-                runCatching { pfd.close() }
+                runSuspendCatching { renderer.close() }
+                runSuspendCatching { pfd.close() }
             }
         }
     }
@@ -1458,7 +1470,7 @@ private fun PdfPreviewBody(
     onShare: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
     val density = LocalDensity.current
     val targetWidthPx = remember(screenWidthDp, density) {
         with(density) { (screenWidthDp.dp - 28.dp).roundToPx() }.coerceIn(480, 1440)
@@ -1485,13 +1497,13 @@ private fun PdfPreviewBody(
         session = null
         prev?.closeSafely()
         val openedRes = withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 try {
                     val renderer = PdfRenderer(pfd)
                     PdfSession(pfd, renderer)
                 } catch (t: Throwable) {
-                    runCatching { pfd.close() }
+                    runSuspendCatching { pfd.close() }
                     throw t
                 }
             }
@@ -1599,7 +1611,7 @@ private fun PdfPageCard(
         val result = withContext(Dispatchers.IO) {
             session.mutex.withLock {
                 if (session.closed) return@withLock null
-                runCatching {
+                runSuspendCatching {
                     session.renderer.openPage(pageIndex).use { page ->
                         val pw = page.width.coerceAtLeast(1)
                         val ph = page.height.coerceAtLeast(1)
@@ -1666,7 +1678,7 @@ private fun PdfPageCard(
 @Composable
 private fun SvgPreviewBody(file: File) {
     val palette = PiTheme.palette
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
     val density = LocalDensity.current
     val targetWidthPx = remember(screenWidthDp, density) {
         with(density) { (screenWidthDp.dp * 2f).roundToPx() }.coerceIn(600, 2048)
@@ -1678,7 +1690,7 @@ private fun SvgPreviewBody(file: File) {
 
     val bitmapState by produceState<Pair<Bitmap?, Boolean>>(null to true, file.absolutePath, targetWidthPx) {
         val bmp = withContext(Dispatchers.IO) {
-            runCatching { rasterizeSvg(file.readBytes(), targetWidthPx, allowUpscaleFactor = 4f) }.getOrNull()
+            runSuspendCatching { rasterizeSvg(file.readBytes(), targetWidthPx, allowUpscaleFactor = 4f) }.getOrNull()
         }
         value = bmp to false
     }
@@ -1997,7 +2009,7 @@ private fun EditorBody(
             val top = lr.getLineTop(lr.getLineForOffset(at))
             uiScope.launch { pageScroll.animateScrollTo((top - 160f).coerceAtLeast(0f).toInt()) }
         }
-        runCatching { editorFocus.requestFocus() }
+        runSuspendCatching { editorFocus.requestFocus() }
     }
 
     LaunchedEffect(draft) {
@@ -2082,7 +2094,7 @@ private fun EditorBody(
                             haptic = PiHaptic.None,
                             indication = null,
                         
-                        ) { runCatching { editorFocus.requestFocus() } }
+                        ) { runSuspendCatching { editorFocus.requestFocus() } }
                         .padding(PiSettingsMetrics.cardPadding),
                 ) {
                     if (showLines) {
@@ -2316,8 +2328,8 @@ private fun HtmlPreview(
     val resolvedMount by produceState<Pair<File, String>?>(null, file.absolutePath, relativePath) {
         value = withContext(Dispatchers.IO) {
             val rootDir = workspaceRootFor(file, relativePath)
-            val rootCanonical = runCatching { rootDir.canonicalFile }.getOrDefault(rootDir.absoluteFile)
-            val fileCanonical = runCatching { file.canonicalFile }.getOrDefault(file.absoluteFile)
+            val rootCanonical = runSuspendCatching { rootDir.canonicalFile }.getOrDefault(rootDir.absoluteFile)
+            val fileCanonical = runSuspendCatching { file.canonicalFile }.getOrDefault(file.absoluteFile)
             val rootPath = rootCanonical.path.trimEnd('/')
             val relUnderRoot = if (fileCanonical.path.startsWith("$rootPath/")) {
                 fileCanonical.path.removePrefix("$rootPath/")
@@ -2343,7 +2355,7 @@ private fun HtmlPreview(
                 WORKSPACE_ASSET_PREFIX,
                 WebViewAssetLoader.PathHandler { path ->
                     val clean = path.trimStart('/')
-                    val candidate = runCatching { File(mountDir, clean).canonicalFile }.getOrNull()
+                    val candidate = runSuspendCatching { File(mountDir, clean).canonicalFile }.getOrNull()
                         ?: return@PathHandler WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                     val allowed = candidate.path == mountCanonical || candidate.path.startsWith("$mountCanonical/")
                     if (!allowed || !candidate.isFile) {
@@ -2351,7 +2363,7 @@ private fun HtmlPreview(
                     }
                     val mime = htmlAssetMime(candidate)
                     val encoding = if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("xml")) "utf-8" else null
-                    runCatching {
+                    runSuspendCatching {
                         WebResourceResponse(
                             mime,
                             encoding,
@@ -2406,7 +2418,7 @@ private fun HtmlPreview(
                     if (wvInstance == null || printManager == null) {
                         onMessage(tr("当前页面尚未就绪，暂无法打印", "Page not ready for printing yet"))
                     } else {
-                        runCatching {
+                        runSuspendCatching {
                             val jobName = file.nameWithoutExtension.ifBlank { "pi-document" }
                             val adapter = wvInstance.createPrintDocumentAdapter(jobName)
                             printManager.print(jobName, adapter, PrintAttributes.Builder().build())
@@ -2497,7 +2509,7 @@ private fun HtmlPreview(
                                     return when (uri.scheme?.lowercase()) {
                                         "about" -> uri.toString() != "about:blank"
                                         "http", "https", "mailto", "tel" -> {
-                                            runCatching {
+                                            runSuspendCatching {
                                                 context.startActivity(
                                                     Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                                                 )
@@ -2530,7 +2542,7 @@ private fun HtmlPreview(
                                 ): Boolean {
                                     if (!destroyed[0]) {
                                         destroyed[0] = true
-                                        runCatching {
+                                        runSuspendCatching {
                                             (view.parent as? ViewGroup)?.removeView(view)
                                             view.destroy()
                                         }
@@ -2552,7 +2564,7 @@ private fun HtmlPreview(
                         if (webViewRef === view) webViewRef = null
                         if (!destroyed[0]) {
                             destroyed[0] = true
-                            runCatching {
+                            runSuspendCatching {
                                 view.stopLoading()
                                 view.loadUrl("about:blank")
                                 view.destroy()
@@ -2737,6 +2749,7 @@ internal suspend fun shareWorkspaceFile(context: Context, file: File): FileActio
         context.startActivity(chooser)
         FileActionResult(tr("已打开分享 · ${file.name}", "Share sheet opened · ${file.name}"), ok = true)
     } catch (error: Exception) {
+        error.rethrowIfCancellation()
         FileActionResult(
             tr("分享失败：${error::class.java.simpleName}: ${error.message}", "Share failed: ${error::class.java.simpleName}: ${error.message}"),
             ok = false,
@@ -2754,7 +2767,7 @@ internal fun importWorkspaceUris(
     var lastError: String? = null
     val resolver = context.contentResolver
     for (uri in uris) {
-        runCatching {
+        runSuspendCatching {
             val displayName = resolver.query(
                 uri,
                 arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
@@ -2784,7 +2797,7 @@ internal fun importWorkspaceUris(
 }
 
 internal fun copyToClipboard(context: Context, text: String): Boolean =
-    runCatching {
+    runSuspendCatching {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE)
             as? android.content.ClipboardManager ?: return false
         manager.setPrimaryClip(android.content.ClipData.newPlainText("pi", text))

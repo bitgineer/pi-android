@@ -56,6 +56,7 @@ import androidx.compose.ui.window.DialogProperties
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.ProvidePiUiScale
+import app.pi.ui.theme.piIsShortWindow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -203,12 +204,16 @@ fun PiDialog(
                             onClick = animatedDismiss,
                         ),
                 )
+                val shortWindow = piIsShortWindow()
                 Surface(
                     modifier = modifier
                         .statusBarsPadding()
                         .navigationBarsPadding()
                         .imePadding()
-                        .padding(PiDialogWrapPadding)
+                        .padding(
+                            horizontal = PiDialogWrapPadding,
+                            vertical = if (shortWindow) 8.dp else PiDialogWrapPadding,
+                        )
                         .widthIn(max = PiDialogMaxWidth)
                         .fillMaxWidth()
                         .graphicsLayer {

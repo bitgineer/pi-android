@@ -125,6 +125,12 @@ fun SettingsHome(
         PiTopBar(title = tr("设置", "Settings"), onBack = onBack, scrolled = scrolled)
         LazyColumn(
             state = listState,
+            cacheWindow = remember {
+                androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                    aheadFraction = 0.4f,
+                    behindFraction = 0.2f,
+                )
+            },
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 top = PiSpacing.inline,

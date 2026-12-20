@@ -581,9 +581,9 @@ internal fun PiThemeStudioSheet(
                     }
                 }
 
-                if (saveError != null) {
+                saveError?.let { errText ->
                     Text(
-                        text = saveError!!,
+                        text = errText,
                         style = PiTheme.text.meta,
                         color = PiTheme.palette.error,
                     )

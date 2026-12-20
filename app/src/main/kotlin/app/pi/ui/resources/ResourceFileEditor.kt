@@ -1,6 +1,8 @@
 package app.pi.ui.resources
 
-import androidx.activity.compose.BackHandler
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -145,7 +147,8 @@ internal fun ResourceFileEditor(
             onClose()
         }
     }
-    BackHandler(enabled = true) { leave() }
+    val backState = rememberPiPredictiveBackState()
+    PiPredictiveBackHandler(enabled = true, state = backState) { leave() }
 
     fun save() {
         val cur = d ?: return
@@ -172,7 +175,7 @@ internal fun ResourceFileEditor(
 
     val editorScroll = rememberScrollState()
     // PiRoot 已经在非对话目的地挂载了 imePadding()，这里不重复加，避免软键盘弹起时双倍抬升。
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().piPredictiveBackTransform(backState)) {
         PiTopBar(
             title = d?.rel?.substringAfterLast('/') ?: tr("编辑文件", "Edit File"),
             subtitle = d?.let { listOfNotNull(it.scope.label.ifEmpty { null }, it.kind.label).joinToString(" · ") },

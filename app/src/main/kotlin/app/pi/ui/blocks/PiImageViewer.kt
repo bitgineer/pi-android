@@ -1,5 +1,7 @@
 package app.pi.ui.blocks
 
+import app.pi.ui.theme.PiMotion
+
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -669,9 +671,9 @@ private fun ZoomableImageCanvas(
                         animating = true
                         try {
                             coroutineScope {
-                                launch { scale.animateTo(MIN_SCALE, tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing)) }
-                                launch { panX.animateTo(0f, tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing)) }
-                                launch { panY.animateTo(0f, tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing)) }
+                                launch { scale.animateTo(MIN_SCALE, PiMotion.standard()) }
+                                launch { panX.animateTo(0f, PiMotion.standard()) }
+                                launch { panY.animateTo(0f, PiMotion.standard()) }
                             }
                             currentOnScaleChanged(MIN_SCALE)
                         } finally {
@@ -880,7 +882,7 @@ private fun ZoomableImageCanvas(
                                             currentOnSwipeFraction(1f)
                                             dismissOffsetY.animateTo(
                                                 targetValue = latestBoxHeight * 0.45f,
-                                                animationSpec = tween(140, easing = FastOutSlowInEasing),
+                                                animationSpec = PiMotion.quick(),
                                             )
                                             currentOnDismiss()
                                         }
@@ -943,22 +945,13 @@ private fun ZoomableImageCanvas(
                                         try {
                                             coroutineScope {
                                                 launch {
-                                                    scale.animateTo(
-                                                        target.scale,
-                                                        tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
-                                                    )
+                                                    scale.animateTo(target.scale, PiMotion.standard())
                                                 }
                                                 launch {
-                                                    panX.animateTo(
-                                                        target.panX,
-                                                        tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
-                                                    )
+                                                    panX.animateTo(target.panX, PiMotion.standard())
                                                 }
                                                 launch {
-                                                    panY.animateTo(
-                                                        target.panY,
-                                                        tween(ZOOM_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
-                                                    )
+                                                    panY.animateTo(target.panY, PiMotion.standard())
                                                 }
                                             }
                                             currentOnScaleChanged(target.scale)

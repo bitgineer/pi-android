@@ -804,8 +804,9 @@ object MediaAnalyzerEngine {
                 }
 
                 val uri = resolved.getOrThrow()
-                val canonicalPath = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                    MediaPathResolver.toGuestPath(appContext, File(uri.path!!))
+                val filePath = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
+                val canonicalPath = if (filePath != null) {
+                    MediaPathResolver.toGuestPath(appContext, File(filePath))
                 } else {
                     uri.toString()
                 }
@@ -899,9 +900,11 @@ object MediaAnalyzerEngine {
                                 val tileIdx = firstTileIdx + frameOffset
                                 var bmp = extractScaledMmrFrame(mmr, tsMs, safeTileSize)
                                 if (bmp == null && frameOffset == 0 && uri.scheme == "file" && !uri.path.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    bmp = runCatching {
-                                        ThumbnailUtils.createVideoThumbnail(File(uri.path!!), Size(safeTileSize, safeTileSize), null)
-                                    }.getOrNull()
+                                    bmp = uri.path?.let { path ->
+                                        runCatching {
+                                            ThumbnailUtils.createVideoThumbnail(File(path), Size(safeTileSize, safeTileSize), null)
+                                        }.getOrNull()
+                                    }
                                 }
                                 if (bmp != null) {
                                     try {

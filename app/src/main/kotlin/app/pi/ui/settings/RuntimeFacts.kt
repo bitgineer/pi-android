@@ -242,9 +242,10 @@ class RuntimeFacts(
         val ubuntuTotal = ubuntuSys + ubuntuUser + ubuntuCompile + ubuntuPkg + ubuntuScratch
         val termuxTotal = termuxSys + termuxUser + termuxCompile + termuxPkg
 
+        val homeParent = paths.home.parentFile
         val spaceProbe = when {
             paths.home.exists() -> paths.home
-            paths.home.parentFile?.exists() == true -> paths.home.parentFile!!
+            homeParent != null && homeParent.exists() -> homeParent
             else -> runtimeRoot
         }
         return StorageBreakdown(

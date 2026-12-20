@@ -1,6 +1,8 @@
 package app.pi.ui.settings
 
-import androidx.activity.compose.BackHandler
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -75,18 +77,23 @@ fun LicensesScreen(
     var open by remember { mutableStateOf<LicenceNotice?>(null) }
     var query by remember { mutableStateOf("") }
 
-    BackHandler(enabled = open != null) { open = null }
+    val detailBackState = rememberPiPredictiveBackState()
+    PiPredictiveBackHandler(enabled = open != null, state = detailBackState) { open = null }
 
     val current = open
     if (current != null) {
         androidx.compose.runtime.CompositionLocalProvider(
             app.pi.ui.theme.LocalPiSharedKey provides null,
         ) {
-            LicenceTextScreen(
-                notice = current,
-                contentPadding = contentPadding,
-                onBack = { open = null },
-            )
+            androidx.compose.foundation.layout.Box(
+                Modifier.fillMaxSize().piPredictiveBackTransform(detailBackState),
+            ) {
+                LicenceTextScreen(
+                    notice = current,
+                    contentPadding = contentPadding,
+                    onBack = { open = null },
+                )
+            }
         }
         return
     }

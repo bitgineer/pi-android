@@ -345,7 +345,7 @@ fun ActivityGroupBlock(
 
             // Surface screenshots / returned tool images even while the process trace is collapsed.
             if (!expanded && summary.images.isNotEmpty()) {
-                val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+                val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
                 val stripMaxWidthDp = (screenWidthDp.dp - PiSpacing.pageHorizontal * 2).coerceAtLeast(160.dp)
                 Spacer(Modifier.height(6.dp))
                 CompactActivityImageStrip(

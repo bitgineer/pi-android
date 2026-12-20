@@ -16,8 +16,18 @@ import app.pi.ui.theme.PiResolvedTheme
 import app.pi.ui.theme.PiThemeEntry
 import kotlinx.coroutines.flow.StateFlow
 
-private fun containerOf(app: Application): PiAppContainer =
-    (app as? PiApplication)?.container ?: PiAppContainer(app)
+import androidx.annotation.VisibleForTesting
+
+@VisibleForTesting
+internal var scopedViewModelTestContainer: PiAppContainer? = null
+
+internal fun containerOf(app: Application): PiAppContainer =
+    (app as? PiApplication)?.container
+        ?: scopedViewModelTestContainer
+        ?: error(
+            "PiScopedViewModels requires PiApplication (got ${app::class.java.name}). " +
+                "Never instantiate a duplicate PiAppContainer/PiEngineHost silently.",
+        )
 
 /**
  * Route-scoped ViewModel bound to `PiRoute.Chat` via Navigation 3

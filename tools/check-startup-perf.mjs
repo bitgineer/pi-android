@@ -172,9 +172,72 @@ if (piVersion) {
   }
 }
 
+// 11: 2026-2027 Android / Compose 1.13 architecture & safety invariants
+const manifestXml = readFileSync(join(repo, "app/src/main/AndroidManifest.xml"), "utf8");
+check(
+  "AndroidManifest.xml Android 16/17 Live Updates & network_security_config",
+  manifestXml.includes("android.permission.POST_PROMOTED_NOTIFICATIONS") &&
+    manifestXml.includes('android:networkSecurityConfig="@xml/network_security_config"') &&
+    !manifestXml.includes('android:usesCleartextTraffic="true"'),
+  "AndroidManifest.xml must declare POST_PROMOTED_NOTIFICATIONS and use @xml/network_security_config instead of raw usesCleartextTraffic",
+);
+
+const scopedVmKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/navigation/PiScopedViewModels.kt"), "utf8");
+check(
+  "PiScopedViewModels.kt fail-fast DI container invariant",
+  !scopedVmKt.includes("?: PiAppContainer("),
+  "PiScopedViewModels must fail fast instead of silently creating a duplicate PiAppContainer",
+);
+
+const piRootKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/PiRoot.kt"), "utf8");
+check(
+  "PiRoot.kt reports TTFD via ReportDrawnWhen & supports Expanded two-pane Chat",
+  piRootKt.includes("ReportDrawnWhen") && piRootKt.includes("PiWidthClass.Expanded"),
+  "PiRoot.kt must report Time-To-Full-Display via ReportDrawnWhen and adapt Chat to Expanded windows",
+);
+
+const windowClassKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt"), "utf8");
+check(
+  "PiWindowClass.kt uses Compose 1.13 LocalWindowInfo.current.containerDpSize",
+  windowClassKt.includes("LocalWindowInfo.current.containerDpSize"),
+  "PiWindowClass.kt must source window size from LocalWindowInfo.current.containerDpSize",
+);
+
+function walkKt(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walkKt(full, out);
+    else if (entry.name.endsWith(".kt")) out.push(full);
+  }
+  return out;
+}
+
+const mainKtFiles = walkKt(join(repo, "app/src/main/kotlin"));
+const legacyBackHits = [];
+const legacyScreenDimHits = [];
+for (const file of mainKtFiles) {
+  const src = readFileSync(file, "utf8");
+  const rel = file.slice(repo.length + 1);
+  if (/(^|[^\w])BackHandler\s*\(/m.test(src)) legacyBackHits.push(rel);
+  if (rel !== "app/src/main/kotlin/app/pi/ui/theme/PiWindowClass.kt" &&
+      /LocalConfiguration\.current\.screen(Width|Height)Dp/.test(src)) {
+    legacyScreenDimHits.push(rel);
+  }
+}
+check(
+  "Zero legacy BackHandler(...) calls (all migrated to PredictiveBackHandler)",
+  legacyBackHits.length === 0,
+  `Found legacy BackHandler in: ${legacyBackHits.join(", ")}`,
+);
+check(
+  "Zero direct LocalConfiguration.current.screenWidthDp/HeightDp outside PiWindowClass",
+  legacyScreenDimHits.length === 0,
+  `Use piWindowWidthDp()/piWindowHeightDp() in: ${legacyScreenDimHits.join(", ")}`,
+);
+
 if (failures.length > 0) {
   console.error("startup-perf check FAILED:");
   for (const f of failures) console.error("  - " + f);
   process.exit(1);
 }
-console.log("startup-perf: OK (all cold-startup & scroll-stability invariants verified)");
+console.log("startup-perf: OK (all cold-startup, scroll-stability & 2027 Android invariants verified)");

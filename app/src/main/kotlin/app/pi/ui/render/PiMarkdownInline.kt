@@ -147,17 +147,16 @@ internal fun PiInlineMarkdownText(
 
     // Only allocate math theme/state and launch the math render effect when this slice actually
     // contains inline math markers; non-math paragraphs and rich table cells pay zero coroutine cost.
-    val hasMathMarker = inlineMath != null && rawSlice.indexOf(inlineMath.markerPrefix) >= 0
-    val readyMathByIndex: Map<Int, PiMathDraw.Ready> = if (!hasMathMarker) {
+    val mathTable = inlineMath?.takeIf { rawSlice.indexOf(it.markerPrefix) >= 0 }
+    val readyMathByIndex: Map<Int, PiMathDraw.Ready> = if (mathTable == null) {
         emptyMap()
     } else {
-        val mathTable = inlineMath!!
         val neededMathIndices = remember(rawSlice, mathTable) {
             PiInlineMath.splitSegments(rawSlice, mathTable.markerPrefix, mathTable.markerSuffix)
                 .mapNotNull { (it as? PiInlineMath.Segment.MathRef)?.index }
                 .distinct()
         }
-        val screenWidthDp = LocalConfiguration.current.screenWidthDp
+        val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
         val mathDensity = LocalDensity.current
         val widthPx = remember(screenWidthDp, mathDensity) {
             with(mathDensity) { screenWidthDp.dp.toPx() }
@@ -314,7 +313,7 @@ internal fun PiInlineMarkdownText(
                 null
             }
             val maxInlineWidthSp = if (inlineDensity != null) {
-                val screenWidthDp = LocalConfiguration.current.screenWidthDp
+                val screenWidthDp = app.pi.ui.theme.piWindowWidthDp()
                 remember(screenWidthDp, inlineDensity, cellImageMaxWidthDp) {
                     val capDp = cellImageMaxWidthDp ?: (screenWidthDp - 36).coerceAtLeast(160).toFloat()
                     with(inlineDensity) { capDp.dp.toSp().value }
@@ -372,7 +371,7 @@ internal fun PiInlineMarkdownText(
             // 2. Inline image slots (3-state: Loading skeleton -> Ready image -> Failure card)
             if (inlineImages.isNotEmpty()) {
                 val imageLoader = LocalPiImageTransformer.current
-                val density = inlineDensity!!
+                val density = inlineDensity ?: LocalDensity.current
             for (img in inlineImages) {
                 val mediaKind = piMediaKind(img.url)
                 val loadState = if (mediaKind == null && img.url.isNotBlank()) {

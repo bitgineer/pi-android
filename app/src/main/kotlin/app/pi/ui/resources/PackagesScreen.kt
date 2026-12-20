@@ -222,14 +222,15 @@ internal fun PackagesScreen(
                                     style = PiTheme.text.prose.copy(fontWeight = FontWeight.SemiBold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
+                                val availableUpdates = updates
                                 Text(
                                     when {
                                         checking -> tr("正在向 npm / git 查询最新版本…", "Checking npm / git for updates…")
-                                        updates != null && updates!!.isNotEmpty() -> tr(
-                                            "发现 ${updates!!.size} 个包有新版本，更新后自动热重载。",
-                                            "${updates!!.size} update(s) available; reloads automatically after update.",
+                                        availableUpdates != null && availableUpdates.isNotEmpty() -> tr(
+                                            "发现 ${availableUpdates.size} 个包有新版本，更新后自动热重载。",
+                                            "${availableUpdates.size} update(s) available; reloads automatically after update.",
                                         )
-                                        updates != null -> tr(
+                                        availableUpdates != null -> tr(
                                             "已是最新（固定版本与本地路径不参与更新检查）。",
                                             "Up to date (pinned npm/git versions and local paths are skipped).",
                                         )
@@ -340,14 +341,17 @@ internal fun PackagesScreen(
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
+                                val activeBusy = busy
+                                val activeFailure = failure
+                                val activeResult = result
                                 Text(
                                     when {
-                                        busy != null -> {
-                                            val opName = actionLabel(busy!!) ?: busy!!
+                                        activeBusy != null -> {
+                                            val opName = actionLabel(activeBusy) ?: activeBusy
                                             tr("正在$opName…", "$opName in progress…")
                                         }
-                                        failure != null -> failure!!
-                                        result != null -> result!!
+                                        activeFailure != null -> activeFailure
+                                        activeResult != null -> activeResult
                                         else -> tr("操作日志", "Activity Log")
                                     },
                                     style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),

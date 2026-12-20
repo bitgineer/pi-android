@@ -46,6 +46,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,7 +94,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -404,37 +407,95 @@ internal fun Composer(
             )
         }
 
-        // 3) 文本输入区 + 右侧快捷清空
-        // 严格保护中文/日文 IME 组合态（composition）：用户正常输入期间绝不覆盖 fieldState；
+        // 3) 文本输入区 + 右侧快捷清空（Compose 1.13 TextFieldState：零拷贝 IME 组合态 + 原生 Undo/Redo 历史栈）
         // 仅在外部程序修改 draft 或显式推进 selectionRevision（如 pasteToEditor / @ 提及 / 自动补全 / 历史召回）时同步光标。
         val clampedExternalSel = TextRange(
             selection.start.coerceIn(0, draft.length),
             selection.end.coerceIn(0, draft.length),
         )
-        var fieldState by remember {
-            mutableStateOf(TextFieldValue(text = draft, selection = clampedExternalSel))
-        }
+        val textFieldState = rememberTextFieldState(
+            initialText = draft,
+            initialSelection = clampedExternalSel,
+        )
         var syncedRevision by remember { mutableIntStateOf(selectionRevision) }
-        LaunchedEffect(draft, selectionRevision) {
-            if (fieldState.text != draft || syncedRevision != selectionRevision) {
-                syncedRevision = selectionRevision
-                fieldState = TextFieldValue(
-                    text = draft,
-                    selection = TextRange(
-                        selection.start.coerceIn(0, draft.length),
-                        selection.end.coerceIn(0, draft.length),
-                    ),
-                )
-            }
-        }
-        val activeValue = if (fieldState.text == draft && syncedRevision == selectionRevision) {
-            fieldState
-        } else {
-            TextFieldValue(text = draft, selection = clampedExternalSel)
-        }
         val latestDraft by rememberUpdatedState(draft)
         val latestOnDraftChange by rememberUpdatedState(onDraftChange)
         val latestOnSelectionChange by rememberUpdatedState(onSelectionChange)
+        val latestOnTerminalInputText by rememberUpdatedState(onTerminalInputText)
+        LaunchedEffect(draft, selectionRevision) {
+            if (textFieldState.text.toString() != draft || syncedRevision != selectionRevision) {
+                syncedRevision = selectionRevision
+                val targetSel = TextRange(
+                    selection.start.coerceIn(0, draft.length),
+                    selection.end.coerceIn(0, draft.length),
+                )
+                textFieldState.edit {
+                    replace(0, length, draft)
+                    this.selection = targetSel
+                }
+            }
+        }
+        LaunchedEffect(textFieldState) {
+            var prevText = textFieldState.text.toString()
+            var prevSel = textFieldState.selection
+            var prevComposing = textFieldState.composition != null
+            snapshotFlow {
+                Triple(
+                    textFieldState.text.toString(),
+                    textFieldState.selection,
+                    textFieldState.composition != null,
+                )
+            }.collect { (curText, curSel, curComposing) ->
+                val textChanged = curText != prevText
+                val selectionChanged = curSel != prevSel
+                if (selectionChanged) latestOnSelectionChange(curSel)
+                if (textChanged && curText != latestDraft) latestOnDraftChange(curText)
+                // 软键盘输入法桥接扩展 `ctx.ui.onTerminalInput`：仅在非 IME 拼音组合态且发生单步文本变更时派发，
+                // 若扩展拦截（consume）或重写（data），在草稿未被后续输入覆盖的前提下回滚或原地替换。
+                val terminalBridge = latestOnTerminalInputText
+                if (textChanged && terminalBridge != null && !prevComposing && !curComposing) {
+                    val edit = detectSingleTextEdit(prevText, curText)
+                    if (edit != null) {
+                        val expectedText = curText
+                        val savedPrevText = prevText
+                        val savedPrevSel = prevSel
+                        terminalBridge(edit.sequence) { consumed, rewritten ->
+                            if (textFieldState.text.toString() != expectedText) return@terminalBridge
+                            if (consumed) {
+                                val restoredSel = TextRange(
+                                    savedPrevSel.start.coerceIn(0, savedPrevText.length),
+                                    savedPrevSel.end.coerceIn(0, savedPrevText.length),
+                                )
+                                textFieldState.edit {
+                                    replace(0, length, savedPrevText)
+                                    this.selection = restoredSel
+                                }
+                                latestOnSelectionChange(restoredSel)
+                                latestOnDraftChange(savedPrevText)
+                            } else if (rewritten != edit.sequence) {
+                                val safeRewritten = rewritten.filter { ch ->
+                                    ch == '\n' || ch == '\t' || (!ch.isISOControl() && ch != '\u007f')
+                                }
+                                val prefix = expectedText.substring(0, edit.prefixLen)
+                                val suffix = expectedText.substring(expectedText.length - edit.suffixLen)
+                                val nextText = prefix + safeRewritten + suffix
+                                val nextCursor = (edit.prefixLen + safeRewritten.length).coerceIn(0, nextText.length)
+                                val nextSel = TextRange(nextCursor, nextCursor)
+                                textFieldState.edit {
+                                    replace(0, length, nextText)
+                                    this.selection = nextSel
+                                }
+                                latestOnSelectionChange(nextSel)
+                                latestOnDraftChange(nextText)
+                            }
+                        }
+                    }
+                }
+                prevText = curText
+                prevSel = curSel
+                prevComposing = curComposing
+            }
+        }
         val inputTapInteraction = remember { MutableInteractionSource() }
         Row(
             modifier = Modifier
@@ -450,54 +511,7 @@ internal fun Composer(
             verticalAlignment = Alignment.Top,
         ) {
             BasicTextField(
-                value = activeValue,
-                onValueChange = { updated ->
-                    val prev = activeValue
-                    val textChanged = updated.text != prev.text
-                    val selectionChanged = updated.selection != prev.selection
-                    fieldState = updated
-                    if (selectionChanged) onSelectionChange(updated.selection)
-                    if (textChanged) onDraftChange(updated.text)
-                    // 软键盘输入法桥接扩展 `ctx.ui.onTerminalInput`：仅在非 IME 拼音组合态且发生单步文本变更时派发，
-                    // 若扩展拦截（consume）或重写（data），在草稿未被后续输入覆盖的前提下回滚或原地替换。
-                    if (
-                        textChanged &&
-                        onTerminalInputText != null &&
-                        prev.composition == null &&
-                        updated.composition == null
-                    ) {
-                        val edit = detectSingleTextEdit(prev.text, updated.text)
-                        if (edit != null) {
-                            val expectedText = updated.text
-                            val prevText = prev.text
-                            val prevSel = prev.selection
-                            onTerminalInputText(edit.sequence) { consumed, rewritten ->
-                                if (latestDraft != expectedText) return@onTerminalInputText
-                                if (consumed) {
-                                    val restoredSel = TextRange(
-                                        prevSel.start.coerceIn(0, prevText.length),
-                                        prevSel.end.coerceIn(0, prevText.length),
-                                    )
-                                    fieldState = TextFieldValue(text = prevText, selection = restoredSel)
-                                    latestOnSelectionChange(restoredSel)
-                                    latestOnDraftChange(prevText)
-                                } else if (rewritten != edit.sequence) {
-                                    val safeRewritten = rewritten.filter { ch ->
-                                        ch == '\n' || ch == '\t' || (!ch.isISOControl() && ch != '\u007f')
-                                    }
-                                    val prefix = expectedText.substring(0, edit.prefixLen)
-                                    val suffix = expectedText.substring(expectedText.length - edit.suffixLen)
-                                    val nextText = prefix + safeRewritten + suffix
-                                    val nextCursor = (edit.prefixLen + safeRewritten.length).coerceIn(0, nextText.length)
-                                    val nextSel = TextRange(nextCursor, nextCursor)
-                                    fieldState = TextFieldValue(text = nextText, selection = nextSel)
-                                    latestOnSelectionChange(nextSel)
-                                    latestOnDraftChange(nextText)
-                                }
-                            }
-                        }
-                    }
-                },
+                state = textFieldState,
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(textFocusRequester)
@@ -526,6 +540,20 @@ internal fun Composer(
                                         return@onPreviewKeyEvent true
                                     }
                                 }
+                                // Compose 1.13 原生 Undo / Redo（外接键盘 Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y）
+                                event.key == Key.Z && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed -> {
+                                    if (textFieldState.undoState.canUndo) {
+                                        textFieldState.undoState.undo()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
+                                ((event.key == Key.Z && event.isShiftPressed) || (event.key == Key.Y && !event.isShiftPressed)) &&
+                                    event.isCtrlPressed && !event.isAltPressed -> {
+                                    if (textFieldState.undoState.canRedo) {
+                                        textFieldState.undoState.redo()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
                                 // 官方 Pi 输入历史：空草稿或浏览历史时 ↑ / ↓ 翻阅上一条/下一条消息
                                 event.key == Key.DirectionUp && !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed &&
                                     onHistoryUp != null && (draft.isEmpty() || historyActive) -> {
@@ -546,9 +574,9 @@ internal fun Composer(
                         false
                     },
                 textStyle = composerTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-                maxLines = COMPOSER_MAX_LINES,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = COMPOSER_MAX_LINES),
                 cursorBrush = SolidColor(if (isBash) palette.bashMode else palette.accent),
-                decorationBox = { inner ->
+                decorator = TextFieldDecorator { inner ->
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -556,7 +584,7 @@ internal fun Composer(
                             .padding(top = 11.dp, bottom = 10.dp),
                         contentAlignment = Alignment.TopStart,
                     ) {
-                        if (draft.isEmpty()) {
+                        if (textFieldState.text.isEmpty()) {
                             Text(
                                 text = tr("发消息给 pi，/ 命令 · @ 文件 · ! 终端", "Message pi · / commands · @ files · ! bash"),
                                 style = composerTextStyle,

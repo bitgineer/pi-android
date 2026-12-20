@@ -58,6 +58,7 @@ import androidx.compose.ui.window.DialogProperties
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.ProvidePiUiScale
+import app.pi.ui.theme.piIsShortWindow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -293,10 +294,11 @@ fun PiSheet(
                             onClick = animatedDismiss,
                         ),
                 )
+                val shortWindow = piIsShortWindow()
                 PiSheetChromeFrame(
                     modifier = modifier
                         .statusBarsPadding()
-                        .padding(top = PiSheetTopClearance)
+                        .padding(top = if (shortWindow) 12.dp else PiSheetTopClearance)
                         .widthIn(max = PiSheetMaxWidth)
                         .fillMaxWidth()
                         .then(if (fullHeight) Modifier.fillMaxHeight() else Modifier)

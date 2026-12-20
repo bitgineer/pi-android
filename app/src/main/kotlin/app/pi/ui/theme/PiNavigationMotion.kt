@@ -1,6 +1,7 @@
 package app.pi.ui.theme
 
 import androidx.activity.BackEventCompat
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
@@ -25,6 +27,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 
 /**
  * Unified flagship navigation & predictive-back motion primitives.
@@ -126,6 +129,7 @@ class PiPredictiveBackState {
                 snap(event.progress, event.swipeEdge)
             }
             onCommit()
+            resetImmediate()
         } catch (ce: CancellationException) {
             throw ce
         }
@@ -134,6 +138,27 @@ class PiPredictiveBackState {
 
 @Composable
 fun rememberPiPredictiveBackState(): PiPredictiveBackState = remember { PiPredictiveBackState() }
+
+/**
+ * Drop-in Android 14–17 Predictive Back handler bound to a [PiPredictiveBackState]:
+ * tracks finger progress continuously, commits [onCommit] on completion, and springs
+ * back to rest smoothly when the user cancels the edge swipe.
+ */
+@Composable
+fun PiPredictiveBackHandler(
+    enabled: Boolean,
+    state: PiPredictiveBackState,
+    onCommit: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    PredictiveBackHandler(enabled = enabled) { progress ->
+        try {
+            state.handle(progress, onCommit = onCommit)
+        } catch (_: CancellationException) {
+            scope.launch { state.animateBackToRest() }
+        }
+    }
+}
 
 /**
  * Applies smooth, edge-aware predictive-back physical deformation:

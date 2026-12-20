@@ -401,9 +401,10 @@ fun DeviceCapabilityScreen(
                                 )
                             }
                         }
-                        if (!syncNotice.isNullOrBlank()) {
+                        val noticeText = syncNotice?.takeIf { it.isNotBlank() }
+                        if (noticeText != null) {
                             Text(
-                                text = syncNotice!!,
+                                text = noticeText,
                                 style = PiType.caption,
                                 color = if (pendingRestart) palette.warning else palette.muted,
                             )

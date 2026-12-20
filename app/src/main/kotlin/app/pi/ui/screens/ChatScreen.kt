@@ -1,5 +1,7 @@
 package app.pi.ui.screens
 
+import app.pi.ui.theme.PiMotion
+
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -1675,6 +1677,12 @@ internal fun ChatBody(
             ) {
             LazyColumn(
                 state = listState,
+                cacheWindow = remember {
+                    androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                        aheadFraction = 0.6f,
+                        behindFraction = 0.25f,
+                    )
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .onSizeChanged { listViewportHeightPx = it.height }
@@ -2086,8 +2094,8 @@ internal fun ChatBody(
 
                 androidx.compose.animation.AnimatedVisibility(
                     visible = searchOpen,
-                    enter = androidx.compose.animation.expandVertically(tween(170)) + fadeIn(tween(150)),
-                    exit = androidx.compose.animation.shrinkVertically(tween(140)) + fadeOut(tween(120)),
+                    enter = androidx.compose.animation.expandVertically(PiMotion.quick()) + fadeIn(tween(150)),
+                    exit = androidx.compose.animation.shrinkVertically(PiMotion.quick()) + fadeOut(tween(120)),
                 ) {
                     SearchBar(
                         query = searchQuery,
@@ -2125,8 +2133,8 @@ internal fun ChatBody(
                 // 官方 headerContainer（`ctx.ui.setHeader`）：悬于顶栏胶囊下方，软键盘弹出时平滑让位。
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !imeVisible && visibleHeader != null,
-                    enter = androidx.compose.animation.expandVertically(tween(150)) + fadeIn(tween(130)),
-                    exit = androidx.compose.animation.shrinkVertically(tween(130)) + fadeOut(tween(110)),
+                    enter = androidx.compose.animation.expandVertically(PiMotion.quick()) + fadeIn(tween(130)),
+                    exit = androidx.compose.animation.shrinkVertically(PiMotion.quick()) + fadeOut(tween(110)),
                 ) {
                     visibleHeader?.let { hdr ->
                         ExtensionWidgetStack(
@@ -2610,8 +2618,8 @@ internal fun ChatBody(
                 }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !imeVisible && belowWidgets.isNotEmpty(),
-                    enter = androidx.compose.animation.expandVertically(tween(150)) + fadeIn(tween(130)),
-                    exit = androidx.compose.animation.shrinkVertically(tween(130)) + fadeOut(tween(110)),
+                    enter = androidx.compose.animation.expandVertically(PiMotion.quick()) + fadeIn(tween(130)),
+                    exit = androidx.compose.animation.shrinkVertically(PiMotion.quick()) + fadeOut(tween(110)),
                 ) {
                     ExtensionWidgetStack(
                         widgets = belowWidgets,
@@ -2627,8 +2635,8 @@ internal fun ChatBody(
                 val visibleFooter = state.ext.footer?.takeIf { app.pi.ui.extension.HIDE_KEY_FOOTER !in hiddenWidgetSet }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !imeVisible && visibleFooter != null,
-                    enter = androidx.compose.animation.expandVertically(tween(150)) + fadeIn(tween(130)),
-                    exit = androidx.compose.animation.shrinkVertically(tween(130)) + fadeOut(tween(110)),
+                    enter = androidx.compose.animation.expandVertically(PiMotion.quick()) + fadeIn(tween(130)),
+                    exit = androidx.compose.animation.shrinkVertically(PiMotion.quick()) + fadeOut(tween(110)),
                 ) {
                     visibleFooter?.let { ftr ->
                         ExtensionWidgetStack(
@@ -2647,8 +2655,8 @@ internal fun ChatBody(
                 // 官方 footer 状态条（`ctx.ui.setStatus`）：无自定义 setFooter 接管时默认显示在输入框最底部，支持一键收起。
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !imeVisible && showFooterStatuses,
-                    enter = androidx.compose.animation.expandVertically(tween(150)) + fadeIn(tween(130)),
-                    exit = androidx.compose.animation.shrinkVertically(tween(130)) + fadeOut(tween(110)),
+                    enter = androidx.compose.animation.expandVertically(PiMotion.quick()) + fadeIn(tween(130)),
+                    exit = androidx.compose.animation.shrinkVertically(PiMotion.quick()) + fadeOut(tween(110)),
                 ) {
                     app.pi.ui.extension.ExtensionFooterStatusStrip(
                         statuses = state.ext.statuses,

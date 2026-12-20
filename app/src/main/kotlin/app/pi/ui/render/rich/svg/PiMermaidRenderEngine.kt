@@ -36,6 +36,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellableContinuation
+import app.pi.concurrency.rethrowIfCancellation
+import app.pi.concurrency.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -488,6 +490,7 @@ internal object PiMermaidRenderEngine : PiSvgEngine {
         val created = try {
             createHost()
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             recordHostFailure(error.message ?: error::class.java.simpleName)
             throw MermaidHostUnavailableException(
                 "无法创建 Mermaid 渲染宿主：${error.message ?: error::class.java.simpleName}",
@@ -497,6 +500,7 @@ internal object PiMermaidRenderEngine : PiSvgEngine {
         try {
             created.load()
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             disposeHost("宿主加载失败")
             recordHostFailure(error.message ?: error::class.java.simpleName)
             throw MermaidHostUnavailableException(
@@ -1231,13 +1235,14 @@ private class RenderHost(
             val tightCssH = (stageCssHeight * (trimmed.height.toFloat() / bmpH.toFloat())).roundToInt().coerceAtLeast(1)
             CapturedStage(bitmap = trimmed, cssWidth = tightCssW, cssHeight = tightCssH)
         } catch (error: Throwable) {
+            error.rethrowIfCancellation()
             Log.w(TAG, "Mermaid Skia 位图捕获失败，将回退 SVG：${error.message}")
             null
         } finally {
             if (switchedToSoftware) {
                 runCatching { view.setLayerType(prevLayerType, null) }
             }
-            runCatching { evaluate(view, "window.__piClearStage()") }
+            runSuspendCatching { evaluate(view, "window.__piClearStage()") }
             runCatching { resizeStageView(view, viewWidthPx, viewHeightPx) }
         }
     }

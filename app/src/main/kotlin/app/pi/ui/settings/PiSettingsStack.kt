@@ -1,6 +1,8 @@
 package app.pi.ui.settings
 
-import androidx.activity.compose.BackHandler
+import app.pi.ui.theme.PiPredictiveBackHandler
+import app.pi.ui.theme.piPredictiveBackTransform
+import app.pi.ui.theme.rememberPiPredictiveBackState
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.layout.Box
@@ -591,14 +593,15 @@ fun PiSettingsStack(
         }
 
         if (piWidthClass().isTwoPane && topRoute !is PiSettingsRoute.Resources) {
-            BackHandler(enabled = settingsBackStack.size > 1) {
+            val detailBackState = rememberPiPredictiveBackState()
+            PiPredictiveBackHandler(enabled = settingsBackStack.size > 1, state = detailBackState) {
                 popRoute()
             }
             PiTwoPane(
                 showDetail = topRoute != PiSettingsRoute.Home,
                 list = { pane -> Box(pane) { renderRoute(PiSettingsRoute.Home) } },
                 detail = { pane ->
-                    Box(pane) {
+                    Box(pane.piPredictiveBackTransform(detailBackState)) {
                         if (topRoute != PiSettingsRoute.Home) {
                             renderRoute(topRoute)
                         } else {
