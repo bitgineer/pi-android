@@ -224,7 +224,7 @@ internal fun sanitizeDownloadFilenameSegment(raw: String): String {
             sb.append(ch)
         }
     }
-    val collapsed = sb.toString().replace("..", "_").trim().trimStart('.')
+    val collapsed = sb.toString().trim().trimStart('.').replace("..", "_").trim().trimStart('.')
     if (collapsed.isEmpty()) return ""
     if (collapsed.length <= 120) return collapsed
     val dotIdx = collapsed.lastIndexOf('.')
