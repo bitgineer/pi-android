@@ -3,10 +3,7 @@ package app.pi.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -33,7 +30,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -386,16 +382,13 @@ fun SessionsScreen(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             transitionSpec = {
                 val toTree = targetState == SessionsView.Tree
-                val slideSpec = spring<IntOffset>(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                )
+                val slideSpec = PiMotion.gentle<IntOffset>()
                 if (toTree) {
-                    (slideInHorizontally(slideSpec) { it / 10 } + fadeIn(tween(170)))
-                        .togetherWith(slideOutHorizontally(slideSpec) { -it / 10 } + fadeOut(tween(130)))
+                    (slideInHorizontally(slideSpec) { it / 10 } + fadeIn(PiMotion.tweenQuick()))
+                        .togetherWith(slideOutHorizontally(slideSpec) { -it / 10 } + fadeOut(PiMotion.tweenFast()))
                 } else {
-                    (slideInHorizontally(slideSpec) { -it / 10 } + fadeIn(tween(170)))
-                        .togetherWith(slideOutHorizontally(slideSpec) { it / 10 } + fadeOut(tween(130)))
+                    (slideInHorizontally(slideSpec) { -it / 10 } + fadeIn(PiMotion.tweenQuick()))
+                        .togetherWith(slideOutHorizontally(slideSpec) { it / 10 } + fadeOut(PiMotion.tweenFast()))
                 }
             },
             label = "sessions-view-switch",
@@ -1185,7 +1178,7 @@ private fun SessionCardItem(
                         Text(
                             text = tr("当前对话", "Active"),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(PiShapes.tag)
                                 .background(accent.copy(alpha = if (isDark) 0.18f else 0.13f))
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                             style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
@@ -1313,7 +1306,7 @@ private fun WorkspaceGroupHeader(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = PiSettingsMetrics.pageHorizontal)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(PiShapes.chip)
             .piClickable(
                 pressedScale = PiMotion.pressScaleSubtle,
                 haptic = PiHaptic.Tick,
@@ -1326,7 +1319,7 @@ private fun WorkspaceGroupHeader(
         Box(
             modifier = Modifier
                 .size(24.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .clip(PiShapes.tag)
                 .background(
                     if (current) {
                         accent.copy(alpha = if (isDark) 0.18f else 0.12f)
@@ -1363,7 +1356,7 @@ private fun WorkspaceGroupHeader(
                 Text(
                     text = tr("当前项目", "Current"),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(PiShapes.tag)
                         .background(accent.copy(alpha = if (isDark) 0.16f else 0.10f))
                         .padding(horizontal = 6.dp, vertical = 1.5.dp),
                     style = PiType.label,
@@ -1416,7 +1409,7 @@ private fun SessionTag(
 ) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(PiShapes.tag)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f))
             .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1474,7 +1467,7 @@ private fun SessionActionRow(
             iconSize = 17.dp,
             tone = if (destructive) PiTheme.palette.error else null,
             containerColor = iconWellBg,
-            shape = RoundedCornerShape(9.dp),
+            shape = PiShapes.controlInner,
         )
         Column(Modifier.weight(1f)) {
             Text(
@@ -1493,5 +1486,5 @@ private fun SessionActionRow(
     }
 }
 
-private val SESSION_CARD_SHAPE = RoundedCornerShape(14.dp)
+private val SESSION_CARD_SHAPE = PiShapes.card
 private val SESSIONS_TREE_UNIT = 16.dp

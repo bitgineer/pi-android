@@ -56,7 +56,6 @@ import app.pi.ui.components.piPressScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -547,8 +546,8 @@ fun PiSeg(
 /** One segmented item's measured box, in the track's coordinate space. */
 private data class SegBounds(val x: Float, val y: Float, val width: Float, val height: Float)
 
-private val SEG_SHAPE = RoundedCornerShape(10.dp)
-private val SEG_ITEM_SHAPE = RoundedCornerShape(7.dp)
+private val SEG_SHAPE = app.pi.ui.theme.PiShapes.control
+private val SEG_ITEM_SHAPE = app.pi.ui.theme.PiShapes.controlInner
 private val SEG_PADDING = 3.dp
 private val SEG_ITEM_GAP = 3.dp
 private val SEG_ITEM_HEIGHT = 32.dp

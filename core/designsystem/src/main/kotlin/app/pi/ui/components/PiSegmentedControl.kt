@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 
@@ -66,8 +67,8 @@ fun PiSegmentedControl(
     val activeBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.75f else 0.90f)
 
     val selectedIdx = options.indexOfFirst { it.first == selected }
-    val trackShape = RoundedCornerShape(10.dp)
-    val thumbShape = RoundedCornerShape(7.dp)
+    val trackShape = PiShapes.control
+    val thumbShape = PiShapes.controlInner
     val view = LocalView.current
 
     BoxWithConstraints(
@@ -137,7 +138,7 @@ fun PiSegmentedControl(
                                 }
                             },
                         )
-                        .padding(horizontal = 6.dp, vertical = 7.dp),
+                        .padding(horizontal = 8.dp, vertical = 8.5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

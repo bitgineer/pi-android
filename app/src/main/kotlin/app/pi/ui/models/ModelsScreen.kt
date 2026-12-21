@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,18 +37,24 @@ import app.pi.models.ProviderForm
 import app.pi.protocol.PiResponses
 import app.pi.ui.PiTopBar
 import app.pi.ui.PiTopBarIcon
+import app.pi.ui.components.PiChip
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiEmptyState
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiIllustrationScene
+import app.pi.ui.components.PiInlineBanner
 import app.pi.ui.components.PiPrimaryButton
+import app.pi.ui.components.PiSearchField
+import app.pi.ui.components.PiSkeletonCard
 import app.pi.ui.components.PiSpinner
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
+import app.pi.ui.components.rememberPiShimmerPhase
 import app.pi.ui.settings.G_MODELS_SCREEN
 import app.pi.ui.settings.McpSegmentedTrack
-import app.pi.ui.settings.PiInfoNote
 import app.pi.ui.settings.PiInlineSegmentRow
 import app.pi.ui.settings.PiSetting
 import app.pi.ui.settings.PiSettingEditorSheet
@@ -64,6 +69,7 @@ import app.pi.ui.settings.display
 import app.pi.ui.settings.settingsPageTopInset
 import app.pi.ui.settings.textIn
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.piStagger
@@ -72,10 +78,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import app.pi.ui.components.PiSkeletonCard
-import app.pi.ui.components.rememberPiShimmerPhase
-import app.pi.ui.components.PiSearchField
-import app.pi.ui.components.PiChip
 
 /**
  * 模型、供应商与推理设置（100% 对齐 Pi 1.6.1 `ModelRuntime` 单一供应商注册表与 `SettingsManager` 语义）：
@@ -272,7 +274,12 @@ fun ModelsScreen(
         val d = data
         if (d == null) {
             if (loaded) {
-                PiInfoNote(tr("引擎没有在运行，这一页读不到模型与供应商。启动后再来。", "Engine is not running, so models and providers cannot be loaded. Start the engine and try again."))
+                PiEmptyState(
+                    illustration = PiIllustrationScene.Models,
+                    title = tr("引擎未在运行", "Engine Not Running"),
+                    body = tr("引擎启动后即可读取与配置全部模型和供应商。", "Start the engine to load and configure models and providers."),
+                    modifier = Modifier.fillMaxSize(),
+                )
             } else {
                 val shimmer = rememberPiShimmerPhase()
                 Column(
@@ -330,30 +337,31 @@ fun ModelsScreen(
         ) {
             notice?.let { n ->
                 item(key = "notice", contentType = "notice") {
-                    ModelsCard(modifier = Modifier.piStagger(index = 0, key = "notice", played = played), onClick = { notice = null }) {
-                        Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(n, style = PiTheme.text.prose, color = PiTheme.palette.warning)
-                            Text(tr("点一下关掉", "Tap to dismiss"), style = PiTheme.text.meta, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
+                    PiInlineBanner(
+                        text = n,
+                        tone = PiTheme.palette.warning,
+                        icon = PiIcons.Warning,
+                        onDismiss = { notice = null },
+                        modifier = Modifier
+                            .piStagger(index = 0, key = "notice", played = played)
+                            .padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
                 }
             }
 
             refresh?.let { r ->
                 item(key = "refresh-banner", contentType = "banner") {
-                    ModelsCard(modifier = Modifier.piStagger(index = 1, key = "refresh-banner", played = played), onClick = { refresh = null }) {
-                        Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                r.sentence(names),
-                                style = PiTheme.text.prose,
-                                color = if (r.ok) PiTheme.palette.success else PiTheme.palette.warning,
-                            )
-                            r.detail(names).forEach {
-                                Text(it, style = PiTheme.text.meta, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Text(tr("点一下关掉", "Tap to dismiss"), style = PiTheme.text.meta, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
+                    val details = r.detail(names)
+                    PiInlineBanner(
+                        title = r.sentence(names),
+                        text = details.joinToString("\n").ifEmpty { tr("模型目录已同步最新列表。", "Model catalog synced.") },
+                        tone = if (r.ok) PiTheme.palette.success else PiTheme.palette.warning,
+                        icon = if (r.ok) PiIcons.CheckCircle else PiIcons.Warning,
+                        onDismiss = { refresh = null },
+                        modifier = Modifier
+                            .piStagger(index = 1, key = "refresh-banner", played = played)
+                            .padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
                 }
             }
 
@@ -415,7 +423,7 @@ fun ModelsScreen(
                                 icon = PiIcons.Sparkles,
                                 size = 40.dp,
                                 iconSize = 20.dp,
-                                shape = RoundedCornerShape(11.dp),
+                                shape = PiShapes.control,
                                 tone = if (current != null) palette.accent else null,
                                 contentDescription = null,
                             )
@@ -536,15 +544,14 @@ fun ModelsScreen(
                                 modifier = Modifier
                                     .piInteractiveSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(8.dp),
+                                        shape = PiShapes.chip,
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                         borderColor = MaterialTheme.colorScheme.outlineVariant,
                                         pressedScale = PiMotion.pressScale,
                                         haptic = PiHaptic.Tick,
                                         onClick = { form = FormRequest(ProviderForm(api = "openai-completions"), isNew = true) },
-                                    
                                     )
-                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
@@ -624,25 +631,16 @@ fun ModelsScreen(
                         }
 
                         if (unified.visible.isEmpty()) {
-                            Column(
-                                Modifier.padding(ModelsCardPadding),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    tr("没有匹配的供应商", "No matching providers"),
-                                    style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    when (filter) {
-                                        ProviderFilter.Connected -> tr("当前还没有已连接的供应商。切回「全部」选择任意供应商登录或填入 API Key。", "No providers connected yet. Switch to \"All\" to sign in or paste an API key.")
-                                        ProviderFilter.Custom -> tr("还没有自定义供应商。点下方「添加自定义供应商」或「导入 models.json」。", "No custom providers yet. Add one or import models.json below.")
-                                        else -> tr("换个关键词，或在下方添加 OpenAI / Anthropic 兼容端点。", "Try another keyword, or add an OpenAI/Anthropic-compatible endpoint below.")
-                                    },
-                                    style = PiTheme.text.meta,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            PiEmptyState(
+                                illustration = PiIllustrationScene.Search,
+                                title = tr("没有匹配的供应商", "No matching providers"),
+                                body = when (filter) {
+                                    ProviderFilter.Connected -> tr("当前还没有已连接的供应商。切回「全部」选择任意供应商登录或填入 API Key。", "No providers connected yet. Switch to \"All\" to sign in or paste an API key.")
+                                    ProviderFilter.Custom -> tr("还没有自定义供应商。点下方「添加自定义供应商」或「导入 models.json」。", "No custom providers yet. Add one or import models.json below.")
+                                    else -> tr("换个关键词，或在下方添加 OpenAI / Anthropic 兼容端点。", "Try another keyword, or add an OpenAI/Anthropic-compatible endpoint below.")
+                                },
+                                modifier = Modifier.padding(vertical = 20.dp),
+                            )
                         } else {
                             unified.visible.forEachIndexed { index, p ->
                                 if (index > 0) ModelsDivider(startIndent = 64.dp)

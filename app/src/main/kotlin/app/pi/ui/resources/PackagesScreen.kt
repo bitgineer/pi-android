@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,23 +42,27 @@ import app.pi.packages.PiResourceCatalog
 import app.pi.ui.PiSeg
 import app.pi.ui.PiTopBar
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiEmptyState
 import app.pi.ui.components.PiIconSquareButton
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiIllustrationScene
+import app.pi.ui.components.PiInlineBanner
 import app.pi.ui.components.PiPrimaryButton
 import app.pi.ui.components.PiSecondaryButton
 import app.pi.ui.components.PiSheet
 import app.pi.ui.components.PiSpinner
+import app.pi.ui.components.PiStatusBadge
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piSurface
 import app.pi.ui.models.ModelsCard
 import app.pi.ui.models.ModelsCardPadding
 import app.pi.ui.models.ModelsDivider
 import app.pi.ui.models.ModelsSectionLabel
-import app.pi.ui.models.TagPill
 import app.pi.ui.settings.PiEditorField
 import app.pi.ui.settings.PiSettingsDialog
 import app.pi.ui.settings.PiSettingsMetrics
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import kotlinx.coroutines.CancellationException
@@ -310,7 +313,7 @@ internal fun PackagesScreen(
                             .padding(horizontal = PiSettingsMetrics.pageHorizontal)
                             .piSurface(
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = PiShapes.card,
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 borderColor = borderTone,
                             ),
@@ -385,7 +388,7 @@ internal fun PackagesScreen(
                                         .fillMaxWidth()
                                         .piSurface(
                                             depth = PiDepth.Flat,
-                                            shape = RoundedCornerShape(9.dp),
+                                            shape = PiShapes.cardInner,
                                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                             borderColor = MaterialTheme.colorScheme.outlineVariant,
                                         ),
@@ -415,66 +418,28 @@ internal fun PackagesScreen(
             val failures = model.snapshot?.failures.orEmpty()
             if (failures.isNotEmpty()) {
                 item(key = "pkg-failures", contentType = "failures") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = PiSettingsMetrics.pageHorizontal)
-                            .piSurface(
-                                depth = PiDepth.Flat,
-                                shape = RoundedCornerShape(14.dp),
-                                containerColor = palette.error.copy(alpha = 0.08f),
-                                borderColor = palette.error,
-                            ),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(ModelsCardPadding),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                tr("以下扩展包未能安装", "Failed to install packages"),
-                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
-                                color = palette.error,
-                            )
-                            failures.forEach { msg ->
-                                Text(msg, style = PiTheme.text.monoSmall, color = palette.error)
-                            }
-                        }
-                    }
+                    PiInlineBanner(
+                        title = tr("以下扩展包未能安装", "Failed to install packages"),
+                        text = failures.joinToString("\n"),
+                        tone = palette.error,
+                        icon = PiIcons.Warning,
+                        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
                 }
             }
 
             // ---- 4. 空状态 ----
             if (packages != null && list.isEmpty()) {
                 item(key = "empty", contentType = "empty") {
-                    ModelsCard {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                PiIcons.Package,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                modifier = Modifier.size(30.dp),
-                            )
-                            Text(
-                                tr("还没有安装任何扩展包", "No packages installed yet"),
-                                style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                tr(
-                                    "扩展包可把扩展、技能、提示模板与主题打包安装，支持 npm、git 与本地路径。",
-                                    "Packages bundle extensions, skills, prompts, and themes from npm, git, or local paths.",
-                                ),
-                                style = PiTheme.text.meta,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                    PiEmptyState(
+                        illustration = PiIllustrationScene.Extensions,
+                        title = tr("还没有安装任何扩展包", "No packages installed yet"),
+                        body = tr(
+                            "扩展包可把扩展、技能、提示模板与主题打包安装，支持 npm、git 与本地路径。",
+                            "Packages bundle extensions, skills, prompts, and themes from npm, git, or local paths.",
+                        ),
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
                 }
             }
 
@@ -580,7 +545,7 @@ internal fun PackagesScreen(
                                         }
                                     }
                                     badgeSpec?.let { (label, tone) ->
-                                        TagPill(text = label, tone = tone)
+                                        PiStatusBadge(label = label, tone = tone, dot = update != null)
                                     }
                                 }
 
@@ -755,13 +720,13 @@ private fun InstallPackageSheet(
                             .fillMaxWidth()
                             .piSurface(
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = PiShapes.cardInner,
                                 containerColor = if (v.warning != null) palette.warning.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceContainerHigh,
                                 borderColor = if (v.warning != null) palette.warning else MaterialTheme.colorScheme.outlineVariant,
                             ),
                     ) {
                         Column(
-                            modifier = Modifier.padding(10.dp),
+                            modifier = Modifier.padding(11.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Row(
@@ -775,7 +740,7 @@ private fun InstallPackageSheet(
                                     modifier = Modifier.weight(1f),
                                 )
                                 if (v.pinned) {
-                                    TagPill(tr("固定版本", "Pinned"), tone = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    PiStatusBadge(label = tr("固定版本", "Pinned"), tone = palette.muted)
                                 }
                             }
                             v.warning?.let {

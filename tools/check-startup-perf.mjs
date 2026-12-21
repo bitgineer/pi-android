@@ -411,11 +411,87 @@ for (const ep of requiredBrowserEndpoints) {
   );
 }
 
+// 14: Design System 3.0 unification invariants (single radius ladder, canonical badges/banners/hairlines, zero fragmented shells)
+const piThemeKt = readFileSync(join(repo, "core/designsystem/src/main/kotlin/app/pi/ui/theme/PiTheme.kt"), "utf8");
+const piBadgePath = join(repo, "core/designsystem/src/main/kotlin/app/pi/ui/components/PiBadge.kt");
+check(
+  "Design System 3.0 core tokens (PiRadius + PiBadge canonical primitives) present",
+  piThemeKt.includes("object PiRadius") &&
+    existsSync(piBadgePath) &&
+    (() => {
+      const badgeSrc = readFileSync(piBadgePath, "utf8");
+      return (
+        badgeSrc.includes("fun PiMetaLine(") &&
+        badgeSrc.includes("fun PiStatusBadge(") &&
+        badgeSrc.includes("fun PiHairline(") &&
+        badgeSrc.includes("fun PiInlineBanner(")
+      );
+    })(),
+  "PiTheme.kt must define PiRadius and PiBadge.kt must export PiMetaLine, PiStatusBadge, PiHairline, and PiInlineBanner",
+);
+
+for (const dsFile of [
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiCardGroup.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiControls.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiDialog.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiSheetChrome.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiChip.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiSegmentedControl.kt",
+  "core/designsystem/src/main/kotlin/app/pi/ui/components/PiTextField.kt",
+]) {
+  const dsSrc = readFileSync(join(repo, dsFile), "utf8");
+  check(
+    `Design system primitive binds to PiRadius/PiShapes: ${dsFile}`,
+    dsSrc.includes("PiRadius.") || dsSrc.includes("PiShapes."),
+    `${dsFile} must derive its corner geometry from PiRadius or PiShapes`,
+  );
+}
+
+const settingsStyleKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/settings/PiSettingsStyle.kt"), "utf8");
+const modelsKitKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/models/ModelsKit.kt"), "utf8");
+const runtimeEngineKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/settings/RuntimeEngineScreen.kt"), "utf8");
+const settingsHomeKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/settings/SettingsHome.kt"), "utf8");
+const browserOverlayKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/browser/AgentBrowserOverlay.kt"), "utf8");
+const appearanceKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/settings/AppearanceScreen.kt"), "utf8");
+
+check(
+  "PiSettingsStyle & ModelsKit delegate badges/meta/dividers to canonical PiStatusBadge/PiMetaLine/PiHairline",
+  settingsStyleKt.includes("PiStatusBadge(") &&
+    settingsStyleKt.includes("PiRadius.") &&
+    modelsKitKt.includes("PiStatusBadge(") &&
+    modelsKitKt.includes("PiMetaLine(") &&
+    modelsKitKt.includes("PiHairline("),
+  "PiSettingsStyle.kt and ModelsKit.kt must delegate to PiStatusBadge, PiMetaLine, PiHairline, and PiRadius",
+);
+
+check(
+  "RuntimeEngineScreen uses segmented PiCardGroup + canonical PiPrimaryButton/PiInlineBanner (zero hand-rolled ActionButton)",
+  runtimeEngineKt.includes("PiCardGroup(") &&
+    runtimeEngineKt.includes("PiPrimaryButton(") &&
+    runtimeEngineKt.includes("PiInlineBanner(") &&
+    !runtimeEngineKt.includes("fun ActionButton("),
+  "RuntimeEngineScreen.kt must use PiCardGroup, PiPrimaryButton, PiInlineBanner, and have no private ActionButton",
+);
+
+for (const [label, src] of [
+  ["RuntimeEngineScreen.kt", runtimeEngineKt],
+  ["SettingsHome.kt", settingsHomeKt],
+  ["AgentBrowserOverlay.kt", browserOverlayKt],
+  ["AppearanceScreen.kt", appearanceKt],
+]) {
+  check(
+    `Zero raw HorizontalDivider(...) in ${label} (use PiHairline)`,
+    !src.includes("HorizontalDivider("),
+    `${label} must use PiHairline() instead of raw Material3 HorizontalDivider(...)`,
+  );
+}
+
 if (failures.length > 0) {
   console.error("startup-perf check FAILED:");
   for (const f of failures) console.error("  - " + f);
   process.exit(1);
 }
-console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival, browser-parity & 2027 Android invariants verified)");
+console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival, browser-parity & Design System 3.0 invariants verified)");
+
 
 

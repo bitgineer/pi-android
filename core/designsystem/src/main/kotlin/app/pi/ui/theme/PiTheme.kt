@@ -223,51 +223,87 @@ object PiSpacing {
 }
 
 /**
- * The corner scale of §2.3 (`docs/pi-android-ui-spec.md:122-133`) plus the four
- * component radii that section's sibling tables add (§7.1 buttons and text
- * fields, §7.2 snackbar, §7.3 thumbnail).
+ * Design System 3.0 single-source-of-truth corner radius scale.
  *
- * Every entry names the row it comes from. A component that needs a radius not
- * listed here should add it here rather than inline the number.
+ * Every surface, control, sheet, dialog, and segmented card group derives its
+ * geometry from these tokens so nested corners follow `r_inner = r_outer - padding`:
+ *  - Cards / Segmented groups: `20.dp` outer, `6.dp` inner seam (`12.dp` pressed)
+ *  - Controls / Buttons / Icon tiles / Segmented track: `12.dp` (inner thumb `9.dp`)
+ *  - Input & search fields: `14.dp`
+ *  - Sheets & Dialogs: `24.dp`
+ */
+@Immutable
+object PiRadius {
+    val card = 20.dp
+    val cardGroupInner = 6.dp
+    val cardGroupPressedInner = 12.dp
+    val cardInner = 12.dp
+    val control = 12.dp
+    val controlInner = 9.dp
+    val field = 14.dp
+    val chip = 10.dp
+    val tag = 7.dp
+    val snackbar = 14.dp
+    val fab = 16.dp
+    val dialog = 24.dp
+    val sheetTop = 24.dp
+    val input = 24.dp
+    val inputMultiline = 18.dp
+}
+
+/**
+ * Canonical rounded shapes derived strictly from [PiRadius].
+ * Never inline arbitrary `RoundedCornerShape(N.dp)` literals in feature screens.
  */
 @Immutable
 object PiShapes {
-    /** §2.3 card row (`:126`): tool card, compaction card, extension message. */
-    val card = RoundedCornerShape(16.dp)
+    /** Unified card & single-tile container: `20.dp` (matches `PiCardGroup`). */
+    val card = RoundedCornerShape(PiRadius.card)
 
-    /** §2.3 embedded-block row (`:127`) and thumbnail row (`:133`). */
-    val cardInner = RoundedCornerShape(12.dp)
+    /** Inner seam radius for segmented card group rows (`6.dp`). */
+    val cardGroupInner = RoundedCornerShape(PiRadius.cardGroupInner)
 
-    /** §2.3 input row (`:128`): the capsule form. */
-    val input = RoundedCornerShape(24.dp)
+    /** Embedded block / thumbnail / banner inside a card (`12.dp`). */
+    val cardInner = RoundedCornerShape(PiRadius.cardInner)
 
-    /** §2.3 input row (`:128`): the multiline form. */
-    val inputMultiline = RoundedCornerShape(16.dp)
+    /** Buttons, icon tiles, segmented track (`12.dp`). */
+    val control = RoundedCornerShape(PiRadius.control)
 
-    /** §2.3 FAB row (`:130`). */
-    val fab = RoundedCornerShape(16.dp)
+    /** Inner thumb inside a [control] track (`9.dp` = `12.dp - 3.dp` padding). */
+    val controlInner = RoundedCornerShape(PiRadius.controlInner)
 
-    /** §2.3 Modal Sheet row (`:131`): top corners only. */
-    val sheet = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    /** Capsule input (`24.dp`). */
+    val input = RoundedCornerShape(PiRadius.input)
 
-    /** §2.3 Dialog row (`:132`). */
-    val dialog = RoundedCornerShape(28.dp)
+    /** Multiline input (`18.dp`). */
+    val inputMultiline = RoundedCornerShape(PiRadius.inputMultiline)
 
-    /** §2.3 Chip/badge row (`:129`): fully round. */
-    val chip = RoundedCornerShape(percent = 50)
+    /** Floating action button (`16.dp`). */
+    val fab = RoundedCornerShape(PiRadius.fab)
+
+    /** Bottom sheet shell: top corners `24.dp`. */
+    val sheet = RoundedCornerShape(topStart = PiRadius.sheetTop, topEnd = PiRadius.sheetTop)
+
+    /** Modal dialog shell: `24.dp` (harmonized with [sheet]). */
+    val dialog = RoundedCornerShape(PiRadius.dialog)
+
+    /** Interactive tactile filter chip (`10.dp`). */
+    val chip = RoundedCornerShape(PiRadius.chip)
+
+    /** Circular pill badge (reserved strictly for live status pills). */
     val badge = RoundedCornerShape(percent = 50)
 
-    /** §7.1 主按钮/次按钮/SegmentedButton: fully round. */
-    val button = RoundedCornerShape(percent = 50)
+    /** Primary & secondary buttons (`12.dp`, unified with [control]). */
+    val button = control
 
-    /** §7.1 文本框: filled field, 16dp. */
-    val field = RoundedCornerShape(16.dp)
+    /** Filled text / search field (`14.dp`). */
+    val field = RoundedCornerShape(PiRadius.field)
 
-    /** §7.2 Snackbar (`:753`): 12dp. */
-    val snackbar = RoundedCornerShape(12.dp)
+    /** Floating toast / snackbar (`14.dp`). */
+    val snackbar = RoundedCornerShape(PiRadius.snackbar)
 
-    /** 行内小标签（「已命名」「来自 X」）：设计稿 §6 的 6dp。 */
-    val tag = RoundedCornerShape(6.dp)
+    /** Quiet inline semantic tag (`7.dp`). */
+    val tag = RoundedCornerShape(PiRadius.tag)
 }
 
 /**
@@ -772,11 +808,11 @@ private fun piTypography(
 }
 
 private fun piShapes(): Shapes = Shapes(
-    extraSmall = RoundedCornerShape(4.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = PiShapes.card,
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(28.dp),
+    extraSmall = PiShapes.tag,
+    small = PiShapes.chip,
+    medium = PiShapes.cardInner,
+    large = PiShapes.card,
+    extraLarge = PiShapes.dialog,
 )
 
 @Composable

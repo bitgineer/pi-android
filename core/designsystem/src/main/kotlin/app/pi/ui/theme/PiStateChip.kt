@@ -1,23 +1,10 @@
 package app.pi.ui.theme
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
 
 /**
  * 状态的三重编码：**字 + 符号 + 颜色**。
@@ -166,36 +153,12 @@ fun StateChip(
 ) {
     val palette = PiTheme.palette
     val color = stateToneColor(tone, palette)
-    Row(
-        modifier = modifier
-            .background(color.copy(alpha = 0.11f), CircleShape)
-            .border(0.5.dp, color.copy(alpha = 0.24f), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 2.dp)
-            .semantics { this.contentDescription = contentDescription ?: label },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (dot) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .background(color, CircleShape),
-            )
-            Spacer(Modifier.width(5.dp))
-        }
-        if (glyph != null) {
-            Text(
-                text = glyph,
-                style = PiTheme.text.monoSmall,
-                color = color,
-                maxLines = 1,
-            )
-            Spacer(Modifier.width(4.dp))
-        }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.text,
-            maxLines = 1,
-        )
-    }
+    app.pi.ui.components.PiStatusBadge(
+        label = label,
+        tone = color,
+        modifier = modifier.semantics { this.contentDescription = contentDescription ?: label },
+        dot = dot,
+        glyph = glyph,
+        pill = true,
+    )
 }

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +59,7 @@ import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.theme.PiImportedTheme
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiPalette
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.PiThemeAccent
@@ -260,7 +260,7 @@ internal fun PiThemeStudioSheet(
                                 modifier = Modifier
                                     .piInteractiveSurface(
                                         depth = if (picked) PiDepth.Raised else PiDepth.Flat,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.chip,
                                         containerColor = if (picked) PiTheme.palette.selectedBg else MaterialTheme.colorScheme.surfaceContainer,
                                         borderColor = if (picked) PiTheme.palette.accent else MaterialTheme.colorScheme.outlineVariant,
                                         borderWidth = if (picked) 1.5.dp else PiSpacing.hairlineThin,
@@ -276,9 +276,9 @@ internal fun PiThemeStudioSheet(
                                 Row(
                                     modifier = Modifier
                                         .height(18.dp)
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(PiShapes.tag)
                                         .background(pCanvas.pageBg)
-                                        .border(0.75.dp, pCanvas.borderMuted, RoundedCornerShape(6.dp))
+                                        .border(0.75.dp, pCanvas.borderMuted, PiShapes.tag)
                                         .padding(horizontal = 3.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(2.5.dp),
@@ -329,7 +329,7 @@ internal fun PiThemeStudioSheet(
                                     .width(74.dp)
                                     .piInteractiveSurface(
                                         depth = if (active) PiDepth.Raised else PiDepth.Flat,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.chip,
                                         containerColor = if (active) PiTheme.palette.selectedBg else MaterialTheme.colorScheme.surfaceContainer,
                                         borderColor = if (active) PiTheme.palette.accent else MaterialTheme.colorScheme.outlineVariant,
                                         borderWidth = if (active) 1.5.dp else PiSpacing.hairlineThin,
@@ -489,7 +489,7 @@ internal fun PiThemeStudioSheet(
                                     .weight(1f)
                                     .piInteractiveSurface(
                                         depth = if (active) PiDepth.Raised else PiDepth.Flat,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.chip,
                                         containerColor = if (active) PiTheme.palette.selectedBg else MaterialTheme.colorScheme.surfaceContainer,
                                         borderColor = if (active) PiTheme.palette.accent else MaterialTheme.colorScheme.outlineVariant,
                                         borderWidth = if (active) 1.5.dp else PiSpacing.hairlineThin,
@@ -544,7 +544,7 @@ internal fun PiThemeStudioSheet(
                             .fillMaxWidth()
                             .piInteractiveSurface(
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = PiShapes.cardInner,
                                 containerColor = PiSheetChromeMetrics.sheetCardBg,
                                 borderColor = MaterialTheme.colorScheme.outlineVariant,
                                 pressedScale = PiMotion.pressScaleSubtle,
@@ -689,9 +689,9 @@ private fun StudioPreviewCard(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(PiShapes.cardInner)
             .background(previewScheme.background)
-            .border(PiSpacing.hairlineThin, previewScheme.outlineVariant, RoundedCornerShape(12.dp))
+            .border(PiSpacing.hairlineThin, previewScheme.outlineVariant, PiShapes.cardInner)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -725,7 +725,7 @@ private fun StudioPreviewCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(PiShapes.tag)
                             .background(previewScheme.primary)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
@@ -756,7 +756,7 @@ private fun StudioPreviewCard(
             Box(
                 modifier = Modifier
                     .align(Alignment.End)
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(PiShapes.controlInner)
                     .background(palette.userMessageBg)
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
@@ -771,9 +771,9 @@ private fun StudioPreviewCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(PiShapes.tag)
                     .background(palette.toolSuccessBg)
-                    .border(PiSpacing.hairlineThin, previewScheme.outlineVariant, RoundedCornerShape(8.dp))
+                    .border(PiSpacing.hairlineThin, previewScheme.outlineVariant, PiShapes.tag)
                     .padding(horizontal = 9.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -793,9 +793,9 @@ private fun StudioPreviewCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(PiShapes.tag)
                     .background(previewScheme.surfaceContainerLow)
-                    .border(PiSpacing.hairlineThin, palette.mdCodeBlockBorder, RoundedCornerShape(8.dp))
+                    .border(PiSpacing.hairlineThin, palette.mdCodeBlockBorder, PiShapes.tag)
                     .padding(horizontal = 9.dp, vertical = 6.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

@@ -63,7 +63,6 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -119,6 +118,7 @@ import app.pi.bridge.HeadlessBrowserEngine
 import app.pi.bridge.extractBrowserDisplayHost
 import app.pi.i18n.tr
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiType
@@ -127,6 +127,7 @@ import app.pi.ui.components.piClickable
 import app.pi.ui.components.piFloatingCapsuleShadow
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import kotlin.math.roundToInt
@@ -665,7 +666,7 @@ private fun FloatingBrowserWindow(
             else -> palette.success
         }
 
-        val cardShape = RoundedCornerShape(18.dp)
+        val cardShape = PiShapes.card
         val borderColor = when {
             pendingReq != null -> palette.warning.copy(alpha = if (isDark) 0.65f else 0.52f)
             uiState.agentActionLabel != null -> palette.accent.copy(alpha = if (isDark) 0.58f else 0.45f)
@@ -738,7 +739,7 @@ private fun FloatingBrowserWindow(
                             modifier = Modifier
                                 .width(32.dp)
                                 .height(3.5.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(CircleShape)
                                 .background(palette.dim.copy(alpha = 0.38f)),
                         )
                     }
@@ -763,7 +764,7 @@ private fun FloatingBrowserWindow(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(28.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(PiShapes.field)
                                 .background(
                                     if (urlFocused) MaterialTheme.colorScheme.surfaceContainerHighest
                                     else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.8f),
@@ -772,7 +773,7 @@ private fun FloatingBrowserWindow(
                                     width = if (urlFocused) 1.dp else PiSpacing.hairlineThin,
                                     color = if (urlFocused) palette.accent.copy(alpha = 0.7f)
                                     else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = PiShapes.field,
                                 )
                                 .padding(horizontal = 9.dp),
                             contentAlignment = Alignment.CenterStart,
@@ -803,7 +804,7 @@ private fun FloatingBrowserWindow(
                             val paused = uiState.userTakeover
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(PiShapes.tag)
                                     .background(
                                         (if (paused) palette.warning else palette.accent)
                                             .copy(alpha = if (isDark) 0.22f else 0.13f),
@@ -842,7 +843,7 @@ private fun FloatingBrowserWindow(
                     // Thin load progress bar.
                     val animatedProgress by animateFloatAsState(
                         targetValue = if (activeTab?.loading == true) (activeTab.progress / 100f).coerceIn(0.08f, 1f) else 0f,
-                        animationSpec = tween(durationMillis = 180),
+                        animationSpec = PiMotion.tweenQuick(),
                         label = "browser-float-progress",
                     )
                     Box(modifier = Modifier.fillMaxWidth().height(1.5.dp)) {
@@ -854,10 +855,7 @@ private fun FloatingBrowserWindow(
                                     .background(palette.accent),
                             )
                         } else {
-                            HorizontalDivider(
-                                thickness = PiSpacing.hairlineThin,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                            )
+                            PiHairline()
                         }
                     }
                 }
@@ -1021,10 +1019,7 @@ private fun FloatingBrowserWindow(
                 }
 
                 // -------------------------------- Compact Floating Footer + Resize Grip ----
-                HorizontalDivider(
-                    thickness = PiSpacing.hairlineThin,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                )
+                PiHairline()
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1044,7 +1039,7 @@ private fun FloatingBrowserWindow(
                                     .height(34.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.button,
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         role = Role.Button,
                                         pressedScale = PiMotion.pressScale,
@@ -1065,7 +1060,7 @@ private fun FloatingBrowserWindow(
                                     .height(34.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Card,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.button,
                                         containerColor = palette.accent,
                                         borderColor = Color.Transparent,
                                         role = Role.Button,
@@ -1126,7 +1121,7 @@ private fun FloatingBrowserWindow(
                             Box(
                                 modifier = Modifier
                                     .height(26.dp)
-                                    .clip(RoundedCornerShape(7.dp))
+                                    .clip(PiShapes.tag)
                                     .background(
                                         if (activeTab != null && isDesktop) palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f)
                                         else Color.Transparent,
@@ -1160,11 +1155,11 @@ private fun FloatingBrowserWindow(
                                 Box(
                                     modifier = Modifier
                                         .size(22.dp)
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(PiShapes.tag)
                                         .border(
                                             width = 1.4.dp,
                                             color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.72f),
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = PiShapes.tag,
                                         )
                                         .piClickable(
                                             pressedScale = PiMotion.pressScaleStrong,
@@ -1294,7 +1289,7 @@ private fun FullScreenBrowserOverlay(
                     ) {
                         val isHttps = activeTab?.url?.startsWith("https://", ignoreCase = true) == true
                         val displayHost = remember(activeTab?.url) { extractBrowserDisplayHost(activeTab?.url) }
-                        val barShape = RoundedCornerShape(21.dp)
+                        val barShape = CircleShape
                         val barBorderColor = if (urlFocused) {
                             palette.accent.copy(alpha = 0.72f)
                         } else {
@@ -1427,7 +1422,7 @@ private fun FullScreenBrowserOverlay(
                     // Thin progress bar / hairline divider.
                     val animatedProgress by animateFloatAsState(
                         targetValue = if (activeTab?.loading == true) (activeTab.progress / 100f).coerceIn(0.08f, 1f) else 0f,
-                        animationSpec = tween(durationMillis = 180),
+                        animationSpec = PiMotion.tweenQuick(),
                         label = "browser-load-progress",
                     )
                     Box(modifier = Modifier.fillMaxWidth().height(2.dp)) {
@@ -1439,10 +1434,7 @@ private fun FullScreenBrowserOverlay(
                                     .background(palette.accent),
                             )
                         } else {
-                            HorizontalDivider(
-                                thickness = PiSpacing.hairlineThin,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                            )
+                            PiHairline()
                         }
                     }
                 }
@@ -1510,10 +1502,7 @@ private fun FullScreenBrowserOverlay(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
-                    HorizontalDivider(
-                        thickness = PiSpacing.hairlineThin,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    )
+                    PiHairline()
                     if (pendingReq != null) {
                         Row(
                             modifier = Modifier
@@ -1528,7 +1517,7 @@ private fun FullScreenBrowserOverlay(
                                     .height(42.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(13.dp),
+                                        shape = PiShapes.button,
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         role = Role.Button,
                                         pressedScale = PiMotion.pressScale,
@@ -1549,7 +1538,7 @@ private fun FullScreenBrowserOverlay(
                                     .height(42.dp)
                                     .piInteractiveSurface(
                                         depth = PiDepth.Card,
-                                        shape = RoundedCornerShape(13.dp),
+                                        shape = PiShapes.button,
                                         containerColor = palette.accent,
                                         borderColor = Color.Transparent,
                                         role = Role.Button,
@@ -1622,7 +1611,7 @@ private fun FullScreenBrowserOverlay(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(PiShapes.tag)
                                         .background(
                                             if (isDesktop) palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f)
                                             else Color.Transparent,
@@ -1658,11 +1647,11 @@ private fun FullScreenBrowserOverlay(
                                 Box(
                                     modifier = Modifier
                                         .size(22.dp)
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(PiShapes.tag)
                                         .border(
                                             width = 1.5.dp,
                                             color = if (tabStripExpanded) palette.accent else palette.text.copy(alpha = 0.72f),
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = PiShapes.tag,
                                         ),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1683,12 +1672,12 @@ private fun FullScreenBrowserOverlay(
                                 Row(
                                     modifier = Modifier
                                         .height(34.dp)
-                                        .clip(RoundedCornerShape(999.dp))
+                                        .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                         .border(
                                             width = PiSpacing.hairlineThin,
                                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.45f else 0.7f),
-                                            shape = RoundedCornerShape(999.dp),
+                                            shape = CircleShape,
                                         )
                                         .padding(horizontal = 11.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1829,7 +1818,7 @@ private fun BrowserTabStrip(
             val selected = !blankTabActive && tab.id == activeTabId
             val host = extractBrowserDisplayHost(tab.url)
             val label = tab.title.takeIf { it.isNotBlank() }?.take(18) ?: host.ifEmpty { tr("新标签页", "New Tab") }
-            val shape = RoundedCornerShape(10.dp)
+            val shape = PiShapes.chip
             Row(
                 modifier = Modifier
                     .height(30.dp)
@@ -1884,7 +1873,7 @@ private fun BrowserTabStrip(
             Box(
                 modifier = Modifier
                     .size(30.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(PiShapes.chip)
                     .background(
                         if (blankTabActive) palette.accent.copy(alpha = 0.14f)
                         else MaterialTheme.colorScheme.surfaceContainer,
@@ -1997,7 +1986,7 @@ private fun BrowserStatusStrip(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(PiShapes.tag)
                         .background(palette.warning.copy(alpha = if (isDark) 0.22f else 0.14f))
                         .piClickable(
                             pressedScale = PiMotion.pressScale,
@@ -2039,7 +2028,7 @@ private fun BrowserStatusStrip(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(PiShapes.tag)
                         .background(palette.accent.copy(alpha = if (isDark) 0.22f else 0.12f))
                         .piClickable(
                             pressedScale = PiMotion.pressScale,
@@ -2124,7 +2113,7 @@ private fun BrowserDownloadBanner(
         if (isDone && (notice.contentUri != null || notice.hostPath != null)) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(PiShapes.tag)
                     .background(accent.copy(alpha = if (isDark) 0.22f else 0.14f))
                     .piClickable(
                         pressedScale = PiMotion.pressScale,
@@ -2221,12 +2210,12 @@ private fun BrowserStartSurface(
             Box(
                 modifier = Modifier
                     .size(52.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(PiShapes.fab)
                     .background(palette.accent.copy(alpha = if (isDark) 0.18f else 0.10f))
                     .border(
                         width = PiSpacing.hairlineThin,
                         color = palette.accent.copy(alpha = if (isDark) 0.34f else 0.24f),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = PiShapes.fab,
                     ),
                 contentAlignment = Alignment.Center,
             ) {
@@ -2256,16 +2245,17 @@ private fun BrowserStartSurface(
         )
         Spacer(Modifier.height(if (compact) 14.dp else 22.dp))
 
+        val searchShape = if (compact) PiShapes.control else PiShapes.field
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(if (compact) 38.dp else 46.dp)
-                .clip(RoundedCornerShape(if (compact) 12.dp else 14.dp))
+                .clip(searchShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .border(
                     width = PiSpacing.hairlineThin,
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.5f else 0.72f),
-                    shape = RoundedCornerShape(if (compact) 12.dp else 14.dp),
+                    shape = searchShape,
                 )
                 .piClickable(
                     pressedScale = PiMotion.pressScaleSubtle,
@@ -2301,12 +2291,12 @@ private fun BrowserStartSurface(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(PiShapes.cardInner)
                         .background(MaterialTheme.colorScheme.surfaceContainerLow)
                         .border(
                             width = PiSpacing.hairlineThin,
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.42f else 0.6f),
-                            shape = RoundedCornerShape(12.dp),
+                            shape = PiShapes.cardInner,
                         )
                         .piClickable(
                             pressedScale = PiMotion.pressScale,
@@ -2320,7 +2310,7 @@ private fun BrowserStartSurface(
                     Box(
                         modifier = Modifier
                             .size(if (compact) 28.dp else 34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(PiShapes.tag)
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -2442,7 +2432,7 @@ private fun BrowserDockSlot(
     Box(
         modifier = modifier
             .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(PiShapes.control)
             .then(
                 if (enabled) {
                     Modifier.piClickable(

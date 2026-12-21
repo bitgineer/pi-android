@@ -402,7 +402,7 @@ fun PiIconTile(
     iconSize: Dp = 17.dp,
     tone: Color? = null,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    shape: Shape = RoundedCornerShape(10.dp),
+    shape: Shape = PiShapes.control,
     depth: PiDepth = PiDepth.Flat,
     contentDescription: String? = null,
 ) {

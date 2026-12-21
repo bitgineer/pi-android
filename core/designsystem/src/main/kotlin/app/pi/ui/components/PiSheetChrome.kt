@@ -16,6 +16,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.pi.ui.theme.PiRadius
+import app.pi.ui.theme.PiShapes
 
 /**
  * 底部弹层「看起来是同一个东西」的那一层：视觉常量、把手、视觉壳。
@@ -26,16 +28,11 @@ import androidx.compose.ui.unit.dp
  */
 object PiSheetChromeMetrics {
 
-    /**
-     * 顶部圆角 24（只圆上面两个角）：弹层是独立一档，不跟卡片/输入的 8/10 走。
-     */
-    val topRadius: Dp = 24.dp
+    /** 顶部圆角 24（与 [PiRadius.sheetTop] / [PiRadius.dialog] 统一）。 */
+    val topRadius: Dp = PiRadius.sheetTop
 
     /** 面板形状：两个上角圆、两个下角贴屏底不圆。 */
-    val shape: RoundedCornerShape = RoundedCornerShape(
-        topStart = topRadius,
-        topEnd = topRadius,
-    )
+    val shape: RoundedCornerShape = PiShapes.sheet
 
     /** 轻盈把手 `32×3.5` 胶囊条（克制低对比，不再像一根突兀黑条）。 */
     val handleWidth: Dp = 36.dp

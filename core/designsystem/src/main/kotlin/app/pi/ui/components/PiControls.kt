@@ -74,19 +74,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.contrastOn
 import kotlin.math.roundToInt
 
 /**
- * Canonical Studio UI primitives — flat tonal geometry, 10dp buttons, 0.5dp hairlines,
- * theme-contrast ink, and haptic feedback. Replaces all stock Material 3 buttons & sliders.
+ * Design System 3.0 tactile Studio UI primitives — 12dp nested-curve geometry (`PiShapes.button`),
+ * 44dp comfortable thumb targets, 0.5dp ceramic hairlines, contrast-checked ink, and spring haptics.
  */
 
-private val STUDIO_BUTTON_SHAPE = RoundedCornerShape(10.dp)
-private val STUDIO_BUTTON_HEIGHT = 40.dp
-private val STUDIO_BUTTON_HEIGHT_COMPACT = 34.dp
+private val STUDIO_BUTTON_SHAPE = PiShapes.button
+private val STUDIO_BUTTON_HEIGHT = 44.dp
+private val STUDIO_BUTTON_HEIGHT_COMPACT = 36.dp
 
 /**
  * Tactile spring press scale read strictly inside `graphicsLayer` (zero child recomposition,
@@ -142,7 +143,7 @@ fun PiPrimaryButton(
                 // colour: a grey shadow under an accent fill reads as dirt, an
                 // accent glow reads as the button emitting light.
                 shadowColor = fill,
-                borderColor = androidx.compose.ui.graphics.lerp(fill, Color.Black, 0.22f).copy(alpha = 0.45f),
+                borderColor = androidx.compose.ui.graphics.lerp(fill, Color.Black, 0.16f).copy(alpha = 0.28f),
             )
             .clickable(
                 interactionSource = interactionSource,
@@ -237,9 +238,9 @@ fun PiTextAction(
     Row(
         modifier = modifier
             .piPressScale(interactionSource, pressedScale = PiMotion.pressScale, enabled = enabled)
-            .height(36.dp)
+            .height(38.dp)
             .graphicsLayer { alpha = if (enabled) 1f else 0.42f }
-            .clip(RoundedCornerShape(8.dp))
+            .clip(PiShapes.chip)
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
@@ -276,11 +277,11 @@ fun PiIconSquareButton(
     tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     containerColor: Color = Color.Transparent,
     borderColor: Color? = null,
-    size: Dp = 36.dp,
+    size: Dp = 38.dp,
     iconSize: Dp = 18.dp,
 ) {
     val view = LocalView.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.control
     val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier

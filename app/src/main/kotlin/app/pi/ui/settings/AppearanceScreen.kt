@@ -68,8 +68,10 @@ import app.pi.i18n.PiLocale
 import app.pi.i18n.tr
 import app.pi.ui.PiTopBar
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiInlineBanner
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
@@ -358,25 +360,12 @@ fun AppearanceScreen(
                     }
 
                     if (!themeError.isNullOrBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = PiSettingsMetrics.pageHorizontal)
-                                .piSurface(
-                                    depth = PiDepth.Card,
-                                    shape = PiShapes.card,
-                                    containerColor = PiTheme.palette.toolErrorBg,
-                                ),
-                        ) {
-                            Text(
-                                text = themeError,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                style = PiTheme.text.meta,
-                                color = PiTheme.palette.error,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        PiInlineBanner(
+                            message = themeError,
+                            tone = PiTheme.palette.error,
+                            icon = PiIcons.Error,
+                            modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                        )
                     }
 
                     // Follow System Auto-Switch Card placed ABOVE the gallery so users clearly see which slot they are assigning.
@@ -430,11 +419,7 @@ fun AppearanceScreen(
                         }
 
                         if (followSystem) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = PiSettingsMetrics.dividerInset),
-                                thickness = PiSpacing.hairlineThin,
-                                color = PiTheme.palette.borderMuted.copy(alpha = 0.45f),
-                            )
+                            PiHairline(insetStart = PiSettingsMetrics.dividerInset)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -992,7 +977,7 @@ private fun UiScaleControlRow() {
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(PiShapes.chip)
                         .background(
                             if (selected) palette.accent.copy(alpha = 0.14f)
                             else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1000,7 +985,7 @@ private fun UiScaleControlRow() {
                         .border(
                             width = 1.dp,
                             color = if (selected) palette.accent.copy(alpha = 0.45f) else Color.Transparent,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = PiShapes.chip,
                         )
                         .piClickable(haptic = PiHaptic.Tick) {
                             draftPercent = preset
@@ -1072,7 +1057,7 @@ private fun StickyAppearancePreviewBar(
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = PiShapes.field,
         color = palette.pageBg,
         border = BorderStroke(PiSpacing.hairline, palette.borderMuted),
     ) {
@@ -1181,7 +1166,7 @@ private fun LiveAppearancePreviewCard(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = PiShapes.card,
         color = palette.pageBg,
         border = BorderStroke(PiSpacing.hairline, palette.borderMuted),
     ) {
@@ -1251,7 +1236,7 @@ private fun LiveAppearancePreviewCard(
                     )
                 }
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = PiShapes.field,
                     color = palette.userMessageBg,
                 ) {
                     Text(
@@ -1333,7 +1318,7 @@ private fun LiveAppearancePreviewCard(
             // Mini syntax-highlighted code snippet (demonstrates italic comment, Medium keyword, & ligatures)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.cardInner,
                 color = palette.cardBg,
                 border = BorderStroke(PiSpacing.hairlineThin, palette.mdCodeBlockBorder.copy(alpha = 0.5f)),
             ) {
@@ -1387,7 +1372,7 @@ private fun ThemeGalleryCard(
     }
 
     val p = preview?.first ?: PiTheme.palette
-    val cardShape = RoundedCornerShape(14.dp)
+    val cardShape = PiShapes.field
     val borderColor = if (selected) PiTheme.palette.accent else MaterialTheme.colorScheme.outlineVariant
     val borderWidth = if (selected) 2.dp else PiSpacing.hairline
 
@@ -1577,7 +1562,7 @@ private fun ThemeStudioHeroCard(
             .fillMaxWidth()
             .piInteractiveSurface(
                 depth = PiDepth.Raised,
-                shape = RoundedCornerShape(PiSettingsMetrics.cardRadius),
+                shape = PiShapes.card,
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
                 borderColor = MaterialTheme.colorScheme.outlineVariant,
                 pressedScale = PiMotion.pressScaleSubtle,
@@ -1601,7 +1586,7 @@ private fun ThemeStudioHeroCard(
                     Box(
                         modifier = Modifier
                             .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(PiShapes.controlInner)
                             .background(palette.accent.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1750,7 +1735,7 @@ private fun PairSlotChip(
         modifier = modifier
             .piInteractiveSurface(
                 depth = if (active) PiDepth.Raised else PiDepth.Flat,
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.chip,
                 containerColor = bg,
                 borderColor = border,
                 borderWidth = if (active) 1.5.dp else PiSpacing.hairlineThin,
@@ -1808,7 +1793,7 @@ private fun FontChoiceTile(
             .fillMaxWidth()
             .piInteractiveSurface(
                 depth = if (selected) PiDepth.Raised else PiDepth.Flat,
-                shape = RoundedCornerShape(12.dp),
+                shape = PiShapes.control,
                 containerColor = bg,
                 borderColor = border,
                 borderWidth = if (selected) 1.5.dp else PiSpacing.hairlineThin,
@@ -1912,7 +1897,7 @@ private fun InlineSegmentRow(
                 .fillMaxWidth()
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.control,
                     containerColor = trackBg,
                     borderColor = trackBorder,
                 )
@@ -1924,12 +1909,12 @@ private fun InlineSegmentRow(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(PiShapes.controlInner)
                         .background(if (active) activeBg else Color.Transparent)
                         .border(
                             width = if (active) PiSpacing.hairlineThin else 0.dp,
                             color = if (active) activeBorder else Color.Transparent,
-                            shape = RoundedCornerShape(7.dp),
+                            shape = PiShapes.controlInner,
                         )
                         .piClickable(
                             enabled = enabled,
@@ -2114,7 +2099,7 @@ private fun ThemeImportSheet(
                 val p = preview.palette
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = PiShapes.cardInner,
                     color = p.pageBg,
                     border = BorderStroke(PiSpacing.hairline, p.borderMuted),
                 ) {

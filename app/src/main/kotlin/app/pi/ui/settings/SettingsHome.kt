@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,11 +35,13 @@ import app.pi.i18n.PiLocale
 import app.pi.i18n.tr
 import app.pi.ui.PiTopBar
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiEmptyState
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiIllustrationScene
 import app.pi.ui.components.PiSectionHeader
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piInteractiveSurface
@@ -156,12 +157,14 @@ fun SettingsHome(
             if (q.isNotEmpty()) {
                 if (customHits.isEmpty() && settingHits.isEmpty()) {
                     item(key = "no-hits", contentType = "empty") {
-                        PiSettingsCard(modifier = Modifier.piStagger(index = 1, key = "no-hits", played = played)) {
-                            PiSettingsEntryRow(
-                                title = tr("没有匹配的设置", "No matching settings"),
-                                supporting = tr("换个词，或清空搜索看分组。", "Try another term, or clear search to browse groups."),
-                            )
-                        }
+                        PiEmptyState(
+                            illustration = PiIllustrationScene.Search,
+                            title = tr("没有匹配的设置", "No matching settings"),
+                            body = tr("换个词，或清空搜索看分组。", "Try another term, or clear search to browse groups."),
+                            modifier = Modifier
+                                .piStagger(index = 1, key = "no-hits", played = played)
+                                .padding(top = 24.dp),
+                        )
                     }
                 } else {
                     item(key = "hits", contentType = "hits") {
@@ -548,7 +551,7 @@ private fun HomeHeroCard(
                 size = PiSpacing.glyphBox,
                 iconSize = PiIconSize.Control.glyph,
                 tone = accent,
-                shape = PiShapes.card,
+                shape = PiShapes.control,
             )
             Column(
                 modifier = Modifier.weight(1f),
@@ -585,7 +588,7 @@ private fun HomeHeroCard(
                 status.modelLabel?.let { modelText ->
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(PiShapes.tag)
                             .background(accent.copy(alpha = if (isDark) 0.18f else 0.12f))
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -610,7 +613,7 @@ private fun HomeHeroCard(
                     Text(
                         text = thinkingText,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(PiShapes.tag)
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f))
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         style = PiType.caption.copy(fontWeight = FontWeight.Medium),

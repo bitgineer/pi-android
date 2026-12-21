@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -43,33 +42,36 @@ import app.pi.ui.PiSeg
 import app.pi.ui.PiTopBar
 import app.pi.ui.PiTopBarIcon
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiEmptyState
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiIllustrationScene
+import app.pi.ui.components.PiInlineBanner
 import app.pi.ui.components.PiSecondaryButton
 import app.pi.ui.components.PiSheet
+import app.pi.ui.components.PiSkeletonCard
+import app.pi.ui.components.PiStatusBadge
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.models.ModelsCard
 import app.pi.ui.models.ModelsCardPadding
 import app.pi.ui.models.ModelsDivider
 import app.pi.ui.models.ModelsSectionLabel
-import app.pi.ui.models.PrimaryAction
-import app.pi.ui.models.TagPill
 import app.pi.ui.settings.PiEditorField
 import app.pi.ui.settings.PiInfoNote
 import app.pi.ui.settings.PiSettingsMetrics
 import app.pi.ui.settings.PiSettingsToggleRow
 import app.pi.ui.settings.settingsPageTopInset
 import app.pi.ui.theme.PiMotion
-import app.pi.ui.theme.PiTwoPane
-import app.pi.ui.theme.piWidthClass
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
+import app.pi.ui.theme.PiTwoPane
 import app.pi.ui.theme.piStagger
+import app.pi.ui.theme.piWidthClass
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
-import app.pi.ui.components.PiSkeletonCard
 
 /**
  * 「扩展与资源」——资源管理的**唯一**入口。
@@ -118,7 +120,12 @@ internal fun ResourcesHubScreen(
     Column(Modifier.fillMaxSize().settingsPageTopInset(contentPadding).piPredictiveBackTransform(backState)) {
         if (host == null || model == null) {
             PiTopBar(title = tr("扩展与资源", "Extensions & Resources"), onBack = onBack)
-            PiInfoNote(tr("引擎还没起来。资源由引擎里的 pi 加载与管理，起来之后这里才有内容。", "Engine is not running yet. Resources are loaded and managed by pi once the engine starts."))
+            PiEmptyState(
+                illustration = PiIllustrationScene.Extensions,
+                title = tr("引擎未在运行", "Engine Not Running"),
+                body = tr("资源由引擎里的 pi 加载与管理，启动引擎后即可查看与编辑。", "Resources are loaded and managed by pi once the engine starts."),
+                modifier = Modifier.fillMaxSize(),
+            )
             return@Column
         }
         // 页内每一屏。Compact（手机竖屏）下它仍然只在下面的 `AnimatedContent` 里按原来的
@@ -191,20 +198,19 @@ internal fun ResourcesHubScreen(
                 targetState = page,
                 transitionSpec = {
                     val toChild = targetState != "hub" && (initialState == "hub" || targetState == "edit")
-                    val ease = androidx.compose.animation.core.FastOutSlowInEasing
                     if (toChild) {
-                        (androidx.compose.animation.slideInHorizontally(androidx.compose.animation.core.tween(190, easing = ease)) { it / 6 } +
-                            androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(170)))
+                        (androidx.compose.animation.slideInHorizontally(PiMotion.tweenQuick()) { it / 6 } +
+                            androidx.compose.animation.fadeIn(PiMotion.tweenQuick()))
                             .togetherWith(
-                                androidx.compose.animation.slideOutHorizontally(androidx.compose.animation.core.tween(160, easing = ease)) { -it / 12 } +
-                                    androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)),
+                                androidx.compose.animation.slideOutHorizontally(PiMotion.tweenFast()) { -it / 12 } +
+                                    androidx.compose.animation.fadeOut(PiMotion.tweenFast()),
                             )
                     } else {
-                        (androidx.compose.animation.slideInHorizontally(androidx.compose.animation.core.tween(190, easing = ease)) { -it / 12 } +
-                            androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(170)))
+                        (androidx.compose.animation.slideInHorizontally(PiMotion.tweenQuick()) { -it / 12 } +
+                            androidx.compose.animation.fadeIn(PiMotion.tweenQuick()))
                             .togetherWith(
-                                androidx.compose.animation.slideOutHorizontally(androidx.compose.animation.core.tween(160, easing = ease)) { it / 5 } +
-                                    androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120)),
+                                androidx.compose.animation.slideOutHorizontally(PiMotion.tweenFast()) { it / 5 } +
+                                    androidx.compose.animation.fadeOut(PiMotion.tweenFast()),
                             )
                     }
                 },
@@ -267,19 +273,17 @@ private fun Hub(
 
         if (model.pendingReload) {
             item(key = "pending-reload", contentType = "banner_card") {
-                ModelsCard(modifier = Modifier.piStagger(index = 1, key = "pending-reload", played = played), accent = true) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(ModelsCardPadding),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(PiSpacing.gutter),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(tr("改动还没生效", "Changes Pending Reload"), style = PiTheme.text.prose, color = PiTheme.palette.text)
-                            Text(tr("开关已写入设置；重新加载后，正在运行的会话才会读到。", "Settings saved; reload for the running session to pick them up."), style = PiTheme.text.meta, color = PiTheme.palette.muted)
-                        }
-                        PrimaryAction(if (model.reloading) tr("加载中…", "Reloading…") else tr("重新加载", "Reload"), enabled = !model.reloading, onClick = { model.reload() })
-                    }
-                }
+                PiInlineBanner(
+                    title = tr("改动还没生效", "Changes Pending Reload"),
+                    text = tr("开关已写入设置；重新加载后，正在运行的会话才会读到。", "Settings saved; reload for the running session to pick them up."),
+                    tone = PiTheme.palette.accent,
+                    icon = PiIcons.Refresh,
+                    actionLabel = if (model.reloading) tr("加载中…", "Reloading…") else tr("重新加载", "Reload"),
+                    onAction = if (!model.reloading) ({ model.reload() }) else null,
+                    modifier = Modifier
+                        .piStagger(index = 1, key = "pending-reload", played = played)
+                        .padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                )
             }
         }
 
@@ -460,7 +464,6 @@ private fun HubRow(
     badge: String?,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(10.dp)
     Row(
         Modifier
             .fillMaxWidth()
@@ -473,7 +476,7 @@ private fun HubRow(
             icon = icon,
             size = 34.dp,
             iconSize = 17.dp,
-            shape = shape,
+            shape = PiShapes.control,
             contentDescription = null,
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -494,7 +497,7 @@ private fun HubRow(
                 )
             }
         }
-        badge?.let { TagPill(it, tone = PiTheme.palette.warning) }
+        badge?.let { PiStatusBadge(label = it, tone = PiTheme.palette.warning) }
         Icon(
             PiIcons.ChevronRight,
             contentDescription = null,
@@ -543,7 +546,7 @@ private fun TrustCard(model: ResourcesModel, onSettingsSynced: () -> Unit, modif
                         color = tone,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (st.needsTrust) TagPill(tr("含 .pi 资源", "Has .pi resources"), tone = PiTheme.palette.accent)
+                    if (st.needsTrust) PiStatusBadge(label = tr("含 .pi 资源", "Has .pi resources"), tone = PiTheme.palette.accent)
                 }
                 Text(
                     text = shortPath(st.cwd),
@@ -660,14 +663,13 @@ private fun DefaultTrustPolicyList(
                     .fillMaxWidth()
                     .piInteractiveSurface(
                         depth = if (selected) PiDepth.Raised else PiDepth.Card,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.cardInner,
                         containerColor = if (selected) palette.accent.copy(alpha = 0.12f) else palette.cardBg,
                         borderColor = if (selected) palette.accent else null,
                         enabled = enabled,
                         pressedScale = PiMotion.pressScaleSubtle,
                         haptic = PiHaptic.Click,
                         onClick = { onPick(wire) },
-                    
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -686,7 +688,7 @@ private fun DefaultTrustPolicyList(
                     )
                 }
                 if (selected) {
-                    TagPill(tr("当前", "Active"), tone = palette.accent)
+                    PiStatusBadge(label = tr("当前", "Active"), tone = palette.accent, dot = true)
                 }
             }
         }

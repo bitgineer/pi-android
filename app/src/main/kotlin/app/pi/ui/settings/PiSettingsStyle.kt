@@ -36,7 +36,9 @@ import app.pi.ui.components.PiDialogAction
 import app.pi.ui.components.PiDialogActions
 import app.pi.ui.components.PiDialogBody
 import app.pi.ui.components.PiDialogTitle
+import app.pi.ui.components.PiStatusBadge
 import app.pi.ui.components.piSurface
+import app.pi.ui.theme.PiRadius
 import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
@@ -98,8 +100,8 @@ internal object PiSettingsMetrics {
     /** `06 §2`「列表分隔线左侧 inset 14px」。 */
     val dividerInset: Dp = 14.dp
 
-    /** 设置分组卡片圆角 14。 */
-    val cardRadius: Dp = 14.dp
+    /** 统一分组卡片圆角（绑定 [PiRadius.card]）。 */
+    val cardRadius: Dp = PiRadius.card
 
     /** `06 §2`「行内 10px gap」。 */
     val rowGap: Dp = 10.dp
@@ -135,17 +137,17 @@ internal object PiSettingsMetrics {
     val switchPadding: Dp = 2.dp
     val switchKnob: Dp = 16.dp
 
-    /** `06 §2`「搜索框 40 高、圆角 9」；图标 16、图标到文字 9。 */
-    val searchFieldHeight: Dp = 40.dp
-    val searchFieldRadius: Dp = 9.dp
+    /** 搜索框（绑定 [PiRadius.field]）。 */
+    val searchFieldHeight: Dp = 44.dp
+    val searchFieldRadius: Dp = PiRadius.field
     val searchIconSize: Dp = 16.dp
 
     /** 卡片内的前置图标（v2 的图标只用 16/17/18/20 几档；卡头取 18）。 */
     val cardIconSize: Dp = 18.dp
     val searchIconGap: Dp = 9.dp
 
-    /** `06 §2`「sheet：顶部圆角 16、抓手 `32×3`」。 */
-    val sheetTopRadius: Dp = 16.dp
+    /** 弹层顶部圆角（绑定 [PiRadius.sheetTop]）。 */
+    val sheetTopRadius: Dp = PiRadius.sheetTop
     val sheetHandleWidth: Dp = 32.dp
     val sheetHandleHeight: Dp = 3.dp
 
@@ -167,8 +169,8 @@ internal object PiSettingsMetrics {
     val footerTop: Dp = 16.dp
 }
 
-/** `06 §2`「分组容器 / 卡片：圆角 10，无描边无阴影」。 */
-internal val PiSettingsCardShape = RoundedCornerShape(PiSettingsMetrics.cardRadius)
+/** 统一卡片形状（绑定 [PiShapes.card]）。 */
+internal val PiSettingsCardShape = PiShapes.card
 
 /**
  * `PiSettingsCard` 内部一次显示多少行之后开始收敛（多出来的折进一条「显示全部 N 个」）。
@@ -264,35 +266,14 @@ internal fun PiSettingsBadge(
     modifier: Modifier = Modifier,
     glyph: String? = null,
 ) {
-    Row(
-        modifier = modifier
-            .clip(PiShapes.badge)
-            .background(tone.copy(alpha = 0.13f))
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Box(
-            Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(tone),
-        )
-        if (glyph != null) {
-            Text(
-                glyph,
-                style = PiTheme.text.monoSmall,
-                color = tone,
-            )
-        }
-        Text(
-            label,
-            style = PiTheme.text.meta,
-            color = tone,
-            maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-        )
-    }
+    PiStatusBadge(
+        label = label,
+        tone = tone,
+        modifier = modifier,
+        dot = true,
+        glyph = glyph,
+        pill = true,
+    )
 }
 
 @Composable

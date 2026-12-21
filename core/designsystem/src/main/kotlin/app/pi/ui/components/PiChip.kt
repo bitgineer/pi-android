@@ -25,10 +25,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 
-private val CHIP_SHAPE = RoundedCornerShape(10.dp)
+private val CHIP_SHAPE = PiShapes.chip
 
 /**
  * Unified tactile filter / selection chip backed by [piSurface].
@@ -76,7 +77,7 @@ fun PiChip(
         modifier = modifier
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
             .piPressScale(interaction, pressedScale = PiMotion.pressScale, enabled = enabled)
-            .height(32.dp)
+            .height(34.dp)
             .piSurface(
                 depth = if (selected && enabled) PiDepth.Card else PiDepth.Flat,
                 shape = CHIP_SHAPE,

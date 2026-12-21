@@ -1,10 +1,8 @@
 package app.pi.ui.settings
 
 import android.os.Build
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +21,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -61,7 +58,6 @@ import app.pi.engine.PiEngineSession
 import app.pi.i18n.PiLocale
 import app.pi.i18n.tr
 import app.pi.service.BackgroundProtection
-import app.pi.ui.components.PiIcons
 import app.pi.packages.EngineRestartCoordinator
 import app.pi.runtime.EnvironmentCheck
 import app.pi.runtime.GuestEngine
@@ -74,16 +70,27 @@ import app.pi.runtime.termux.TermuxCapability
 import app.pi.ui.PiTopBar
 import app.pi.ui.PiTopBarIcon
 import app.pi.ui.RuntimeSwitchState
+import app.pi.ui.components.PiCardGroup
+import app.pi.ui.components.PiHairline
+import app.pi.ui.components.PiHaptic
+import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiInlineBanner
+import app.pi.ui.components.PiMetaLine
+import app.pi.ui.components.PiPrimaryButton
+import app.pi.ui.components.PiSecondaryButton
 import app.pi.ui.components.PiSpinner
+import app.pi.ui.components.PiStatusBadge
+import app.pi.ui.components.PiTextAction
+import app.pi.ui.components.piClickable
 import app.pi.ui.components.rememberPiClipboard
 import app.pi.ui.models.ModelsCard
 import app.pi.ui.models.ModelsCardPadding
-import app.pi.ui.models.ModelsDivider
 import app.pi.ui.models.ModelsSectionLabel
-import app.pi.ui.models.TagPill
+import app.pi.ui.theme.PiFontFeatures
+import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
-import app.pi.ui.theme.contrastOn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -388,33 +395,13 @@ fun RuntimeEngineScreen(
             if (notice != null) {
                 item(key = "banner", contentType = "banner") {
                     val tone = if (bannerIsWarning) palette.warning else palette.accent
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = PiSettingsMetrics.pageHorizontal),
-                        shape = RoundedCornerShape(12.dp),
-                        color = tone.copy(alpha = 0.10f),
-                        border = BorderStroke(0.5.dp, tone.copy(alpha = 0.28f)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                if (bannerIsWarning) PiIcons.Warning else PiIcons.CheckCircle,
-                                contentDescription = null,
-                                tint = tone,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                notice,
-                                style = PiTheme.text.meta,
-                                color = palette.text,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
+                    PiInlineBanner(
+                        text = notice,
+                        tone = tone,
+                        icon = if (bannerIsWarning) PiIcons.Warning else PiIcons.CheckCircle,
+                        onDismiss = { bannerText = null },
+                        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
                 }
             }
 
@@ -652,18 +639,22 @@ fun RuntimeEngineScreen(
 
             // Compact build & device footer
             item(key = "build-footer", contentType = "card") {
-                ModelsCard {
-                    Column(Modifier.fillMaxWidth()) {
+                PiCardGroup(
+                    modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                ) {
+                    item(key = "ver", contentPadding = PaddingValues(0.dp)) {
                         InfoFactRow(
                             label = tr("应用版本", "App Version"),
                             value = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         )
-                        ModelsDivider()
+                    }
+                    item(key = "abi", contentPadding = PaddingValues(0.dp)) {
                         InfoFactRow(
                             label = tr("设备与架构", "Android & ABI"),
                             value = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()}",
                         )
-                        ModelsDivider()
+                    }
+                    item(key = "rev", contentPadding = PaddingValues(0.dp)) {
                         InfoFactRow(
                             label = tr("当前环境版本戳", "Active Revision"),
                             value = fastFacts?.stampRevision ?: tr("未就绪", "Not ready"),
@@ -811,7 +802,7 @@ fun RuntimeEngineScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 360.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.cardInner,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
                     SelectionContainer {
@@ -927,9 +918,11 @@ private fun ActiveEngineHeroCard(
                     )
                 }
                 fastFacts?.engineStartupMs?.let { ms ->
-                    TagPill(
+                    Text(
                         text = formatStartupMs(ms),
-                        tone = palette.muted,
+                        style = PiTheme.text.monoSmall.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
+                        color = palette.muted,
+                        maxLines = 1,
                     )
                 }
             }
@@ -938,11 +931,11 @@ private fun ActiveEngineHeroCard(
             if (runtimeSwitch.inFlight) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.cardInner,
                     color = palette.accent.copy(alpha = 0.08f),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -996,18 +989,16 @@ private fun ActiveEngineHeroCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ActionButton(
-                    icon = if (isStoppedOrDead) PiIcons.Play else PiIcons.Refresh,
+                PiPrimaryButton(
                     label = if (isStoppedOrDead) tr("启动引擎", "Start Engine") else tr("重启引擎", "Restart Engine"),
-                    primary = true,
+                    leadingIcon = if (isStoppedOrDead) PiIcons.Play else PiIcons.Refresh,
                     enabled = !runtimeSwitch.inFlight && !restarting,
                     onClick = if (isStoppedOrDead) onStart else onRestart,
                     modifier = Modifier.weight(1f),
                 )
-                ActionButton(
-                    icon = PiIcons.Verified,
+                PiSecondaryButton(
                     label = if (envCheckRunning) tr("自检中…", "Checking…") else tr("环境自检", "Self-Check"),
-                    primary = false,
+                    leadingIcon = PiIcons.Verified,
                     enabled = !envCheckRunning && !runtimeSwitch.inFlight,
                     onClick = onEnvCheck,
                     modifier = Modifier.weight(1f),
@@ -1026,11 +1017,11 @@ private fun HeroMetricTile(
     val palette = PiTheme.palette
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = PiShapes.cardInner,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
@@ -1042,7 +1033,10 @@ private fun HeroMetricTile(
             )
             Text(
                 value,
-                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                style = PiTheme.text.meta.copy(
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = PiFontFeatures.TABULAR,
+                ),
                 color = palette.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1075,13 +1069,16 @@ private fun EnvironmentCheckResultCard(
                     modifier = Modifier.weight(1f),
                 )
                 if (report != null) {
-                    TagPill(
+                    Text(
                         text = "${report.engineLabel} · ${report.durationMs} ms",
-                        tone = palette.muted,
+                        style = PiTheme.text.monoSmall.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
+                        color = palette.muted,
+                        maxLines = 1,
                     )
-                    TagPill(
-                        text = if (report.ok) tr("通过", "Pass") else tr("异常", "Issues"),
+                    PiStatusBadge(
+                        label = if (report.ok) tr("通过", "Pass") else tr("异常", "Issues"),
                         tone = if (report.ok) palette.success else palette.error,
+                        dot = true,
                     )
                 }
             }
@@ -1149,14 +1146,9 @@ private fun EnvironmentCheckResultCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    Text(
-                        tr("收起", "Dismiss"),
-                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                        color = palette.accent,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    PiTextAction(
+                        label = tr("收起", "Dismiss"),
+                        onClick = onDismiss,
                     )
                 }
             }
@@ -1184,32 +1176,34 @@ private fun DualSystemSwitcherCard(
     val ubuntuSize = storage?.ubuntuTotalBytes?.takeIf { it > 0L }?.let(RuntimeFacts::formatBytes)
     val termuxSize = storage?.termuxTotalBytes?.takeIf { it > 0L }?.let(RuntimeFacts::formatBytes)
 
-    ModelsCard {
-        Column(Modifier.fillMaxWidth()) {
-            // Ubuntu 24.04 row
+    PiCardGroup(
+        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+    ) {
+        // Ubuntu 24.04 row
+        item(key = "sys:ubuntu", contentPadding = PaddingValues(0.dp)) {
             SystemOptionRow(
                 title = tr("Ubuntu 24.04 容器", "Ubuntu 24.04 Container"),
                 subtitle = tr(
                     "完整 glibc Linux 发行版与 apt 生态，内置离线包，无需网络即可启动。",
                     "Full glibc Linux container with apt ecosystem; bundled offline and ready anywhere.",
                 ),
-                badgeText = when {
-                    ubuntuSelected -> tr("当前系统", "Active")
-                    ubuntuReady -> tr("已就绪", "Ready")
-                    else -> tr("未解包", "Not unpacked")
-                },
-                badgeTone = when {
-                    ubuntuSelected -> palette.success
-                    ubuntuReady -> palette.accent
-                    else -> palette.muted
-                },
-                sizeLabel = ubuntuSize,
+                activeBadge = if (ubuntuSelected) tr("当前系统", "Active") else null,
+                activeBadgeTone = palette.success,
+                metaLabel = listOfNotNull(
+                    ubuntuSize,
+                    when {
+                        ubuntuSelected -> null
+                        ubuntuReady -> tr("已就绪", "Ready")
+                        else -> tr("未解包", "Not unpacked")
+                    },
+                ).joinToString(" · ").takeIf { it.isNotEmpty() },
                 selected = ubuntuSelected,
                 enabled = !busy,
                 onClick = { onSelect(GuestSystem.Ubuntu) },
             )
-            ModelsDivider()
-            // Termux Native row
+        }
+        // Termux Native row
+        item(key = "sys:termux", contentPadding = PaddingValues(0.dp)) {
             SystemOptionRow(
                 title = tr("Termux 原生系统", "Termux Native System"),
                 subtitle = if (!termuxCap.supported) {
@@ -1220,33 +1214,40 @@ private fun DualSystemSwitcherCard(
                         "Zero-translation native Bionic execution with fast startup and strictly isolated user data.",
                     )
                 },
-                badgeText = when {
-                    !termuxCap.supported -> tr("不支持", "Unsupported")
+                activeBadge = when {
                     termuxSelected -> tr("当前系统", "Active")
-                    termuxReady -> tr("已就绪", "Ready")
-                    termuxInstalled -> tr("待补全", "Incomplete")
-                    else -> tr("可部署", "Installable")
+                    termuxInstalled && !termuxReady && termuxCap.supported -> tr("待补全", "Incomplete")
+                    else -> null
                 },
-                badgeTone = when {
-                    !termuxCap.supported -> palette.muted
-                    termuxSelected -> palette.success
-                    termuxReady -> palette.accent
-                    termuxInstalled -> palette.warning
-                    else -> palette.muted
-                },
-                sizeLabel = termuxSize,
+                activeBadgeTone = if (termuxSelected) palette.success else palette.warning,
+                metaLabel = listOfNotNull(
+                    termuxSize,
+                    when {
+                        !termuxCap.supported -> tr("不支持", "Unsupported")
+                        termuxSelected -> null
+                        termuxReady -> tr("已就绪", "Ready")
+                        termuxInstalled -> null
+                        else -> tr("可部署", "Installable")
+                    },
+                ).joinToString(" · ").takeIf { it.isNotEmpty() },
                 selected = termuxSelected,
                 enabled = !busy && termuxCap.supported,
                 onClick = { onSelect(GuestSystem.Termux) },
             )
+        }
 
-            if (termuxInstalled) {
-                ModelsDivider()
+        if (termuxInstalled) {
+            item(key = "sys:uninstall-termux", contentPadding = PaddingValues(0.dp)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !busy, onClick = onRequestUninstallTermux)
-                        .padding(horizontal = ModelsCardPadding, vertical = 11.dp),
+                        .piClickable(
+                            enabled = !busy,
+                            pressedScale = PiMotion.pressScaleSubtle,
+                            haptic = PiHaptic.Click,
+                            onClick = onRequestUninstallTermux,
+                        )
+                        .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1265,7 +1266,7 @@ private fun DualSystemSwitcherCard(
                     if (termuxSize != null) {
                         Text(
                             termuxSize,
-                            style = PiTheme.text.meta,
+                            style = PiTheme.text.monoSmall.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
                             color = palette.muted,
                         )
                     }
@@ -1279,9 +1280,9 @@ private fun DualSystemSwitcherCard(
 private fun SystemOptionRow(
     title: String,
     subtitle: String,
-    badgeText: String,
-    badgeTone: Color,
-    sizeLabel: String?,
+    activeBadge: String?,
+    activeBadgeTone: Color,
+    metaLabel: String?,
     selected: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -1290,7 +1291,12 @@ private fun SystemOptionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled && !selected, onClick = onClick)
+            .piClickable(
+                enabled = enabled && !selected,
+                pressedScale = PiMotion.pressScaleSubtle,
+                haptic = PiHaptic.Click,
+                onClick = onClick,
+            )
             .padding(ModelsCardPadding),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1299,7 +1305,7 @@ private fun SystemOptionRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     title,
@@ -1309,14 +1315,17 @@ private fun SystemOptionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (sizeLabel != null) {
+                if (!metaLabel.isNullOrBlank()) {
                     Text(
-                        sizeLabel,
-                        style = PiTheme.text.meta,
+                        metaLabel,
+                        style = PiTheme.text.meta.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
                         color = palette.muted,
+                        maxLines = 1,
                     )
                 }
-                TagPill(text = badgeText, tone = badgeTone)
+                if (activeBadge != null) {
+                    PiStatusBadge(label = activeBadge, tone = activeBadgeTone, dot = true)
+                }
             }
             Text(
                 subtitle,
@@ -1340,21 +1349,26 @@ private fun UbuntuContainerEngineCard(
     val palette = PiTheme.palette
     val ordered = listOf(GuestEngine.Tawcroot, GuestEngine.Proot, GuestEngine.Proroot, GuestEngine.Chroot)
 
-    ModelsCard {
-        Column(Modifier.fillMaxWidth()) {
-            ordered.forEachIndexed { index, engine ->
-                if (index > 0) ModelsDivider()
+    PiCardGroup(
+        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+    ) {
+        ordered.forEach { engine ->
+            item(key = "eng:${engine.name}", contentPadding = PaddingValues(0.dp)) {
                 val avail = availability[engine]
                 val isSelected = selectedEngine == engine
                 val isLive = liveEngine == engine
                 val canRun = avail?.available ?: (engine != GuestEngine.Chroot)
-                val (badgeText, badgeTone) = when {
+                val badgeSpec: Pair<String, Color>? = when {
                     isLive -> tr("运行中", "Live") to palette.success
                     isSelected -> tr("已选择", "Selected") to palette.accent
-                    !canRun && engine == GuestEngine.Chroot -> tr("需 Root", "Root needed") to palette.muted
-                    !canRun -> tr("缺组件", "Missing") to palette.error
-                    engine == GuestEngine.Tawcroot -> tr("推荐", "Recommended") to palette.accent
-                    else -> tr("可用", "Ready") to palette.muted
+                    !canRun && engine != GuestEngine.Chroot -> tr("缺组件", "Missing") to palette.error
+                    else -> null
+                }
+                val passiveMeta: String? = when {
+                    badgeSpec != null -> null
+                    !canRun && engine == GuestEngine.Chroot -> tr("需 Root", "Root needed")
+                    engine == GuestEngine.Tawcroot -> tr("推荐", "Recommended")
+                    else -> tr("可用", "Ready")
                 }
                 val description = when (engine) {
                     GuestEngine.Tawcroot -> tr(
@@ -1378,9 +1392,12 @@ private fun UbuntuContainerEngineCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !busy && (canRun || engine == GuestEngine.Chroot)) {
-                            onSelectEngine(engine)
-                        }
+                        .piClickable(
+                            enabled = !busy && (canRun || engine == GuestEngine.Chroot),
+                            pressedScale = PiMotion.pressScaleSubtle,
+                            haptic = PiHaptic.Click,
+                            onClick = { onSelectEngine(engine) },
+                        )
                         .padding(ModelsCardPadding),
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1389,7 +1406,7 @@ private fun UbuntuContainerEngineCard(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 RuntimeChoice.displayName(engine),
@@ -1397,7 +1414,20 @@ private fun UbuntuContainerEngineCard(
                                 color = if (canRun || isSelected) palette.text else palette.muted,
                                 modifier = Modifier.weight(1f),
                             )
-                            TagPill(text = badgeText, tone = badgeTone)
+                            if (badgeSpec != null) {
+                                PiStatusBadge(
+                                    label = badgeSpec.first,
+                                    tone = badgeSpec.second,
+                                    dot = isLive,
+                                )
+                            } else if (passiveMeta != null) {
+                                Text(
+                                    text = passiveMeta,
+                                    style = PiTheme.text.meta,
+                                    color = if (engine == GuestEngine.Tawcroot) palette.accent else palette.muted,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                         Text(
                             description,
@@ -1423,14 +1453,10 @@ private fun UbuntuContainerEngineCard(
                                 } else {
                                     Spacer(Modifier.weight(1f))
                                 }
-                                Text(
-                                    if (checkingRoot) tr("检测中…", "Checking…") else tr("刷新 Root", "Refresh Root"),
-                                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                                    color = palette.accent,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable(enabled = !checkingRoot && !busy, onClick = onRefreshRoot)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                PiTextAction(
+                                    label = if (checkingRoot) tr("检测中…", "Checking…") else tr("刷新 Root", "Refresh Root"),
+                                    enabled = !checkingRoot && !busy,
+                                    onClick = onRefreshRoot,
                                 )
                             }
                         } else {
@@ -1486,7 +1512,7 @@ private fun TermuxNativeExecutionCard(
                 style = PiTheme.text.meta,
                 color = palette.muted,
             )
-            ModelsDivider()
+            PiHairline()
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1497,24 +1523,27 @@ private fun TermuxNativeExecutionCard(
                     style = PiTheme.text.meta,
                     color = palette.text,
                 )
-                TagPill(
-                    text = if (hookOk) tr("已启用", "Active") else tr("待修复", "Missing"),
+                PiStatusBadge(
+                    label = if (hookOk) tr("已启用", "Active") else tr("待修复", "Missing"),
                     tone = if (hookOk) palette.success else palette.warning,
+                    dot = hookOk,
                 )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
                     tr("数据隔离与设备桥接", "Data isolation & Android bridge"),
                     style = PiTheme.text.meta,
                     color = palette.text,
+                    modifier = Modifier.weight(1f),
                 )
-                TagPill(
-                    text = tr("独立 home · 全能力共享", "Isolated home · Shared bridge"),
-                    tone = palette.accent,
+                PiMetaLine(
+                    items = listOf(tr("独立 home", "Isolated home"), tr("全能力共享", "Shared bridge")),
+                    color = palette.muted,
+                    maxLines = 1,
                 )
             }
         }
@@ -1563,17 +1592,22 @@ private fun DualSystemStorageCard(
                             scanning -> tr("正在扫描…", "Scanning…")
                             else -> "—"
                         },
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = PiFontFeatures.TABULAR,
+                        ),
                         color = palette.text,
                     )
                 }
                 if (breakdown != null && breakdown.deviceTotalBytes > 0L) {
-                    TagPill(
+                    Text(
                         text = tr(
                             "剩余 ${RuntimeFacts.formatBytes(breakdown.deviceAvailableBytes)}",
                             "${RuntimeFacts.formatBytes(breakdown.deviceAvailableBytes)} free",
                         ),
-                        tone = palette.muted,
+                        style = PiTheme.text.monoSmall.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
+                        color = palette.muted,
+                        maxLines = 1,
                     )
                 }
             }
@@ -1584,7 +1618,7 @@ private fun DualSystemStorageCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -1636,26 +1670,35 @@ private fun DualSystemStorageCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ActionButton(
-                    icon = PiIcons.Refresh,
+                PiSecondaryButton(
                     label = if (scanning) tr("扫描中…", "Scanning…") else tr("重新扫描", "Rescan"),
-                    primary = false,
+                    leadingIcon = PiIcons.Refresh,
                     enabled = !scanning && !clearing,
                     onClick = onRescan,
                     modifier = Modifier.weight(1f),
                 )
-                ActionButton(
-                    icon = PiIcons.Cleaning,
-                    label = when {
-                        clearing -> tr("清理中…", "Clearing…")
-                        cleanable >= 1024L -> tr("清理缓存 (${RuntimeFacts.formatBytes(cleanable)})", "Clear (${RuntimeFacts.formatBytes(cleanable)})")
-                        else -> tr("清理缓存", "Clear Caches")
-                    },
-                    primary = cleanable >= 1024L * 1024L,
-                    enabled = !clearing,
-                    onClick = onClearCaches,
-                    modifier = Modifier.weight(1.25f),
-                )
+                val cleanLabel = when {
+                    clearing -> tr("清理中…", "Clearing…")
+                    cleanable >= 1024L -> tr("清理缓存 (${RuntimeFacts.formatBytes(cleanable)})", "Clear (${RuntimeFacts.formatBytes(cleanable)})")
+                    else -> tr("清理缓存", "Clear Caches")
+                }
+                if (cleanable >= 1024L * 1024L) {
+                    PiPrimaryButton(
+                        label = cleanLabel,
+                        leadingIcon = PiIcons.Cleaning,
+                        enabled = !clearing,
+                        onClick = onClearCaches,
+                        modifier = Modifier.weight(1.25f),
+                    )
+                } else {
+                    PiSecondaryButton(
+                        label = cleanLabel,
+                        leadingIcon = PiIcons.Cleaning,
+                        enabled = !clearing,
+                        onClick = onClearCaches,
+                        modifier = Modifier.weight(1.25f),
+                    )
+                }
             }
         }
     }
@@ -1739,9 +1782,10 @@ private fun RecentIncidentCard(
                     modifier = Modifier.weight(1f),
                 )
                 lastExit?.exitCode?.let { code ->
-                    TagPill(
-                        text = tr("退出码 $code", "Exit $code"),
+                    PiStatusBadge(
+                        label = tr("退出码 $code", "Exit $code"),
                         tone = if (code == 0) palette.muted else palette.error,
+                        dot = code != 0,
                     )
                 }
             }
@@ -1762,32 +1806,17 @@ private fun RecentIncidentCard(
                 }
             }
             if (stderrText.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onToggleStderr)
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        if (showStderr) PiIcons.ExpandLess else PiIcons.ExpandMore,
-                        contentDescription = null,
-                        tint = palette.accent,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        if (showStderr) tr("收起 stderr 尾部输出", "Hide stderr tail") else tr("查看 stderr 尾部输出", "Show stderr tail"),
-                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                        color = palette.accent,
-                    )
-                }
+                PiTextAction(
+                    label = if (showStderr) tr("收起 stderr 尾部输出", "Hide stderr tail") else tr("查看 stderr 尾部输出", "Show stderr tail"),
+                    leadingIcon = if (showStderr) PiIcons.ExpandLess else PiIcons.ExpandMore,
+                    onClick = onToggleStderr,
+                )
                 if (showStderr) {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 220.dp),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.cardInner,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                         SelectionContainer {
@@ -1796,7 +1825,7 @@ private fun RecentIncidentCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .verticalScroll(rememberScrollState())
-                                    .padding(10.dp),
+                                    .padding(11.dp),
                                 style = PiTheme.text.monoSmall,
                                 color = palette.text,
                             )
@@ -1849,18 +1878,16 @@ private fun DiagnosticsExportCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ActionButton(
-                    icon = PiIcons.Copy,
+                PiSecondaryButton(
                     label = tr("复制", "Copy"),
-                    primary = false,
+                    leadingIcon = PiIcons.Copy,
                     enabled = !busy,
                     onClick = onCopy,
                     modifier = Modifier.weight(1f),
                 )
-                ActionButton(
-                    icon = PiIcons.Share,
+                PiSecondaryButton(
                     label = tr("分享", "Share"),
-                    primary = false,
+                    leadingIcon = PiIcons.Share,
                     enabled = !busy,
                     onClick = onShare,
                     modifier = Modifier.weight(1f),
@@ -1868,25 +1895,18 @@ private fun DiagnosticsExportCard(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    tr("预览原文", "Preview"),
-                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                    color = palette.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = !busy, onClick = onPreview)
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                PiTextAction(
+                    label = tr("预览原文", "Preview"),
+                    enabled = !busy,
+                    onClick = onPreview,
                 )
-                Text(
-                    tr("保存到 Download", "Save to Downloads"),
-                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                    color = palette.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = !busy, onClick = onSave)
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                PiTextAction(
+                    label = tr("保存到 Download", "Save to Downloads"),
+                    enabled = !busy,
+                    onClick = onSave,
                 )
             }
         }
@@ -1902,8 +1922,10 @@ private fun SystemMaintenanceCard(
 ) {
     val palette = PiTheme.palette
     val isTermux = activeSystem == GuestSystem.Termux
-    ModelsCard {
-        Column(Modifier.fillMaxWidth()) {
+    PiCardGroup(
+        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+    ) {
+        item(key = "maint:repair", contentPadding = PaddingValues(0.dp)) {
             MaintenanceRow(
                 icon = PiIcons.Build,
                 title = if (isTermux) tr("修复 Termux Pi 引擎", "Repair Termux Pi Engine") else tr("无损修复 Ubuntu 运行时", "Repair Ubuntu Runtime"),
@@ -1916,7 +1938,8 @@ private fun SystemMaintenanceCard(
                 enabled = !busy,
                 onClick = onRepair,
             )
-            ModelsDivider()
+        }
+        item(key = "maint:rebuild", contentPadding = PaddingValues(0.dp)) {
             MaintenanceRow(
                 icon = PiIcons.Warning,
                 title = if (isTermux) tr("重装 Termux 环境", "Reinstall Termux Environment") else tr("重建 Ubuntu 容器", "Rebuild Ubuntu Container"),
@@ -1946,7 +1969,12 @@ private fun MaintenanceRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
+            .piClickable(
+                enabled = enabled,
+                pressedScale = PiMotion.pressScaleSubtle,
+                haptic = PiHaptic.Click,
+                onClick = onClick,
+            )
             .padding(ModelsCardPadding),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1987,14 +2015,20 @@ private fun BackgroundPermissionsCard(
     var userToggledExpanded by remember { mutableStateOf<Boolean?>(null) }
     val expanded = userToggledExpanded ?: !status.allPermissionsReady
 
-    ModelsCard {
-        Column(Modifier.fillMaxWidth()) {
-            // Header row: single compact green line when all ready; expands to the 3 system permissions.
+    PiCardGroup(
+        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+    ) {
+        // Header row: single compact line when all ready; expands to segmented 3 system permissions.
+        item(key = "bg:header", contentPadding = PaddingValues(0.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { userToggledExpanded = !expanded }
-                    .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
+                    .piClickable(
+                        pressedScale = PiMotion.pressScaleSubtle,
+                        haptic = PiHaptic.Click,
+                        onClick = { userToggledExpanded = !expanded },
+                    )
+                    .padding(horizontal = ModelsCardPadding, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -2029,9 +2063,10 @@ private fun BackgroundPermissionsCard(
                     }
                 }
                 if (status.allPermissionsReady) {
-                    TagPill(
-                        text = tr("已就绪", "Ready"),
+                    PiStatusBadge(
+                        label = tr("已就绪", "Ready"),
                         tone = palette.success,
+                        dot = true,
                     )
                 }
                 Icon(
@@ -2041,11 +2076,11 @@ private fun BackgroundPermissionsCard(
                     modifier = Modifier.size(18.dp),
                 )
             }
+        }
 
-            if (expanded) {
-                ModelsDivider()
-
-                // 1) Ignore Battery Optimizations
+        if (expanded) {
+            // 1) Ignore Battery Optimizations
+            item(key = "bg:battery", contentPadding = PaddingValues(0.dp)) {
                 BackgroundPermissionRow(
                     title = tr("忽略电池优化", "Unrestricted Battery"),
                     subtitle = if (status.ignoringBatteryOptimizations) {
@@ -2057,10 +2092,10 @@ private fun BackgroundPermissionsCard(
                     tagColor = if (status.ignoringBatteryOptimizations) palette.success else palette.warning,
                     onClick = onBatteryClick,
                 )
+            }
 
-                ModelsDivider()
-
-                // 2) Persistent Foreground Notification
+            // 2) Persistent Foreground Notification
+            item(key = "bg:notification", contentPadding = PaddingValues(0.dp)) {
                 BackgroundPermissionRow(
                     title = tr("后台常驻通知", "Background Notification"),
                     subtitle = if (status.notificationsEnabled) {
@@ -2072,10 +2107,11 @@ private fun BackgroundPermissionsCard(
                     tagColor = if (status.notificationsEnabled) palette.success else palette.warning,
                     onClick = onNotificationClick,
                 )
+            }
 
-                // 3) Child-Process / Phantom Process Limit (Android 12+ or Root/Shizuku)
-                if (showThirdRow) {
-                    ModelsDivider()
+            // 3) Child-Process / Phantom Process Limit (Android 12+ or Root/Shizuku)
+            if (showThirdRow) {
+                item(key = "bg:child-process", contentPadding = PaddingValues(0.dp)) {
                     val privileged = status.rootAvailable || status.shizukuReady
                     val privilegedDone = status.childProcessProtected && (!status.rootAvailable || status.oomProtectedPids > 0)
                     val thirdSubtitle = when {
@@ -2134,7 +2170,12 @@ private fun BackgroundPermissionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
+            .piClickable(
+                enabled = enabled,
+                pressedScale = PiMotion.pressScaleSubtle,
+                haptic = PiHaptic.Click,
+                onClick = onClick,
+            )
             .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2151,7 +2192,7 @@ private fun BackgroundPermissionRow(
                 color = palette.muted,
             )
         }
-        TagPill(text = tagText, tone = tagColor)
+        PiStatusBadge(label = tagText, tone = tagColor)
     }
 }
 
@@ -2181,57 +2222,6 @@ private fun RadioDot(selected: Boolean, enabled: Boolean) {
                     .size(9.dp)
                     .clip(CircleShape)
                     .background(palette.accent),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ActionButton(
-    icon: ImageVector,
-    label: String,
-    primary: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = PiTheme.palette
-    val bg = when {
-        primary && enabled -> palette.accent
-        primary -> palette.accent.copy(alpha = 0.35f)
-        else -> MaterialTheme.colorScheme.surfaceContainerLow
-    }
-    val fg = when {
-        primary -> palette.contrastOn(palette.accent)
-        enabled -> palette.text
-        else -> palette.muted
-    }
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
-        color = bg,
-        border = if (primary) null else BorderStroke(0.5.dp, palette.borderMuted),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                label,
-                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }

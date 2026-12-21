@@ -26,16 +26,17 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiRadius
 import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import androidx.compose.animation.animateContentSize
 
 /**
- * Expressive segmented rounded card group (20dp outer corners, 5dp inner corners, 2dp gap).
+ * Expressive segmented rounded card group (`20.dp` outer corners, `6.dp` inner seams, `2.dp` gap).
  *
- * Replaces legacy "single card + horizontal hairlines" lists across settings, sessions,
- * workspace, models, and MCP screens. Each item in a group is its own physical tile with
- * optional press-scale + corner morphing.
+ * The canonical grouped container across settings, runtime, sessions, workspace, models,
+ * resources, and MCP screens. Each item in a group is its own physical ceramic tile with
+ * spring press-scale and inner-corner morphing (`6.dp -> 12.dp`).
  */
 enum class PiCardGroupPosition {
     Single,
@@ -55,11 +56,11 @@ enum class PiCardGroupPosition {
 
 @Immutable
 object PiCardGroupMetrics {
-    val outerRadius: Dp = 20.dp
-    val innerRadius: Dp = 5.dp
-    val pressedInnerRadius: Dp = 12.dp
+    val outerRadius: Dp = PiRadius.card
+    val innerRadius: Dp = PiRadius.cardGroupInner
+    val pressedInnerRadius: Dp = PiRadius.cardGroupPressedInner
     val itemGap: Dp = 2.dp
-    val defaultPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+    val defaultPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 13.dp)
 }
 
 /** Static shape for a [PiCardGroupPosition] — ideal for 120Hz LazyColumn rows. */

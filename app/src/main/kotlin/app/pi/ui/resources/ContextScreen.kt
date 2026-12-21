@@ -2,8 +2,6 @@ package app.pi.ui.resources
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,16 +40,19 @@ import app.pi.runtime.PtyLauncher
 import app.pi.ui.PiSeg
 import app.pi.ui.PiTopBar
 import app.pi.ui.PiTopBarIcon
+import app.pi.ui.components.PiEmptyState
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiIllustrationScene
+import app.pi.ui.components.PiInlineBanner
+import app.pi.ui.components.PiMetaLine
+import app.pi.ui.components.PiStatusBadge
 import app.pi.ui.components.piClickable
 import app.pi.ui.models.ModelsCard
 import app.pi.ui.models.ModelsCardPadding
 import app.pi.ui.models.ModelsDivider
 import app.pi.ui.models.ModelsSectionLabel
-import app.pi.ui.models.PrimaryAction
-import app.pi.ui.models.TagPill
 import app.pi.ui.settings.PiInfoNote
 import app.pi.ui.settings.PiSettingsMetrics
 import app.pi.ui.settings.PiSettingsStore
@@ -90,7 +91,12 @@ internal fun SystemPromptHostScreen(
     Column(Modifier.fillMaxSize().settingsPageTopInset(contentPadding)) {
         if (model == null) {
             PiTopBar(title = tr("系统提示词与上下文", "System Prompt & Context"), onBack = onBack)
-            PiInfoNote(tr("引擎未运行，启动后可查看与编辑。", "Engine is not running. Start it to view and edit."))
+            PiEmptyState(
+                illustration = PiIllustrationScene.Extensions,
+                title = tr("引擎未在运行", "Engine Not Running"),
+                body = tr("启动引擎后即可查看与编辑系统提示词和上下文文件。", "Start the engine to view and edit system prompt and context files."),
+                modifier = Modifier.fillMaxSize(),
+            )
             return@Column
         }
         val pathToEdit = editPath
@@ -156,7 +162,6 @@ private fun isProjectRootContextPath(path: String?, guestCwd: String, guestAgent
     return p == "$guestCwd/$fileName" || (p.endsWith("/$fileName") && p.substringBeforeLast('/') == guestCwd)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ContextScreen(
     model: ResourcesModel,
@@ -330,35 +335,30 @@ internal fun ContextScreen(
                             )
                         }
                         if (model.hasLoaded) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                val baseLabel = when {
-                                    projectSystemActive -> tr("基础：项目 SYSTEM.md（已替换）", "Base: Project SYSTEM.md")
-                                    globalSystemActive -> tr("基础：全局 SYSTEM.md（已替换）", "Base: Global SYSTEM.md")
-                                    otherSystemActive -> tr("基础：自定义 SYSTEM.md", "Base: Custom SYSTEM.md")
-                                    else -> tr("基础：Pi 官方默认提示词", "Base: Pi Default Prompt")
-                                }
-                                TagPill(
-                                    text = baseLabel,
-                                    tone = if (projectSystemActive || globalSystemActive || otherSystemActive) palette.warning else palette.success,
-                                )
-                                val appendLabel = when {
-                                    projectAppendActive -> tr("追加：项目 APPEND_SYSTEM.md", "Append: Project APPEND_SYSTEM.md")
-                                    globalAppendActive -> tr("追加：全局 APPEND_SYSTEM.md", "Append: Global APPEND_SYSTEM.md")
-                                    otherAppendActive -> tr("追加：${loaded.appendSystemPrompt.size} 份", "Append: ${loaded.appendSystemPrompt.size}")
-                                    else -> tr("追加：无", "Append: None")
-                                }
-                                TagPill(
-                                    text = appendLabel,
-                                    tone = if (projectAppendActive || globalAppendActive || otherAppendActive) palette.accent else palette.muted,
-                                )
-                                TagPill(
-                                    text = tr("上下文：${loaded.contextFiles.size} 份已加载", "Context: ${loaded.contextFiles.size} loaded"),
-                                    tone = if (loaded.contextFiles.isNotEmpty()) palette.accent else palette.muted,
-                                )
+                            val baseOverridden = projectSystemActive || globalSystemActive || otherSystemActive
+                            val baseLabel = when {
+                                projectSystemActive -> tr("基础：项目 SYSTEM.md（已替换）", "Base: Project SYSTEM.md")
+                                globalSystemActive -> tr("基础：全局 SYSTEM.md（已替换）", "Base: Global SYSTEM.md")
+                                otherSystemActive -> tr("基础：自定义 SYSTEM.md", "Base: Custom SYSTEM.md")
+                                else -> tr("基础：Pi 官方默认提示词", "Base: Pi Default Prompt")
                             }
+                            val appendLabel = when {
+                                projectAppendActive -> tr("追加：项目 APPEND_SYSTEM.md", "Append: Project APPEND_SYSTEM.md")
+                                globalAppendActive -> tr("追加：全局 APPEND_SYSTEM.md", "Append: Global APPEND_SYSTEM.md")
+                                otherAppendActive -> tr("追加：${loaded.appendSystemPrompt.size} 份", "Append: ${loaded.appendSystemPrompt.size}")
+                                else -> tr("追加：无", "Append: None")
+                            }
+                            val ctxLabel = tr("上下文：${loaded.contextFiles.size} 份已加载", "Context: ${loaded.contextFiles.size} loaded")
+                            PiStatusBadge(
+                                label = baseLabel,
+                                tone = if (baseOverridden) palette.warning else palette.success,
+                                dot = true,
+                            )
+                            PiMetaLine(
+                                items = listOf(appendLabel, ctxLabel),
+                                color = palette.muted,
+                                maxLines = 2,
+                            )
                         }
                     }
                 }
@@ -366,34 +366,18 @@ internal fun ContextScreen(
 
             if (model.pendingReload) {
                 item(key = "reload-banner", contentType = "banner_card") {
-                    ModelsCard(accent = true) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(ModelsCardPadding),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(PiSpacing.gutter),
-                        ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    tr("改动待重载", "Reload Needed"),
-                                    style = PiTheme.text.prose.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.text,
-                                )
-                                Text(
-                                    tr("点右侧重载让当前会话立刻生效", "Tap Reload to apply changes to the active session"),
-                                    style = PiTheme.text.meta,
-                                    color = palette.muted,
-                                )
-                            }
-                            PrimaryAction(
-                                text = if (model.reloading) tr("重载中…", "Reloading…") else tr("立即重载", "Reload"),
-                                enabled = !model.reloading,
-                                onClick = {
-                                    model.reload()
-                                    diskEpoch++
-                                },
-                            )
-                        }
-                    }
+                    PiInlineBanner(
+                        title = tr("改动待重载", "Reload Needed"),
+                        text = tr("点右侧重载让当前会话立刻生效", "Tap Reload to apply changes to the active session"),
+                        tone = palette.accent,
+                        icon = PiIcons.Refresh,
+                        actionLabel = if (model.reloading) tr("重载中…", "Reloading…") else tr("立即重载", "Reload"),
+                        onAction = if (!model.reloading) ({
+                            model.reload()
+                            diskEpoch++
+                        }) else null,
+                        modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
+                    )
                 }
             }
 
@@ -639,7 +623,12 @@ private fun PromptSlotRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (roleBadge != null) {
-                    TagPill(roleBadge, tone = roleBadgeTone)
+                    Text(
+                        text = roleBadge,
+                        style = PiTheme.text.meta,
+                        color = roleBadgeTone,
+                        maxLines = 1,
+                    )
                 }
             }
             Text(
@@ -668,15 +657,21 @@ private fun PromptSlotRow(
         }
         val sizeLabel = formatBytesCompact(fileBytes)
         when {
-            isActive -> TagPill(
-                text = if (sizeLabel != null) tr("已生效 · $sizeLabel", "Active · $sizeLabel") else tr("已生效", "Active"),
+            isActive -> PiStatusBadge(
+                label = if (sizeLabel != null) tr("已生效 · $sizeLabel", "Active · $sizeLabel") else tr("已生效", "Active"),
                 tone = palette.success,
+                dot = true,
             )
-            exists -> TagPill(
-                text = if (sizeLabel != null) tr("已存 · $sizeLabel", "Saved · $sizeLabel") else tr("空文件", "Empty"),
+            exists -> PiStatusBadge(
+                label = if (sizeLabel != null) tr("已存 · $sizeLabel", "Saved · $sizeLabel") else tr("空文件", "Empty"),
                 tone = palette.warning,
             )
-            else -> TagPill(tr("点击编写", "Tap to write"), tone = palette.muted)
+            else -> Text(
+                text = tr("点击编写", "Write"),
+                style = PiTheme.text.meta,
+                color = palette.muted,
+                maxLines = 1,
+            )
         }
         Icon(
             PiIcons.ChevronRight,

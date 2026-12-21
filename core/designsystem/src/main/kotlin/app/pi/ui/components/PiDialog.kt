@@ -2,11 +2,7 @@ package app.pi.ui.components
 
 import android.animation.ValueAnimator
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
@@ -26,9 +22,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -54,8 +48,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
+import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.ProvidePiUiScale
+import app.pi.ui.theme.contrastOn
 import app.pi.ui.theme.piIsShortWindow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -205,7 +202,7 @@ fun PiDialog(
                         ),
                 )
                 val shortWindow = piIsShortWindow()
-                Surface(
+                Column(
                     modifier = modifier
                         .statusBarsPadding()
                         .navigationBarsPadding()
@@ -232,13 +229,12 @@ fun PiDialog(
                             depth = PiDepth.Overlay,
                             shape = PiDialogShape,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            borderColor = PiTheme.palette.borderMuted,
+                            borderColor = PiTheme.palette.borderMuted.copy(alpha = 0.65f),
                             borderWidth = PiDialogHairline,
-                        ),
-                    color = Color.Transparent,
-                ) {
-                    Column(modifier = Modifier.padding(PiDialogContentPadding), content = content)
-                }
+                        )
+                        .padding(PiDialogContentPadding),
+                    content = content,
+                )
             }
         }
     }
@@ -346,45 +342,54 @@ fun PiDialogAction(
     val palette = PiTheme.palette
     val accentColor = tone ?: palette.accent
     val bg = when {
-        !primary -> Color.Transparent
-        !enabled -> palette.muted.copy(alpha = 0.14f)
-        else -> accentColor.copy(alpha = 0.16f)
+        !primary -> PiSheetChromeMetrics.sheetControlBg
+        !enabled -> palette.muted.copy(alpha = 0.22f)
+        else -> accentColor
     }
     val fg = when {
         !enabled -> palette.muted
+        primary -> palette.contrastOn(accentColor)
         tone != null -> tone
-        primary -> palette.accent
-        else -> palette.text
+        else -> MaterialTheme.colorScheme.onSurface
     }
     val view = LocalView.current
     val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .piPressScale(interactionSource, pressedScale = PiMotion.pressScale, enabled = enabled)
-            .clip(PiDialogActionShape)
-            .background(bg)
+            .height(PiDialogActionHeight)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.48f }
+            .piSurface(
+                depth = if (primary && enabled) PiDepth.Raised else PiDepth.Flat,
+                shape = PiDialogActionShape,
+                containerColor = bg,
+                shadowColor = if (primary) accentColor else null,
+                borderColor = if (primary) {
+                    androidx.compose.ui.graphics.lerp(accentColor, Color.Black, 0.16f).copy(alpha = 0.26f)
+                } else {
+                    tone?.copy(alpha = 0.32f)
+                },
+            )
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
                 enabled = enabled,
                 role = androidx.compose.ui.semantics.Role.Button,
                 onClick = {
-                    if (tone == palette.error) PiTactile.reject(view) else PiTactile.tick(view)
+                    if (tone == palette.error) PiTactile.reject(view) else if (primary) PiTactile.confirm(view) else PiTactile.tick(view)
                     onClick()
                 },
             )
-            .padding(
-                horizontal = PiDialogActionPaddingHorizontal,
-                vertical = PiDialogActionPaddingVertical,
-            ),
+            .padding(horizontal = PiDialogActionPaddingHorizontal),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium.copy(
+            style = MaterialTheme.typography.labelLarge.copy(
                 fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
             ),
             color = fg,
+            maxLines = 1,
         )
     }
 }
@@ -399,16 +404,16 @@ fun PiAutoFocus(requester: FocusRequester) {
     }
 }
 
-/** 现代对话框：最大宽 340，圆角 20，舒适留白。 */
-private val PiDialogMaxWidth = 340.dp
+/** Design System 3.0 modal dialog: harmonized 24dp ceramic shell matching PiSheet. */
+private val PiDialogMaxWidth = 348.dp
 
-private val PiDialogShape = RoundedCornerShape(20.dp)
+private val PiDialogShape = PiShapes.dialog
 
 private val PiDialogWrapPadding = 22.dp
 
-private val PiDialogPaddingTop = 20.dp
+private val PiDialogPaddingTop = 22.dp
 private val PiDialogPaddingHorizontal = 20.dp
-private val PiDialogPaddingBottom = 16.dp
+private val PiDialogPaddingBottom = 18.dp
 private val PiDialogContentPadding = PaddingValues(
     start = PiDialogPaddingHorizontal,
     end = PiDialogPaddingHorizontal,
@@ -418,14 +423,14 @@ private val PiDialogContentPadding = PaddingValues(
 
 private const val PiDialogScrimAlpha = 0.36f
 
-private val PiDialogHairline = 0.5.dp
+private val PiDialogHairline = PiSpacing.hairlineThin
 
 private val PiDialogTitleGap = 8.dp
 
 private val PiDialogControlGap = 10.dp
-private val PiDialogActionGap = 18.dp
+private val PiDialogActionGap = 20.dp
 private val PiDialogActionGapInner = 8.dp
 
-private val PiDialogActionPaddingHorizontal = 14.dp
-private val PiDialogActionPaddingVertical = 8.dp
-private val PiDialogActionShape = RoundedCornerShape(10.dp)
+private val PiDialogActionHeight = 40.dp
+private val PiDialogActionPaddingHorizontal = 16.dp
+private val PiDialogActionShape = PiShapes.button

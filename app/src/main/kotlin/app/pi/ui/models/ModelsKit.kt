@@ -40,9 +40,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.pi.i18n.tr
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiMetaLine
 import app.pi.ui.components.PiSpinner
+import app.pi.ui.components.PiStatusBadge
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
@@ -213,43 +216,16 @@ internal fun ConnectionPill(c: Connection, modifier: Modifier = Modifier) {
     }
 }
 
-/** 克制发丝微标：默认中性灰阶，显式传语义色时用低饱和 tint + 发丝边。 */
+/** 统一委托给 Design System 3.0 [PiStatusBadge]，保持语义微标与全 App 一致。 */
 @Composable
 internal fun TagPill(text: String, modifier: Modifier = Modifier, tone: Color = PiTheme.palette.muted) {
-    val isNeutral = tone == PiTheme.palette.muted
-    val shape = RoundedCornerShape(6.dp)
-    val bg = if (isNeutral) MaterialTheme.colorScheme.surfaceContainerHigh else tone.copy(alpha = 0.10f)
-    val borderColor = if (isNeutral) {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-    } else {
-        tone.copy(alpha = 0.32f)
-    }
-    Text(
-        text,
-        modifier = modifier
-            .clip(shape)
-            .background(bg)
-            .border(PiSpacing.hairlineThin, borderColor, shape)
-            .padding(horizontal = 7.dp, vertical = 2.dp),
-        style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-        color = if (isNeutral) MaterialTheme.colorScheme.onSurfaceVariant else tone,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+    PiStatusBadge(label = text, tone = tone, modifier = modifier)
 }
 
-/** 自适应换行的微标组，窄屏不截断模型价格或上下文标签。 */
-@OptIn(ExperimentalLayoutApi::class)
+/** 被动元数据行（上下文窗口、定价、能力）：采用无框中点排版 [PiMetaLine]，彻底告别碎片胶囊堆砌。 */
 @Composable
 internal fun TagRow(tags: List<String>, modifier: Modifier = Modifier) {
-    if (tags.isEmpty()) return
-    FlowRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        tags.forEach { TagPill(it) }
-    }
+    PiMetaLine(items = tags, modifier = modifier)
 }
 
 // ------------------------------------------------------------------ 行
@@ -375,19 +351,14 @@ internal fun ModelRow(
                 )
                 if (current) TagPill(tr("当前", "Active"), tone = palette.accent)
             }
-            val tags = listOfNotNull(model.label?.takeIf { it.isNotBlank() }) +
+            val metaItems = listOfNotNull(
+                showProvider?.takeIf { it.isNotBlank() },
+                model.label?.takeIf { it.isNotBlank() },
+            ) +
                 capabilityTags(model) +
                 listOfNotNull(priceLabel(model.inputCost, model.outputCost)?.let { "$it /M" })
-            if (tags.isNotEmpty() || showProvider != null) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (showProvider != null) {
-                        Text(showProvider, style = PiTheme.text.meta, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    }
-                    tags.forEach { TagPill(it) }
-                }
+            if (metaItems.isNotEmpty()) {
+                PiMetaLine(items = metaItems, maxLines = 2)
             }
         }
         if (selected) {
@@ -401,16 +372,10 @@ internal fun ModelRow(
     }
 }
 
-/** 一条发丝线（卡内行与行之间）。 */
+/** 一条发丝线（卡内行与行之间），统一委托给 Design System 3.0 [PiHairline]。 */
 @Composable
 internal fun ModelsDivider(startIndent: Dp = 0.dp) {
-    Spacer(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = startIndent)
-            .height(PiSpacing.hairlineThin)
-            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.52f)),
-    )
+    PiHairline(insetStart = startIndent)
 }
 
 // ------------------------------------------------------------------ 输入
@@ -502,7 +467,7 @@ internal fun LabeledField(
                             Box(
                                 modifier = Modifier
                                     .size(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(PiShapes.tag)
                                     .piClickable(
                                         pressedScale = PiMotion.pressScaleStrong,
                                         haptic = PiHaptic.Tick,
@@ -563,7 +528,7 @@ internal fun FormActionChip(
         modifier = Modifier
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(8.dp),
+                shape = PiShapes.chip,
                 containerColor = container,
                 borderColor = border,
                 enabled = enabled && !loading,
@@ -571,7 +536,7 @@ internal fun FormActionChip(
                 haptic = PiHaptic.Tick,
                 onClick = onClick,
             )
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -607,7 +572,7 @@ internal fun FormBanner(
     onAction: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = PiShapes.cardInner
     val bg = tone.copy(alpha = 0.08f)
     val border = tone.copy(alpha = 0.38f)
     val boxMod = modifier.fillMaxWidth().let { m ->
@@ -681,7 +646,7 @@ internal fun FormBanner(
 
 // ------------------------------------------------------------------ 按钮层级（带轻触反馈）
 
-/** 主操作按钮：accent 实底。支持行内胶囊或整宽主 CTA。 */
+/** 主操作按钮：accent 实底，统一使用 Design System 3.0 [PiShapes.button] 与 44dp 主触控高度。 */
 @Composable
 internal fun PrimaryAction(
     text: String,
@@ -691,10 +656,10 @@ internal fun PrimaryAction(
     fullWidth: Boolean = false,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.button
     Box(
         modifier = modifier
-            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 40.dp) else Modifier.heightIn(min = 36.dp))
+            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 44.dp) else Modifier.heightIn(min = 36.dp))
             .piInteractiveSurface(
                 depth = PiDepth.Raised,
                 shape = shape,
@@ -704,9 +669,8 @@ internal fun PrimaryAction(
                 pressedScale = PiMotion.pressScale,
                 haptic = PiHaptic.Confirm,
                 onClick = onClick,
-            
             )
-            .padding(horizontal = 16.dp, vertical = if (fullWidth) 10.dp else 8.dp),
+            .padding(horizontal = 16.dp, vertical = if (fullWidth) 11.dp else 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -728,10 +692,10 @@ internal fun SecondaryAction(
     enabled: Boolean = true,
     fullWidth: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.button
     Box(
         modifier = modifier
-            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 40.dp) else Modifier.heightIn(min = 36.dp))
+            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 44.dp) else Modifier.heightIn(min = 36.dp))
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
                 shape = shape,
@@ -741,9 +705,8 @@ internal fun SecondaryAction(
                 pressedScale = PiMotion.pressScale,
                 haptic = PiHaptic.Tick,
                 onClick = onClick,
-            
             )
-            .padding(horizontal = 14.dp, vertical = if (fullWidth) 9.dp else 8.dp),
+            .padding(horizontal = 14.dp, vertical = if (fullWidth) 10.dp else 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -765,11 +728,11 @@ internal fun DestructiveAction(
     enabled: Boolean = true,
     fullWidth: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.button
     val err = PiTheme.palette.error
     Box(
         modifier = modifier
-            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 40.dp) else Modifier.heightIn(min = 36.dp))
+            .then(if (fullWidth) Modifier.fillMaxWidth().heightIn(min = 44.dp) else Modifier.heightIn(min = 36.dp))
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
                 shape = shape,
@@ -779,9 +742,8 @@ internal fun DestructiveAction(
                 pressedScale = PiMotion.pressScale,
                 haptic = PiHaptic.Reject,
                 onClick = onClick,
-            
             )
-            .padding(horizontal = 14.dp, vertical = if (fullWidth) 9.dp else 8.dp),
+            .padding(horizontal = 14.dp, vertical = if (fullWidth) 10.dp else 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

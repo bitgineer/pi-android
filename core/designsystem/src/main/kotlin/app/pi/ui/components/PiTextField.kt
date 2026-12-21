@@ -58,12 +58,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.pi.i18n.tr
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 
-private val FIELD_SHAPE = RoundedCornerShape(12.dp)
-private val SEARCH_SHAPE = RoundedCornerShape(14.dp)
+private val FIELD_SHAPE = PiShapes.field
+private val SEARCH_SHAPE = PiShapes.field
 
 private fun KeyboardActions.toKeyboardActionHandler(imeAction: ImeAction): KeyboardActionHandler? {
     if (this == KeyboardActions.Default) return null
