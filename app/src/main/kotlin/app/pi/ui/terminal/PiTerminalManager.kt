@@ -253,6 +253,7 @@ object PiTerminalManager {
                 tabs.add(tab)
                 activeTabId = id
                 lastPalette?.applyTo(session.emulator)
+                syncServiceTerminalCount()
             } catch (t: Throwable) {
                 t.rethrowIfCancellation()
                 Log.w(TAG, "创建终端标签失败", t)
@@ -287,6 +288,7 @@ object PiTerminalManager {
         if (activeTabId == tabId) {
             activeTabId = tabs.getOrNull(index.coerceAtMost(tabs.lastIndex))?.id
         }
+        syncServiceTerminalCount()
     }
 
     /** Close all open terminal tabs (e.g. when switching between Ubuntu and Termux). */
@@ -297,6 +299,11 @@ object PiTerminalManager {
         for (tab in existing) {
             terminateSession(tab)
         }
+        syncServiceTerminalCount()
+    }
+
+    private fun syncServiceTerminalCount() {
+        app.pi.service.PiEngineService.reportTerminalSessions(runningCount)
     }
 
     fun pasteToActive(context: Context) {
@@ -338,6 +345,7 @@ object PiTerminalManager {
     private fun terminateSession(tab: Tab) {
         val pid = tab.session.pid
         tab.running = false
+        syncServiceTerminalCount()
         runCatching { tab.session.finishIfRunning() }
         // libtermux.so 的 createSubprocess 已调用 setsid()，所以 pid 同时是整个子进程组的 pgid；
         // 向 -pid 补发 SIGHUP/SIGKILL 确保 proot / proroot / tawcroot 及其子进程树干净退出、不留孤儿。
@@ -427,6 +435,7 @@ object PiTerminalManager {
                 if (tab != null) {
                     tab.running = false
                     tab.exitCode = code
+                    syncServiceTerminalCount()
                     tab.prorootHandle?.let { h ->
                         Thread({ runCatching { h.deleteConfig() } }, "pi-term-exit-clean").apply {
                             isDaemon = true

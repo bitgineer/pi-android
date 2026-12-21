@@ -88,8 +88,8 @@ object EngineExitCause {
         return when {
             exitCode == 0 -> null
             exitCode > 128 ->
-                "引擎被系统终止（退出码 $exitCode），最常见的来源是内存不足。请关掉其它 App、" +
-                    "少开大会话后重试。"
+                "引擎被系统强制终止（退出码 $exitCode），常见原因是系统后台冻结、Android 子进程限制或内存紧张。" +
+                    "请检查「后台运行权限」设为电池无限制并停用子进程限制。"
             exitCode == 1 ->
                 "引擎以退出码 1 退出，但这次没有向 stderr 写下原因。这类无输出的退出最常见的是" +
                     "Linux 兼容层启动失败，或引擎被系统杀死。"

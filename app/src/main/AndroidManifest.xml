@@ -5,6 +5,7 @@
     <!-- The agent talks to LLM providers over the network. No inbound ports. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <!-- Long turns and hardware video exports must survive the screen going off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -123,6 +124,7 @@
         <service
             android:name=".service.PiEngineService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse|mediaProcessing">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

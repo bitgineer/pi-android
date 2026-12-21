@@ -325,9 +325,46 @@ for (const decomposed of [
   check(`Decomposed module present: ${decomposed}`, existsSync(join(repo, decomposed)), `Missing ${decomposed}`);
 }
 
+// 12: Dual-system (Ubuntu + Termux) background survival & zero-session-loss recovery invariants
+const engineServiceKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/service/PiEngineService.kt"), "utf8");
+check(
+  "PiEngineService.kt BIND_IMPORTANT, WifiLock, WakeLock renewal & Android 15+ FGS timeout demotion",
+  engineServiceKt.includes("BIND_IMPORTANT") &&
+    engineServiceKt.includes("WifiManager.WifiLock") &&
+    engineServiceKt.includes("WAKE_LOCK_RENEW_INTERVAL_MS") &&
+    engineServiceKt.includes("shouldDemoteMediaTimeoutToSpecialUse") &&
+    manifestXml.includes('android:stopWithTask="false"'),
+  "PiEngineService must maintain BIND_IMPORTANT binding, WifiLock, rolling WakeLock renewal, stopWithTask=false, and MEDIA_PROCESSING->SPECIAL_USE timeout demotion",
+);
+
+const termManagerKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/ui/terminal/PiTerminalManager.kt"), "utf8");
+check(
+  "PiTerminalManager.kt reports live terminal count to PiEngineService",
+  termManagerKt.includes("PiEngineService.reportTerminalSessions("),
+  "PiTerminalManager must keep PiEngineService foreground protection active while terminal sessions are running",
+);
+
+check(
+  "PiEngineHost.kt applies V8 memory caps, Termux tree tracking & Root/Shizuku immunity to BOTH systems",
+  hostKt.includes("NodeMemoryPolicy.nodeV8Flags(") &&
+    hostKt.includes("termuxRootPid") &&
+    hostKt.includes("BackgroundProtection.applyProcessImmunityAsync("),
+  "PiEngineHost must apply NodeMemoryPolicy flags/env, Termux process-tree tracking, and BackgroundProtection.applyProcessImmunityAsync across Ubuntu and Termux",
+);
+
+check(
+  "PiSessionEngineOps.kt pins session on crash recovery and defers while backgrounded",
+  engineOpsKt.includes("EngineCrashRecovery.Decision.DeferUntilForeground") &&
+    engineOpsKt.includes("pinnedResume =") &&
+    engineOpsKt.includes("preserveTranscript = true") &&
+    mainActKt.includes("onAppForegrounded()"),
+  "PiSessionEngineOps must defer crash recovery while backgrounded and pin recovery to the exact same session with preserved transcript",
+);
+
 if (failures.length > 0) {
   console.error("startup-perf check FAILED:");
   for (const f of failures) console.error("  - " + f);
   process.exit(1);
 }
-console.log("startup-perf: OK (all cold-startup, scroll-stability & 2027 Android invariants verified)");
+console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival & 2027 Android invariants verified)");
+

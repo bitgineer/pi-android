@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.computedStateOf
 import androidx.compose.runtime.getValue
@@ -50,12 +51,16 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pi.BuildConfig
 import app.pi.engine.EngineExitCause
 import app.pi.engine.PiEngineSession
 import app.pi.i18n.PiLocale
 import app.pi.i18n.tr
+import app.pi.service.BackgroundProtection
 import app.pi.ui.components.PiIcons
 import app.pi.packages.EngineRestartCoordinator
 import app.pi.runtime.EnvironmentCheck
@@ -153,6 +158,9 @@ fun RuntimeEngineScreen(
     var availability by remember { mutableStateOf<Map<GuestEngine, RuntimeSelection.Availability>>(emptyMap()) }
     var storage by remember { mutableStateOf<RuntimeFacts.StorageBreakdown?>(null) }
     var storageScanning by remember { mutableStateOf(true) }
+    var bgStatus by remember { mutableStateOf<BackgroundProtection.Status?>(null) }
+    var bgRefreshEpoch by remember { mutableIntStateOf(0) }
+    var bgHardeningBusy by remember { mutableStateOf(false) }
 
     var bannerText by remember { mutableStateOf<String?>(null) }
     var bannerIsWarning by remember { mutableStateOf(false) }
@@ -172,6 +180,17 @@ fun RuntimeEngineScreen(
     var confirmRepair by remember { mutableStateOf(false) }
     var confirmRebuild by remember { mutableStateOf(false) }
     var confirmUninstallTermux by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                bgRefreshEpoch++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun setNotice(text: String, warning: Boolean = false) {
         bannerText = text
@@ -230,6 +249,13 @@ fun RuntimeEngineScreen(
         }
         if (measured != null) storage = measured
         storageScanning = false
+    }
+
+    // 3) Background permissions audit (re-checked automatically when returning from Android Settings).
+    LaunchedEffect(bgRefreshEpoch, refreshEpoch) {
+        bgStatus = withContext(Dispatchers.IO) {
+            runCatching { BackgroundProtection.audit(context) }.getOrNull()
+        }
     }
 
     val liveState = engineState()
@@ -425,6 +451,48 @@ fun RuntimeEngineScreen(
                         report = envCheckReport,
                         activeSystem = activeSystem,
                         onDismiss = { envCheckReport = null },
+                    )
+                }
+            }
+
+            // =================================================================
+            // 1b. Minimal Background Permissions Card (3 system permissions)
+            // =================================================================
+            bgStatus?.let { status ->
+                item(key = "bg-permissions", contentType = "card") {
+                    BackgroundPermissionsCard(
+                        status = status,
+                        hardeningBusy = bgHardeningBusy,
+                        onBatteryClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (status.ignoringBatteryOptimizations) {
+                                BackgroundProtection.openOemBackgroundSettings(context)
+                            } else {
+                                BackgroundProtection.requestIgnoreBatteryOptimizations(context)
+                            }
+                        },
+                        onNotificationClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            BackgroundProtection.openNotificationSettings(context)
+                        },
+                        onChildProcessClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (status.rootAvailable || status.shizukuReady) {
+                                if (!bgHardeningBusy) {
+                                    bgHardeningBusy = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            BackgroundProtection.applyPrivilegedHardening(context)
+                                        }
+                                        bgHardeningBusy = false
+                                        bgRefreshEpoch++
+                                        setNotice(res.detail, warning = !res.ok)
+                                    }
+                                }
+                            } else {
+                                BackgroundProtection.openDeveloperOptions(context)
+                            }
+                        },
                     )
                 }
             }
@@ -1903,6 +1971,187 @@ private fun MaintenanceRow(
                 color = palette.muted,
             )
         }
+    }
+}
+
+@Composable
+private fun BackgroundPermissionsCard(
+    status: BackgroundProtection.Status,
+    hardeningBusy: Boolean,
+    onBatteryClick: () -> Unit,
+    onNotificationClick: () -> Unit,
+    onChildProcessClick: () -> Unit,
+) {
+    val palette = PiTheme.palette
+    val showThirdRow = status.sdkRequiresPhantomControl || status.rootAvailable || status.shizukuReady
+    var userToggledExpanded by remember { mutableStateOf<Boolean?>(null) }
+    val expanded = userToggledExpanded ?: !status.allPermissionsReady
+
+    ModelsCard {
+        Column(Modifier.fillMaxWidth()) {
+            // Header row: single compact green line when all ready; expands to the 3 system permissions.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { userToggledExpanded = !expanded }
+                    .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = if (status.allPermissionsReady) PiIcons.CheckCircle else PiIcons.Warning,
+                    contentDescription = null,
+                    tint = if (status.allPermissionsReady) palette.success else palette.warning,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        tr("后台运行权限", "Background Permissions"),
+                        style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                        color = palette.text,
+                    )
+                    if (!expanded) {
+                        val summary = when {
+                            status.oomProtectedPids > 0 ->
+                                tr("已全部就绪 · Root 内核免杀生效中", "All ready · Root OOM shield active")
+                            status.allPermissionsReady ->
+                                tr("已全部就绪 · 默认最高后台保护", "All ready · Maximum protection active")
+                            else ->
+                                tr("点击展开查看缺失的系统权限", "Tap to grant missing system permissions")
+                        }
+                        Text(
+                            summary,
+                            style = PiTheme.text.meta,
+                            color = palette.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (status.allPermissionsReady) {
+                    TagPill(
+                        text = tr("已就绪", "Ready"),
+                        color = palette.success,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) PiIcons.ExpandLess else PiIcons.ExpandMore,
+                    contentDescription = null,
+                    tint = palette.muted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            if (expanded) {
+                ModelsDivider()
+
+                // 1) Ignore Battery Optimizations
+                BackgroundPermissionRow(
+                    title = tr("忽略电池优化", "Unrestricted Battery"),
+                    subtitle = if (status.ignoringBatteryOptimizations) {
+                        tr("已允许后台无限制运行（点此可核对厂商省电设置）", "Unrestricted background allowed (tap for OEM settings)")
+                    } else {
+                        tr("允许后台无限制耗电，防止切出后被系统冻结", "Allow unrestricted battery to stop background freezes")
+                    },
+                    tagText = if (status.ignoringBatteryOptimizations) tr("已允许", "Allowed") else tr("去开启", "Allow"),
+                    tagColor = if (status.ignoringBatteryOptimizations) palette.success else palette.warning,
+                    onClick = onBatteryClick,
+                )
+
+                ModelsDivider()
+
+                // 2) Persistent Foreground Notification
+                BackgroundPermissionRow(
+                    title = tr("后台常驻通知", "Background Notification"),
+                    subtitle = if (status.notificationsEnabled) {
+                        tr("前台保活服务已处于最高进程优先级", "Foreground keep-alive service running at top priority")
+                    } else {
+                        tr("开启通知以维持前台保活服务不被系统降权", "Enable notifications to keep foreground priority")
+                    },
+                    tagText = if (status.notificationsEnabled) tr("已允许", "Allowed") else tr("去开启", "Allow"),
+                    tagColor = if (status.notificationsEnabled) palette.success else palette.warning,
+                    onClick = onNotificationClick,
+                )
+
+                // 3) Child-Process / Phantom Process Limit (Android 12+ or Root/Shizuku)
+                if (showThirdRow) {
+                    ModelsDivider()
+                    val privileged = status.rootAvailable || status.shizukuReady
+                    val privilegedDone = status.childProcessProtected && (!status.rootAvailable || status.oomProtectedPids > 0)
+                    val thirdSubtitle = when {
+                        status.rootAvailable && status.oomProtectedPids > 0 ->
+                            tr("已通过 Root 写入内核免杀 (-1000) 并解除子进程限制", "Root OOM shield (-1000) and child-process unlock active")
+                        status.rootAvailable ->
+                            tr("检测到 Root，点击立即写入内核免杀 (-1000) 并解除限制", "Root detected; tap to apply kernel OOM shield (-1000)")
+                        status.shizukuReady && status.phantomMonitorDisabled ->
+                            tr("已通过 Shizuku 解除子进程限制并加入后台白名单", "Child-process limit lifted & whitelisted via Shizuku")
+                        status.shizukuReady ->
+                            tr("检测到 Shizuku，点击一键解除子进程限制", "Shizuku ready; tap to lift child-process limit")
+                        status.phantomMonitorDisabled ->
+                            tr("已停用系统子进程限制", "Child-process restrictions disabled")
+                        else ->
+                            tr("在「开发者选项」中打开「停用子进程限制」", "Enable \"Disable child process restrictions\" in Developer Options")
+                    }
+                    val thirdTagText = when {
+                        hardeningBusy -> tr("加固中…", "Applying…")
+                        privileged && privilegedDone ->
+                            if (status.rootAvailable) tr("Root 已加固", "Root Shield") else tr("Shizuku 已加固", "Shizuku Active")
+                        privileged -> tr("一键加固", "Apply")
+                        status.phantomMonitorDisabled -> tr("已解除", "Lifted")
+                        else -> tr("去设置", "Open")
+                    }
+                    val thirdTagColor = when {
+                        hardeningBusy -> palette.accent
+                        privileged && privilegedDone -> palette.success
+                        privileged -> palette.accent
+                        status.phantomMonitorDisabled -> palette.success
+                        else -> palette.warning
+                    }
+                    BackgroundPermissionRow(
+                        title = tr("解除后台子进程限制", "Disable Child-Process Limit"),
+                        subtitle = thirdSubtitle,
+                        tagText = thirdTagText,
+                        tagColor = thirdTagColor,
+                        enabled = !hardeningBusy,
+                        onClick = onChildProcessClick,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundPermissionRow(
+    title: String,
+    subtitle: String,
+    tagText: String,
+    tagColor: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val palette = PiTheme.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                color = palette.text,
+            )
+            Text(
+                subtitle,
+                style = PiTheme.text.meta,
+                color = palette.muted,
+            )
+        }
+        TagPill(text = tagText, color = tagColor)
     }
 }
 

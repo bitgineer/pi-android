@@ -355,7 +355,8 @@ internal fun PiSessionViewModel.ensureKeepAliveRunningImpl() {
     val alive = session != null ||
         engineTransition ||
         current.boot is Boot.Working ||
-        turnRunning()
+        turnRunning() ||
+        app.pi.ui.terminal.PiTerminalManager.runningCount > 0
     if (alive) {
         startEngineService()
         reportWakeLockNeed()
@@ -363,12 +364,49 @@ internal fun PiSessionViewModel.ensureKeepAliveRunningImpl() {
 }
 
 /**
+ * Called from `MainActivity.onStart()` whenever the user brings Pi back to the foreground:
+ *  1. Re-asserts foreground service, BIND_IMPORTANT binding, WakeLock, and WifiLock.
+ *  2. If Android/OEM killed the engine while backgrounded, immediately reconnects pinned to
+ *     the EXACT same session (never creating a blank new session and never wiping the screen).
+ */
+internal fun PiSessionViewModel.onAppForegroundedImpl() {
+    ensureKeepAliveRunningImpl()
+    val pending = pendingCrashRecovery ?: return
+    if (session != null || engineTransition || bootInFlight) {
+        pendingCrashRecovery = null
+        return
+    }
+    pendingCrashRecovery = null
+    autoEngineRestarts += 1
+    val codeLabel = pending.exitCode?.let { "（退出码 $it）" } ?: ""
+    val codeLabelEn = pending.exitCode?.let { " (exit $it)" } ?: ""
+    val msg = if (pending.wasTurnRunning) {
+        tr(
+            "后台运行期间引擎被系统终止$codeLabel，正在接回原会话；请检查「引擎与运行环境 → 后台运行权限」。",
+            "Engine was terminated in the background$codeLabelEn; reconnecting to your session. Check Engine & Runtime → Background Permissions.",
+        )
+    } else {
+        tr(
+            "后台期间引擎已被系统回收$codeLabel，正在接回原会话…",
+            "Engine was reclaimed while backgrounded$codeLabelEn; reconnecting to your session…",
+        )
+    }
+    pushNotice(msg, Notice.Tone.Warning)
+    boot(
+        targetSystemOverride = pending.system,
+        pinnedResume = pending.resumeTarget,
+        preserveTranscript = true,
+    )
+}
+
+/**
  * Synchronize the always-on foreground keep-alive service with engine liveness.
  * Foreground protection stays unconditionally active whenever the engine is alive,
- * booting, or running a turn, and only stops once the engine is genuinely stopped.
+ * booting, running a turn, or hosting active terminal tabs, and only stops once stopped.
  */
 internal fun PiSessionViewModel.syncEngineService(engineAttached: Boolean, bootInProgress: Boolean) {
-    if (PiEngineLifecyclePolicy.shouldServiceRun(true, engineAttached, bootInProgress, turnRunning())) {
+    val terminalsActive = app.pi.ui.terminal.PiTerminalManager.runningCount > 0
+    if (PiEngineLifecyclePolicy.shouldServiceRun(true, engineAttached, bootInProgress, turnRunning(), terminalSessionsActive = terminalsActive)) {
         startEngineService()
         return
     }
@@ -428,11 +466,14 @@ internal fun PiSessionViewModel.reportWakeLockNeed() {
     val booting = engineTransition ||
         current.boot is Boot.Working ||
         current.engine == PiEngineSession.EngineState.Starting
+    val terminalsActive = app.pi.ui.terminal.PiTerminalManager.runningCount > 0
     val active = PiEngineLifecyclePolicy.shouldHoldWakeLock(
         booting = booting,
         turnRunning = current.engine == PiEngineSession.EngineState.Busy ||
             current.streaming ||
             current.busy != null,
+        terminalSessionsActive = terminalsActive,
+        engineAttached = session != null,
     )
     val status = deriveAgentStatus(current, booting)
     if (reportedWork == active && reportedAgentStatus == status) return
@@ -595,6 +636,8 @@ internal fun PiSessionViewModel.bootImpl(
     targetSystemOverride: app.pi.runtime.termux.GuestSystem? = null,
     awaitHandshake: Boolean = false,
     allowFromWorking: Boolean = false,
+    pinnedResume: ResumeTarget? = null,
+    preserveTranscript: Boolean = false,
 ) {
     if (bootInFlight || (!allowFromWorking && _state.value.boot is Boot.Working)) return
     if (!rebuild && !forceRepair) {
@@ -606,6 +649,7 @@ internal fun PiSessionViewModel.bootImpl(
             return
         }
     }
+    pendingCrashRecovery = null
     bootInFlight = true
     val retryMode = if (rebuild) {
         RetryMode.Plain
@@ -649,7 +693,13 @@ internal fun PiSessionViewModel.bootImpl(
         _state.update { s -> s.copy(prefs = prefs) }
         startEngineService()
         engineTransition = true
-        val launchOptions = withContext(Dispatchers.IO) { launchOptions(store = targetStore) }
+        val launchOptions = withContext(Dispatchers.IO) {
+            when (pinnedResume) {
+                is ResumeTarget.ById -> launchOptions(continueSessionId = pinnedResume.id, store = targetStore)
+                is ResumeTarget.ByPath -> launchOptions(resumeSessionPath = pinnedResume.guestPath, store = targetStore)
+                ResumeTarget.None, null -> launchOptions(store = targetStore)
+            }
+        }
         reportExtensionArgsRefusal(launchOptions)
         val verifyHandshake = awaitHandshake || switchSnapshot.isSwitching
         val boot = try {
@@ -678,7 +728,7 @@ internal fun PiSessionViewModel.bootImpl(
                 if (systemChanged) {
                     resetStateForSystemChange(application)
                 }
-                attach(boot.session)
+                attach(boot.session, preserveTranscript = preserveTranscript && !systemChanged)
             }
             is PiEngineHost.Boot.Failed -> {
                 val fallback = withContext(Dispatchers.IO) { computeFallbackOption(boot.system) }
@@ -801,7 +851,10 @@ internal suspend fun PiSessionViewModel.restartEngineImpl(
     return result.asOutcome()
 }
 
-internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
+internal fun PiSessionViewModel.attach(
+    engine: PiEngineSession,
+    preserveTranscript: Boolean = false,
+) {
     // Anything still pending belongs to the *previous* engine (a boot after a
     // failure, or a restart). It can never be answered now, so answer it
     // cancelled against the old session before this one's events arrive —
@@ -979,7 +1032,7 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
     // 也不能让一段已经不属于当前引擎的对话继续显示。
     _state.update { s -> s.copy(
         boot = Boot.Ready,
-        transcript = emptyList(),
+        transcript = if (preserveTranscript) s.transcript else emptyList(),
         revision = 0,
         streaming = false,
         busy = null,
@@ -1114,6 +1167,11 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                     }
                 } else {
                     val capturedStderr = engine.stderrSnapshot()
+                    val wasTurnActive = wasEngineState == PiEngineSession.EngineState.Busy ||
+                        _state.value.streaming ||
+                        _state.value.busy != null
+                    val pinnedResume = resumeTarget()
+                    val activeSys = host.activeSystem
                     lastEngineExit = EngineDiagnostics(
                         state = engineState.name,
                         exitCode = engine.lastExitCode,
@@ -1127,12 +1185,12 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                         attempts = autoEngineRestarts,
                         exitCode = engine.lastExitCode,
                         stderr = capturedStderr,
+                        appInForeground = app.pi.PiActivityTracker.isForeground,
                     )
-                    val autoRestarting = recovery == EngineCrashRecovery.Decision.Restart
-                    val failedBoot = if (autoRestarting) {
+                    val failedBoot = if (recovery != EngineCrashRecovery.Decision.GiveUp) {
                         null
                     } else {
-                        val fallback = withContext(Dispatchers.IO) { computeFallbackOption(host.activeSystem) }
+                        val fallback = withContext(Dispatchers.IO) { computeFallbackOption(activeSys) }
                         Boot.Failed(
                             failure = EngineFailureClassify.exit(
                                 exitCode = engine.lastExitCode,
@@ -1142,7 +1200,7 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                                     capturedStderr,
                                     extensionArgsStore.read(),
                                 ),
-                                system = host.activeSystem,
+                                system = activeSys,
                             ),
                             fallback = fallback,
                         )
@@ -1155,18 +1213,45 @@ internal fun PiSessionViewModel.attach(engine: PiEngineSession) {
                             boot = failedBoot ?: s.boot,
                         )
                     }
-                    if (autoRestarting) {
-                        autoEngineRestarts += 1
-                        pushNotice(
-                            tr("引擎连接中断，正在自动恢复…", "Engine disconnected; restoring automatically…"),
-                            Notice.Tone.Warning,
-                        )
-                        viewModelScope.launch {
-                            delay(EngineCrashRecovery.RESTART_DELAY_MS)
-                            if (session == null && !engineTransition) runSuspendCatching { boot() }
+                    when (recovery) {
+                        EngineCrashRecovery.Decision.DeferUntilForeground -> {
+                            // Do NOT respawn into a frozen background cgroup; pin the exact
+                            // session and reconnect seamlessly the moment the user returns.
+                            pendingCrashRecovery = app.pi.domain.EngineRuntimeRepository.PendingCrashRecovery(
+                                resumeTarget = pinnedResume,
+                                system = activeSys,
+                                wasTurnRunning = wasTurnActive,
+                                exitCode = engine.lastExitCode,
+                                stderr = capturedStderr.ifBlank { null },
+                            )
                         }
-                    } else {
-                        syncEngineService(engineAttached = false, bootInProgress = false)
+                        EngineCrashRecovery.Decision.RestartNow -> {
+                            autoEngineRestarts += 1
+                            val noticeMsg = if (wasTurnActive && EngineCrashRecovery.isLikelySystemKill(engine.lastExitCode, capturedStderr)) {
+                                tr(
+                                    "引擎被系统终止（退出码 ${engine.lastExitCode ?: "未知"}），正在接回原会话；请检查「后台运行权限」。",
+                                    "Engine was terminated by system (exit ${engine.lastExitCode ?: "unknown"}); reconnecting to your session.",
+                                )
+                            } else {
+                                tr("引擎连接中断，正在接回原会话…", "Engine disconnected; reconnecting to your session…")
+                            }
+                            pushNotice(noticeMsg, Notice.Tone.Warning)
+                            viewModelScope.launch {
+                                delay(EngineCrashRecovery.RESTART_DELAY_MS)
+                                if (session == null && !engineTransition) {
+                                    runSuspendCatching {
+                                        boot(
+                                            targetSystemOverride = activeSys,
+                                            pinnedResume = pinnedResume,
+                                            preserveTranscript = true,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        EngineCrashRecovery.Decision.GiveUp -> {
+                            syncEngineService(engineAttached = false, bootInProgress = false)
+                        }
                     }
                 }
             }

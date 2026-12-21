@@ -371,16 +371,16 @@ object EngineFailureClassify {
                 system = system,
                 title = tr("引擎进程被系统终止", "Engine Terminated by System"),
                 explanation = tr(
-                    "进程被 Android 系统直接回收（无退出码或 137 / 143），常见于后台内存紧张或运行大型构建任务。点击下方按钮即可快速恢复。",
-                    "Android terminated the engine process (no exit code or 137 / 143), typically due to memory pressure during heavy builds. Tap Restart to recover.",
+                    "进程被 Android 或系统后台策略强杀（退出码 ${exitCode ?: "无"}），常见原因是后台电池限制、Android 子进程数量限制或系统内存不足。建议前往「设置 → 引擎与运行环境 → 后台运行权限」开启无限制保护。",
+                    "Android or OEM background management terminated the engine (exit ${exitCode ?: "none"}), usually due to battery restrictions, child-process limits, or memory pressure. Open Settings → Engine & Runtime → Background Permissions to allow unrestricted execution.",
                 ),
                 detail = detail,
                 stageLabel = tr("系统进程回收", "System Process Kill"),
                 primaryActionLabel = tr("重新启动引擎", "Restart Engine"),
                 secondaryAction = null,
                 footnote = tr(
-                    "运行环境完好，会话、队列和已写入的文件都完整保留。",
-                    "The runtime environment is intact; sessions, queues, and written files are preserved.",
+                    "运行环境完好，原会话与已写入的文件都完整保留，重启后会接回原会话。",
+                    "The runtime environment is intact; your session and files are preserved.",
                 ),
             )
         }

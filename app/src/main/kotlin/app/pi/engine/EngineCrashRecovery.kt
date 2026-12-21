@@ -11,8 +11,9 @@ package app.pi.engine
 internal object EngineCrashRecovery {
 
     /**
-     * At most one silent automatic recovery attempt per consecutive unexpected crash.
-     * Eliminates repetitive "第 1 次 / 第 2 次自动重启" toast spam while still healing single LMK kills.
+     * At most one automatic recovery attempt per consecutive unexpected crash.
+     * Eliminates repetitive restart loops while seamlessly re-attaching the exact same session
+     * after a single OS kill.
      */
     const val MAX_AUTO_RESTARTS: Int = 1
 
@@ -20,18 +21,36 @@ internal object EngineCrashRecovery {
     const val RESTART_DELAY_MS: Long = 800L
 
     enum class Decision {
-        /** Quietly respawn the active system's engine once. */
-        Restart,
+        /** App is visible in foreground: quietly respawn pinned to the exact same session once. */
+        RestartNow,
+
+        /**
+         * App is backgrounded: do NOT spawn a new engine into the frozen background cgroup.
+         * Hold the pinned session target and seamlessly reconnect the instant the user returns.
+         */
+        DeferUntilForeground,
 
         /** Hand control to the user via the failure recovery card (Retry / Switch System). */
         GiveUp,
     }
 
-    fun decide(attempts: Int, exitCode: Int?, stderr: String?): Decision {
+    fun decide(
+        attempts: Int,
+        exitCode: Int?,
+        stderr: String?,
+        appInForeground: Boolean = true,
+    ): Decision {
         if (attempts >= MAX_AUTO_RESTARTS) return Decision.GiveUp
         if (exitCode == 126 || exitCode == 127) return Decision.GiveUp
         if (isConfigurationFailure(stderr)) return Decision.GiveUp
-        return Decision.Restart
+        return if (appInForeground) Decision.RestartNow else Decision.DeferUntilForeground
+    }
+
+    /** True when the exit looks like an external OS SIGKILL/SIGTERM (137/143/null) rather than V8 OOM. */
+    fun isLikelySystemKill(exitCode: Int?, stderr: String?): Boolean {
+        val text = stderr.orEmpty()
+        if (text.contains("heap out of memory") || text.contains("FATAL ERROR")) return false
+        return exitCode == null || exitCode == 137 || exitCode == 143
     }
 
     fun isConfigurationFailure(stderr: String?): Boolean {

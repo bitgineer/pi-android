@@ -100,19 +100,47 @@ class PiEngineHost(private val appContext: Context) {
     @Volatile
     private var engineLaunch: ProrootLaunchHandle? = null
 
+    /** Root PID & `/proc/<pid>/stat` startTime for native Termux engine process-tree reaping. */
+    @Volatile
+    private var termuxRootPid: Int? = null
+
+    @Volatile
+    private var termuxRootStartTime: Long? = null
+
+    /** Live root PID of the active engine (Ubuntu launcher or Termux node), or null when stopped. */
+    fun activeEnginePid(): Int? = engineLaunch?.launcherPid ?: termuxRootPid
+
+    private fun extractProcessPid(process: Process): Int? = runCatching {
+        var cls: Class<*>? = process.javaClass
+        while (cls != null) {
+            val field = runCatching { cls.getDeclaredField("pid") }.getOrNull()
+            if (field != null) {
+                field.isAccessible = true
+                return@runCatching (field.get(process) as? Number)?.toInt()
+            }
+            cls = cls.superclass
+        }
+        null
+    }.getOrNull()
+
+    private fun readProcStartTime(pid: Int): Long? = runCatching {
+        val stat = File("/proc/$pid/stat").readText()
+        app.pi.runtime.GuestProcessTree.parseStatStartTime(stat)
+    }.getOrNull()
+
     /**
-     * Freeze the engine's guest tree **now**, while the launcher is still alive.
-     *
-     * Must be called **before** whatever stops the engine: `closeAfterSettling()` ends in
-     * `process.destroy()`, and killing the launcher reparents its children to init, after
-     * which nothing can distinguish them from any other process
-     * ([GuestTreeReaper.capture]). The capture is a `/proc` read, so a caller that is
-     * about to await a settle can afford it.
+     * Freeze the engine's guest tree **now**, while the launcher/node is still alive.
+     * Covers BOTH Ubuntu (`ProrootLaunchHandle`) and Termux Native (`termuxRootPid`) so neither
+     * system ever leaks orphan child processes into Android's 32-process phantom limit.
      */
-    private fun captureEngineTree(launch: ProrootLaunchHandle?): GuestTreeReaper.Snapshot? {
-        val handle = launch ?: return null
-        val pid = handle.launcherPid ?: return null
-        return runSuspendCatching { GuestTreeReaper.capture(pid, handle.launcherStartTime) }.getOrNull()
+    private fun captureEngineTree(
+        launch: ProrootLaunchHandle?,
+        directPid: Int? = termuxRootPid,
+        directStartTime: Long? = termuxRootStartTime,
+    ): GuestTreeReaper.Snapshot? {
+        val pid = launch?.launcherPid ?: directPid ?: return null
+        val startTime = if (launch?.launcherPid != null) launch.launcherStartTime else directStartTime
+        return runSuspendCatching { GuestTreeReaper.capture(pid, startTime) }.getOrNull()
     }
 
     /**
@@ -554,6 +582,7 @@ class PiEngineHost(private val appContext: Context) {
             lastEngineEntry = chosen.first
             launchOptions = launch
 
+            val totalRamMb = NodeMemoryPolicy.readDeviceTotalRamMb(appContext)
             val guestArgv = SdkHostLaunch.argv(
                 cwd = guestWorkspace,
                 agentDir = targetGuestAgentDir,
@@ -561,6 +590,7 @@ class PiEngineHost(private val appContext: Context) {
                 piDir = engineRoot,
                 entry = sdkHostEntryFile ?: SdkHostLaunch.GUEST_ENTRY,
                 androidExtensions = androidExtEnabled,
+                nodeFlags = NodeMemoryPolicy.nodeV8Flags(totalRamMb),
             )
 
             val selection = RuntimeSelection.of(appContext, paths)
@@ -578,7 +608,7 @@ class PiEngineHost(private val appContext: Context) {
                 forEach { pair -> File(paths.rootfs, pair.second.removePrefix("/")).mkdirs() }
             }
             boundExternalHostPaths = extraBinds.map { it.first }.toSet()
-            val extraEnv = mapOf(
+            val extraEnv = NodeMemoryPolicy.runtimeEnv() + mapOf(
                 "PI_CODING_AGENT_DIR" to targetGuestAgentDir,
                 "PI_CODING_AGENT_SESSION_DIR" to targetSessionDir,
                 "PI_SKIP_VERSION_CHECK" to "1",
@@ -646,6 +676,10 @@ class PiEngineHost(private val appContext: Context) {
                     val handleForSession = engineHandle
                     handleForSession?.resolveLauncherPid(process = session.rawProcess)
                     engineLaunch = handleForSession
+                    termuxRootPid = null
+                    termuxRootStartTime = null
+                    val ubuntuRootPid = handleForSession?.launcherPid ?: extractProcessPid(session.rawProcess)
+                    app.pi.service.BackgroundProtection.applyProcessImmunityAsync(appContext, enginePid = ubuntuRootPid)
                     session.startHost(launch.toOpenArgs(sessionDir = targetSessionDir))
 
                     if (awaitHandshake) {
@@ -743,10 +777,14 @@ class PiEngineHost(private val appContext: Context) {
                 exitWatcherJob?.cancel()
                 exitWatcherJob = null
                 val previousLaunch = engineLaunch
-                val previousTree = captureEngineTree(previousLaunch)
+                val previousTmxPid = termuxRootPid
+                val previousTmxStart = termuxRootStartTime
+                val previousTree = captureEngineTree(previousLaunch, previousTmxPid, previousTmxStart)
                 runSuspendCatching { current.closeAfterSettling() }
                 reapEngineTree(previousTree, previousLaunch, "引擎重启（$reason）")
                 engineLaunch = null
+                termuxRootPid = null
+                termuxRootStartTime = null
                 _session.value = null
             }
 
@@ -779,10 +817,14 @@ class PiEngineHost(private val appContext: Context) {
             exitWatcherJob?.cancel()
             exitWatcherJob = null
             val launch = engineLaunch
-            val tree = captureEngineTree(launch)
+            val tmxPid = termuxRootPid
+            val tmxStart = termuxRootStartTime
+            val tree = captureEngineTree(launch, tmxPid, tmxStart)
             runSuspendCatching { current.closeAfterSettling() }
             reapEngineTree(tree, launch, "引擎停止")
             engineLaunch = null
+            termuxRootPid = null
+            termuxRootStartTime = null
             activeEngine = null
             _session.value = null
             true
@@ -955,6 +997,7 @@ class PiEngineHost(private val appContext: Context) {
         lastEngineEntry = entry
         launchOptions = launch
 
+        val totalRamMb = NodeMemoryPolicy.readDeviceTotalRamMb(appContext)
         val agentDir = termuxPaths.canonicalAgentDirPath()
         val sessionDir = "$agentDir/sessions"
         val guestArgv = SdkHostLaunch.argv(
@@ -965,9 +1008,10 @@ class PiEngineHost(private val appContext: Context) {
             entry = termuxPaths.canonicalSdkHostEntryPath(),
             androidExtensions = androidExtEnabled,
             node = termuxPaths.canonicalNodePath(),
+            nodeFlags = NodeMemoryPolicy.nodeV8Flags(totalRamMb),
         )
 
-        val extraEnv = mapOf(
+        val extraEnv = NodeMemoryPolicy.runtimeEnv() + mapOf(
             "PI_CODING_AGENT_DIR" to agentDir,
             "PI_CODING_AGENT_SESSION_DIR" to sessionDir,
             "PI_ANDROID_BRIDGE_FILE" to termuxPaths.canonicalBridgeFilePath(),
@@ -990,6 +1034,11 @@ class PiEngineHost(private val appContext: Context) {
                 activeEngine = null
                 session.onRecordProblem = { message -> Log.w(TAG, message) }
                 engineLaunch = null
+                val spawnedPid = extractProcessPid(session.rawProcess)
+                val spawnedStartTime = spawnedPid?.let(::readProcStartTime)
+                termuxRootPid = spawnedPid
+                termuxRootStartTime = spawnedStartTime
+                app.pi.service.BackgroundProtection.applyProcessImmunityAsync(appContext, enginePid = spawnedPid)
                 session.startHost(launch.toOpenArgs(sessionDir = sessionDir))
 
                 if (awaitHandshake) {
@@ -997,7 +1046,13 @@ class PiEngineHost(private val appContext: Context) {
                     if (handshake.isFailure) {
                         val err = handshake.exceptionOrNull()
                         val capturedStderr = session.stderrSnapshot()
+                        val tree = captureEngineTree(null, spawnedPid, spawnedStartTime)
                         runSuspendCatching { session.close() }
+                        reapEngineTree(tree, null, "Termux 握手失败回收进程树")
+                        if (termuxRootPid == spawnedPid) {
+                            termuxRootPid = null
+                            termuxRootStartTime = null
+                        }
                         publish(null)
                         val detailText = buildString {
                             append(err?.message ?: "Termux 宿主握手失败")
@@ -1028,6 +1083,14 @@ class PiEngineHost(private val appContext: Context) {
                             state = end.name,
                             stderrTail = session.stderrSnapshot(),
                         )
+                    }
+                    if (spawnedPid != null && termuxRootPid == spawnedPid) {
+                        val tree = captureEngineTree(null, spawnedPid, spawnedStartTime)
+                        reapEngineTree(tree, null, "Termux 引擎自行结束（$end）")
+                        if (termuxRootPid == spawnedPid) {
+                            termuxRootPid = null
+                            termuxRootStartTime = null
+                        }
                     }
                 }
                 publish(session)

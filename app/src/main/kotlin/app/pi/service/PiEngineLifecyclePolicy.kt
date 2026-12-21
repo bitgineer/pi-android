@@ -71,25 +71,31 @@ object PiEngineLifecyclePolicy {
     }
 
     /**
-     * Whether the CPU must stay awake: while the runtime is being unpacked and pi is
-     * starting (both are CPU-bound with nothing on screen), while a turn is running,
-     * or while a native hardware media/GPU job is exporting in the background.
-     *
-     * Deliberately **not** "while the service runs": an idle engine that is merely
-     * alive needs no CPU, and a lock held for hours is how a phone loses battery to
-     * an app that is doing nothing.
+     * Whether the CPU and Wi-Fi must stay awake:
+     *  - while the runtime is unpacking / booting,
+     *  - while an AI turn is actively running,
+     *  - while a native media/GPU job is rendering in the background,
+     *  - while an interactive terminal tab is running (e.g., dev server, build, SSH), OR
+     *  - whenever the local engine is attached and alive (always-on maximum protection against
+     *    HyperOS Millet / OEM Doze freezing of background Termux & Ubuntu Node processes).
      */
     fun shouldHoldWakeLock(
         booting: Boolean,
         turnRunning: Boolean,
         mediaJobsActive: Boolean = false,
-    ): Boolean = booting || turnRunning || mediaJobsActive
+        terminalSessionsActive: Boolean = false,
+        engineAttached: Boolean = false,
+    ): Boolean = booting ||
+        turnRunning ||
+        mediaJobsActive ||
+        terminalSessionsActive ||
+        engineAttached
 
     /**
      * Whether the foreground service should exist right now.
      *
-     * `keepAlive` is the user's switch (`app.runtime.keepAlive`); `turnRunning` and
-     * `mediaJobsActive` always keep foreground protection active while work is in flight.
+     * `keepAlive` is always enabled while an engine is alive; `turnRunning`, `mediaJobsActive`,
+     * and `terminalSessionsActive` also keep foreground protection active while work is in flight.
      */
     fun shouldServiceRun(
         keepAlive: Boolean,
@@ -97,25 +103,42 @@ object PiEngineLifecyclePolicy {
         bootInProgress: Boolean,
         turnRunning: Boolean = false,
         mediaJobsActive: Boolean = false,
-    ): Boolean = bootInProgress || mediaJobsActive || (engineAttached && (keepAlive || turnRunning))
+        terminalSessionsActive: Boolean = false,
+    ): Boolean = bootInProgress ||
+        mediaJobsActive ||
+        terminalSessionsActive ||
+        (engineAttached && (keepAlive || turnRunning))
+
+    /**
+     * Android 15+ (API 35+) enforces a 6-hour rolling quota on `FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING`,
+     * whereas `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` has no hard wall-clock timeout.
+     *
+     * When `onTimeout(startId, fgsType)` fires for `MEDIA_PROCESSING` while the engine still needs
+     * foreground protection, we MUST cancel media jobs and demote cleanly to `SPECIAL_USE` rather
+     * than tearing down the whole foreground service and leaving the engine unprotected.
+     */
+    fun shouldDemoteMediaTimeoutToSpecialUse(
+        timedOutFgsType: Int,
+        mediaProcessingTypeFlag: Int,
+        engineStillNeedsForeground: Boolean,
+    ): Boolean = engineStillNeedsForeground &&
+        mediaProcessingTypeFlag != 0 &&
+        (timedOutFgsType and mediaProcessingTypeFlag) != 0
+
+    /** Duration of each acquired PARTIAL_WAKE_LOCK lease (2 hours, renewed before expiry). */
+    const val WAKE_LOCK_LEASE_MS = 2L * 60L * 60L * 1000L
+
+    /** Rolling renewal cadence while WakeLock remains needed (90 minutes < 2-hour lease). */
+    const val WAKE_LOCK_RENEW_INTERVAL_MS = 90L * 60L * 1000L
 
     /**
      * How long a one-second countdown may sleep: up to the moment its displayed
      * number changes, never past the deadline it is counting down to.
      *
-     * pi's own countdown ticks with `setInterval(..., 1000)`
-     * (`modes/interactive/components/countdown-timer.ts:21`, disposed as soon as the
-     * count reaches zero at `:26-29`), i.e. once per displayed second. This app polls
-     * at a fixed 200 ms for the same display, which is five wake-ups per second that
-     * show the same number; aligning the sleep to the boundary keeps the display
-     * exact and the deadline exact (the caller breaks as soon as `remaining <= 0`)
-     * at one wake-up per displayed second.
-     *
      * @return 0 when there is nothing left to wait for, otherwise 1..1000 ms.
      */
     fun nextCountdownDelayMs(remainingMs: Long): Long {
         if (remainingMs <= 0L) return 0L
-        // What the countdown displays now — the same rounding the caller uses.
         val shownSeconds = (remainingMs + 999L) / 1000L
         val untilNextSecond = remainingMs - (shownSeconds - 1L) * 1000L
         return untilNextSecond.coerceIn(1L, MAX_COUNTDOWN_SLEEP_MS)

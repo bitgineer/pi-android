@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        ViewModelProvider(this)[PiSessionViewModel::class.java].ensureKeepAliveRunning()
+        ViewModelProvider(this)[PiSessionViewModel::class.java].onAppForegrounded()
     }
 
     override fun onTrimMemory(level: Int) {

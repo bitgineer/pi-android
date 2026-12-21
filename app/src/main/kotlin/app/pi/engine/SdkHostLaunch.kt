@@ -39,8 +39,10 @@ object SdkHostLaunch {
         entry: String = GUEST_ENTRY,
         androidExtensions: Boolean = true,
         node: String = NODE,
+        nodeFlags: List<String> = emptyList(),
     ): List<String> = buildList {
         add(node)
+        addAll(nodeFlags)
         add(entry)
         add("--cwd"); add(cwd)
         add("--agent-dir"); add(agentDir)
@@ -63,6 +65,7 @@ object SdkHostLaunch {
         entry: String = GUEST_ENTRY,
         androidExtensions: Boolean = true,
         node: String = NODE,
+        nodeFlags: List<String> = emptyList(),
     ): String = "exec " + argv(
         cwd = cwd,
         agentDir = agentDir,
@@ -72,5 +75,6 @@ object SdkHostLaunch {
         entry = entry,
         androidExtensions = androidExtensions,
         node = node,
+        nodeFlags = nodeFlags,
     ).joinToString(" ") { arg -> if (arg == node) arg else ShellQuote.quote(arg) }
 }

@@ -51,19 +51,25 @@ class PiApplication : Application() {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ENGINE) }
         val channel = NotificationChannel(
             CHANNEL_ENGINE,
             PiStrings.get(R.string.notif_channel_engine),
-            NotificationManager.IMPORTANCE_LOW,
+            NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
             description = PiStrings.get(R.string.notif_channel_engine_desc)
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
         }
         manager.createNotificationChannel(channel)
     }
 
     companion object {
-        const val CHANNEL_ENGINE = "pi.engine"
+        private const val LEGACY_CHANNEL_ENGINE = "pi.engine"
+        const val CHANNEL_ENGINE = "pi.engine.guard"
 
         lateinit var instance: PiApplication
             private set

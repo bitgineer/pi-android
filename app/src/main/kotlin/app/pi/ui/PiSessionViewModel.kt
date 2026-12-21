@@ -573,6 +573,10 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
         get() = engineRuntimeRepo.provisioningRepairAttempted
         set(value) { engineRuntimeRepo.provisioningRepairAttempted = value }
 
+    internal var pendingCrashRecovery: app.pi.domain.EngineRuntimeRepository.PendingCrashRecovery?
+        get() = engineRuntimeRepo.pendingCrashRecovery
+        set(value) { engineRuntimeRepo.pendingCrashRecovery = value }
+
     /**
      * pi's settings documents, addressed exactly as a desktop install has them.
      *
@@ -1066,6 +1070,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
 
 
     fun ensureKeepAliveRunning() = ensureKeepAliveRunningImpl()
+    fun onAppForegrounded() = onAppForegroundedImpl()
 
 
     /** 与 [reportWakeLockNeed] 同一组输入：引擎在忙、正在流式、或有一个工具在跑。 */
@@ -1175,7 +1180,17 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
         targetSystemOverride: app.pi.runtime.termux.GuestSystem? = null,
         awaitHandshake: Boolean = false,
         allowFromWorking: Boolean = false,
-    ) = bootImpl(rebuild, forceRepair, targetSystemOverride, awaitHandshake, allowFromWorking)
+        pinnedResume: ResumeTarget? = null,
+        preserveTranscript: Boolean = false,
+    ) = bootImpl(
+        rebuild = rebuild,
+        forceRepair = forceRepair,
+        targetSystemOverride = targetSystemOverride,
+        awaitHandshake = awaitHandshake,
+        allowFromWorking = allowFromWorking,
+        pinnedResume = pinnedResume,
+        preserveTranscript = preserveTranscript,
+    )
 
     suspend fun restartEngine(
         reason: String,

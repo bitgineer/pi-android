@@ -20,6 +20,7 @@ import app.pi.runtime.RuntimePreferences
 import app.pi.runtime.RuntimeProvisioner
 import app.pi.runtime.RuntimeSelection
 import app.pi.runtime.termux.GuestSystem
+import app.pi.service.BackgroundProtection
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -323,6 +324,18 @@ object DiagnosticsReport {
                     "Engine foreground service: ${if (facts.serviceRunning) "running" else "stopped"}",
                 ),
             )
+            val bg = runCatching { BackgroundProtection.audit(context) }.getOrNull()
+            if (bg != null) {
+                appendLine(
+                    tr(
+                        "后台保活状态：BIND_IMPORTANT=${if (bg.serviceBound) "已绑定" else "未绑定"}，Wi-Fi 锁=${if (bg.wifiLockHeld) "持有中" else "未持有"}，忽略电池优化=${if (bg.ignoringBatteryOptimizations) "已允许" else "未开启"}，通知=${if (bg.notificationsEnabled) "已允许" else "未开启"}，子进程限制=${if (bg.childProcessProtected) "已解除" else "受限"}，Root=${if (bg.rootAvailable) "可用（OOM -1000 进程数=${bg.oomProtectedPids}）" else "无"}，Shizuku=${if (bg.shizukuReady) "就绪" else "未就绪"}（OEM=${bg.oem.name}）",
+                        "Background protection: BIND_IMPORTANT=${bg.serviceBound}, wifiLock=${bg.wifiLockHeld}, ignoreBatteryOpt=${bg.ignoringBatteryOptimizations}, notifications=${bg.notificationsEnabled}, childProcUnlocked=${bg.childProcessProtected}, root=${bg.rootAvailable} (oomShieldPids=${bg.oomProtectedPids}), shizuku=${bg.shizukuReady} (oem=${bg.oem.name})",
+                    ),
+                )
+                bg.lastServiceError?.takeIf { it.isNotBlank() }?.let { err ->
+                    appendLine(tr("前台服务最近异常：$err", "Last foreground service error: $err"))
+                }
+            }
             appendLine()
             appendLine(
                 tr(

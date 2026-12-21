@@ -3,9 +3,13 @@ package app.pi.service
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -59,8 +63,15 @@ class PiEngineService : Service() {
         val shortCriticalText: String? = null,
     )
 
+    private class LocalBinder : Binder()
+
+    private val localBinder = LocalBinder()
+
     @Volatile
     private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var foregroundStarted: Boolean = false
@@ -72,12 +83,13 @@ class PiEngineService : Service() {
     private val notifyLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var wakeLockRenewRunnable: Runnable? = null
     private var lastNotifyElapsedMs: Long = 0L
     private var lastPostedKey: String? = null
     private var lastPostedCategory: String? = null
     private var pendingNotifyRunnable: Runnable? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = localBinder
 
     override fun onCreate() {
         super.onCreate()
@@ -99,14 +111,14 @@ class PiEngineService : Service() {
                 }
                 MediaJobManager.cancelAllActive()
                 activeMediaJob = MediaJobManager.activeSnapshot()
-                if (!engineRequestsForeground && !desiredWorkActive && activeMediaJob == null) {
+                if (!engineRequestsForeground && !desiredWorkActive && activeMediaJob == null && activeTerminalCount <= 0) {
                     stopServiceOnlyInternal()
                 } else {
                     applyCombinedState(immediate = true)
                 }
             }
             PiEngineLifecyclePolicy.StartCommand.MediaJobUpdate -> {
-                if (activeMediaJob == null && !engineRequestsForeground && !desiredWorkActive) {
+                if (activeMediaJob == null && !engineRequestsForeground && !desiredWorkActive && activeTerminalCount <= 0) {
                     if (!foregroundStarted) {
                         runCatching { startForegroundWithNotification() }
                     }
@@ -131,9 +143,17 @@ class PiEngineService : Service() {
         else -> 0
     }
 
+    private fun shouldHoldLocksNow(): Boolean =
+        PiEngineLifecyclePolicy.shouldHoldWakeLock(
+            booting = currentAgentStatus.phase == AgentPhase.Booting,
+            turnRunning = desiredWorkActive,
+            mediaJobsActive = activeMediaJob != null,
+            terminalSessionsActive = activeTerminalCount > 0,
+            engineAttached = engineRequestsForeground,
+        )
+
     private fun startForegroundWithNotification() {
-        val active = desiredWorkActive || activeMediaJob != null
-        if (active) acquireWakeLock() else releaseWakeLock()
+        if (shouldHoldLocksNow()) acquireWakeLock() else releaseWakeLock()
         val type = desiredForegroundType()
         val rendered = renderCurrentState()
         val notification = buildNotification(rendered)
@@ -144,6 +164,7 @@ class PiEngineService : Service() {
             type,
         )
         lastForegroundType = type
+        lastStartError = null
         synchronized(notifyLock) {
             lastPostedKey = rendered.key
             lastPostedCategory = rendered.categoryKey()
@@ -155,6 +176,19 @@ class PiEngineService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        val mediaFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+        } else {
+            0
+        }
+        val keepEngineAlive = engineRequestsForeground || desiredWorkActive || activeTerminalCount > 0
+        if (PiEngineLifecyclePolicy.shouldDemoteMediaTimeoutToSpecialUse(fgsType, mediaFlag, keepEngineAlive)) {
+            MediaJobManager.cancelAllActive()
+            activeMediaJob = null
+            runCatching { startForegroundWithNotification() }
+                .onFailure { stopServiceOnlyInternal() }
+            return
+        }
         stopServiceOnlyInternal()
     }
 
@@ -444,8 +478,7 @@ class PiEngineService : Service() {
     }
 
     private fun applyCombinedState(immediate: Boolean = false) {
-        val active = desiredWorkActive || activeMediaJob != null
-        if (active) acquireWakeLock() else releaseWakeLock()
+        if (shouldHoldLocksNow()) acquireWakeLock() else releaseWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
             foregroundStarted &&
             desiredForegroundType() != lastForegroundType
@@ -465,15 +498,54 @@ class PiEngineService : Service() {
         updateNotification(immediate = immediate)
     }
 
+    @Suppress("DEPRECATION")
     private fun acquireWakeLock() {
         synchronized(wakeLockLock) {
-            if (wakeLock?.isHeld == true) return
-            val power = getSystemService(PowerManager::class.java) ?: return
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-                setReferenceCounted(false)
-                acquire(WAKE_LOCK_TIMEOUT_MS)
+            val power = getSystemService(PowerManager::class.java)
+            if (power != null) {
+                val existing = wakeLock
+                if (existing == null) {
+                    wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                        acquire(WAKE_LOCK_TIMEOUT_MS)
+                    }
+                } else {
+                    // Refresh rolling lease so multi-hour background sessions never silently expire.
+                    runCatching { existing.acquire(WAKE_LOCK_TIMEOUT_MS) }
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                val wifi = applicationContext.getSystemService(WifiManager::class.java)
+                if (wifi != null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    runCatching {
+                        wifiLock = wifi.createWifiLock(mode, WIFI_LOCK_TAG).apply {
+                            setReferenceCounted(false)
+                            acquire()
+                        }
+                    }
+                }
+            }
+            scheduleWakeLockRenewalLocked()
+        }
+    }
+
+    private fun scheduleWakeLockRenewalLocked() {
+        wakeLockRenewRunnable?.let { mainHandler.removeCallbacks(it) }
+        val renew = Runnable {
+            if (instance !== this@PiEngineService) return@Runnable
+            if (shouldHoldLocksNow()) {
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
             }
         }
+        wakeLockRenewRunnable = renew
+        mainHandler.postDelayed(renew, WAKE_LOCK_RENEW_INTERVAL_MS)
     }
 
     private fun stopEngineAndSelf() {
@@ -484,9 +556,10 @@ class PiEngineService : Service() {
         stopServiceOnlyInternal()
     }
 
-    /** Stop the foreground service and release WakeLock WITHOUT stopping the engine process. */
+    /** Stop the foreground service and release WakeLock/WifiLock WITHOUT stopping the engine process. */
     private fun stopServiceOnlyInternal() {
         releaseWakeLock()
+        unbindIfBound()
         synchronized(notifyLock) {
             pendingNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingNotifyRunnable = null
@@ -509,8 +582,12 @@ class PiEngineService : Service() {
 
     private fun releaseWakeLock() {
         synchronized(wakeLockLock) {
+            wakeLockRenewRunnable?.let { mainHandler.removeCallbacks(it) }
+            wakeLockRenewRunnable = null
             wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
             wakeLock = null
+            wifiLock?.let { runCatching { if (it.isHeld) it.release() } }
+            wifiLock = null
         }
     }
 
@@ -520,6 +597,7 @@ class PiEngineService : Service() {
             pendingNotifyRunnable = null
         }
         releaseWakeLock()
+        unbindIfBound()
         instance = null
         super.onDestroy()
     }
@@ -531,15 +609,34 @@ class PiEngineService : Service() {
 
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "pi:engine"
+        private const val WIFI_LOCK_TAG = "pi:engine:wifi"
         private const val NOTIFY_THROTTLE_MS = 350L
-        private val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
+        private const val WAKE_LOCK_TIMEOUT_MS = PiEngineLifecyclePolicy.WAKE_LOCK_LEASE_MS
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = PiEngineLifecyclePolicy.WAKE_LOCK_RENEW_INTERVAL_MS
+
+        private val bindLock = Any()
 
         @Volatile
         private var instance: PiEngineService? = null
 
+        @Volatile
+        private var serviceBound: Boolean = false
+
+        private var boundContext: Context? = null
+        private var boundConnection: ServiceConnection? = null
+
+        /** Last error from `startForegroundService`, cleared on next successful start. */
+        @Volatile
+        var lastStartError: String? = null
+            private set
+
         /** Latest requested engine WakeLock/work state. */
         @Volatile
         private var desiredWorkActive: Boolean = false
+
+        /** Number of running interactive terminal sessions (dev servers, shells). */
+        @Volatile
+        private var activeTerminalCount: Int = 0
 
         /** Latest high-level AI activity state shown in the minimalist notification. */
         @Volatile
@@ -556,20 +653,71 @@ class PiEngineService : Service() {
         /** Whether the service exists right now. */
         fun isRunning(): Boolean = instance != null
 
-        /** Ensures the foreground keep-alive service is started (idempotent). */
+        /** Whether the process holds a live `BIND_IMPORTANT` connection to the foreground service. */
+        fun isServiceBound(): Boolean = serviceBound
+
+        /** Ensures the foreground keep-alive service is started and bound with BIND_IMPORTANT (idempotent). */
         fun ensureRunning(context: Context) {
             engineRequestsForeground = true
+            val appCtx = context.applicationContext
+            ensureBound(appCtx)
             val live = instance
             if (live != null) {
                 live.applyCombinedState(immediate = false)
                 return
             }
-            val appCtx = context.applicationContext
             runCatching {
                 ContextCompat.startForegroundService(
                     appCtx,
                     Intent(appCtx, PiEngineService::class.java),
                 )
+            }.onSuccess {
+                lastStartError = null
+            }.onFailure { err ->
+                lastStartError = "${err::class.java.simpleName}: ${err.message ?: "startForegroundService failed"}"
+            }
+        }
+
+        private fun ensureBound(appCtx: Context) {
+            synchronized(bindLock) {
+                if (boundConnection != null) return
+                val conn = object : ServiceConnection {
+                    override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                        serviceBound = true
+                    }
+
+                    override fun onServiceDisconnected(name: ComponentName?) {
+                        serviceBound = false
+                    }
+
+                    override fun onNullBinding(name: ComponentName?) {
+                        serviceBound = false
+                    }
+                }
+                val ok = runCatching {
+                    appCtx.bindService(
+                        Intent(appCtx, PiEngineService::class.java),
+                        conn,
+                        Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                    )
+                }.getOrDefault(false)
+                if (ok) {
+                    boundContext = appCtx
+                    boundConnection = conn
+                }
+            }
+        }
+
+        private fun unbindIfBound() {
+            synchronized(bindLock) {
+                val ctx = boundContext
+                val conn = boundConnection
+                boundContext = null
+                boundConnection = null
+                serviceBound = false
+                if (ctx != null && conn != null) {
+                    runCatching { ctx.unbindService(conn) }
+                }
             }
         }
 
@@ -586,6 +734,14 @@ class PiEngineService : Service() {
             if (changed) {
                 instance?.applyCombinedState(immediate = true)
             }
+        }
+
+        /** Updates running interactive terminal session count so background dev servers stay protected. */
+        fun reportTerminalSessions(count: Int) {
+            val clamped = count.coerceAtLeast(0)
+            if (activeTerminalCount == clamped) return
+            activeTerminalCount = clamped
+            instance?.applyCombinedState(immediate = false)
         }
 
         /** Re-renders the live notification immediately (e.g. after runtime language switch). */
@@ -618,10 +774,12 @@ class PiEngineService : Service() {
                             Intent(context.applicationContext, PiEngineService::class.java)
                                 .setAction(ACTION_MEDIA_JOB_UPDATE),
                         )
+                    }.onFailure { err ->
+                        lastStartError = "${err::class.java.simpleName}: ${err.message ?: "startForegroundService failed"}"
                     }
                 }
             } else if (live != null) {
-                if (!engineRequestsForeground && !desiredWorkActive) {
+                if (!engineRequestsForeground && !desiredWorkActive && activeTerminalCount <= 0) {
                     live.stopServiceOnlyInternal()
                 } else {
                     live.applyCombinedState(immediate = true)
@@ -634,8 +792,12 @@ class PiEngineService : Service() {
             engineRequestsForeground = false
             desiredWorkActive = false
             currentAgentStatus = AgentStatus()
-            val live = instance ?: return
-            if (activeMediaJob != null) {
+            val live = instance
+            if (live == null) {
+                unbindIfBound()
+                return
+            }
+            if (activeMediaJob != null || activeTerminalCount > 0) {
                 live.applyCombinedState(immediate = true)
             } else {
                 live.stopServiceOnlyInternal()
@@ -647,10 +809,17 @@ class PiEngineService : Service() {
             engineRequestsForeground = false
             desiredWorkActive = false
             currentAgentStatus = AgentStatus()
-            instance?.stopEngineAndSelf()
+            val live = instance
+            if (live == null) {
+                unbindIfBound()
+                return
+            }
+            live.stopEngineAndSelf()
         }
 
         fun isWakeLockHeld(): Boolean = instance?.wakeLock?.isHeld == true
+
+        fun isWifiLockHeld(): Boolean = instance?.wifiLock?.isHeld == true
 
         internal fun formatMediaKindTitle(kind: String, isZh: Boolean = PiLocale.isZh): String = when (kind) {
             "studio_render" -> if (isZh) "视频渲染" else "Studio Render"
