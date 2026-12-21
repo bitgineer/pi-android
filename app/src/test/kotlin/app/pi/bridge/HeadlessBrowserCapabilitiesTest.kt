@@ -244,8 +244,8 @@ class HeadlessBrowserCapabilitiesTest {
         val globRule = BrowserRouteRule(
             id = "r1",
             pattern = "*://api.example.com/v1/*",
-            action = "fulfill",
             method = "GET",
+            abort = false,
         )
         assertTrue(matchBrowserRouteRule("https://api.example.com/v1/users?page=1", "GET", globRule))
         assertFalse(matchBrowserRouteRule("https://api.example.com/v1/users", "POST", globRule))
@@ -254,7 +254,7 @@ class HeadlessBrowserCapabilitiesTest {
         val regexRule = BrowserRouteRule(
             id = "r2",
             pattern = "re:/orders/\\d+\\.json$",
-            action = "abort",
+            abort = true,
         )
         assertTrue(matchBrowserRouteRule("https://shop.test/orders/42.json", "POST", regexRule))
         assertFalse(matchBrowserRouteRule("https://shop.test/orders/abc.json", "POST", regexRule))
@@ -262,7 +262,7 @@ class HeadlessBrowserCapabilitiesTest {
         val substrRule = BrowserRouteRule(
             id = "r3",
             pattern = "analytics.js",
-            action = "abort",
+            abort = true,
         )
         assertTrue(matchBrowserRouteRule("https://cdn.site.com/js/analytics.js?v=2", "GET", substrRule))
         assertFalse(matchBrowserRouteRule("https://cdn.site.com/js/app.js", "GET", substrRule))
