@@ -146,4 +146,4 @@ slop and it goes.
 - [ ] At most one accent-coloured element, and it means something.
 - [ ] Text sits at L1 or above; L3 and L4 carry no text.
 - [ ] Every remaining gradient is a surface, a sweep, a scrim, or the effect itself.
-- [ ] `pimedia check` passes, and a rendered frame was looked at.
+- [ ] `hyperframes check` passes, and a rendered frame was looked at.

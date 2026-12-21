@@ -12,14 +12,15 @@ Read the first of `frame.md`, `design.md`, `DESIGN.md` at the project root that 
 
 ## From a brand
 
-- A website or design system: inspect the user's screenshots, brand tokens, or HTML/CSS assets directly; use only real brand colors, logos, and font weights.
-- Images or videos the person attached (or in Android Gallery via `media_library` `list` / `frames`): sample palette, contrast, and typography directly from what you see.
+- A website: `pimedia capture <url> --json` writes screenshots, the copy (`extracted/visible-text.txt`), images, logos, `extracted/tokens.json` (colours, fonts) and `extracted/design-styles.json` under its output folder. Look at the screenshots before choosing anything. A capture that exits non-zero, prints `ok: false` or writes `BLOCKED.md` failed: take no brand data from its partial files.
+- Figma: `pimedia figma tokens <fileKey>` (`/figma`).
+- Images the person attached: take palette and type from what you see.
 
-Use the brand's own fonts when supplied or bundled (`format.md`); otherwise place the family's `.woff2` in `assets/fonts/` with `@font-face`, or pick the closest bundled family and say so.
+Use the brand's own fonts when the capture shipped their files or they are bundled (`format.md`); otherwise download the family's `.woff2` into `assets/fonts/` with an `@font-face`, or pick the closest bundled family and say so.
 
 ## From a reference
 
-A reference film or image gives its grammar, never its content: shot lengths, how titles enter and leave, the transitions, the palette roles, the type's scale and weight. Extract reference frames with `media_library` `frames` (`exact: true`), capture matching timestamps with `pimedia still <projectDir> --at <t1,t2,...> -o verify/`, and write the grammar down, marking what you measured apart from what you guessed.
+A reference film or image gives its grammar, never its content: shot lengths, how titles enter and leave, the transitions, the palette roles, the type's scale and weight. Snapshot it next to yours (`snapshot --at <t,…> --against ref.mp4`) and write the grammar down, marking what you measured apart from what you guessed.
 
 ## Presets
 

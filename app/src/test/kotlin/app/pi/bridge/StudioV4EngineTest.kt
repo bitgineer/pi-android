@@ -1764,5 +1764,43 @@ class StudioV4EngineTest {
         assertEquals(10_000L, tVid)
         assertNotNull(warnVid)
     }
+
+    @Test
+    fun `parseLayoutAuditIssuesJson handles upstream layout, WCAG contrast, blank-span, and frozen-motion audits`() {
+        val raw = org.json.JSONObject.quote(
+            """[
+                {"severity":"error","rule":"text_box_overflow","selector":"#headline","timeMs":1000,"text":"溢出标题","message":"Text extends outside its nearest visual/container box.","fixHint":"Widen #headline or reduce font-size."},
+                {"severity":"warning","rule":"contrast-low","selector":".caption","timeMs":1500,"text":"浅灰字幕","ratio":2.65,"minRatio":4.5},
+                {"severity":"warning","rule":"blank-span","selector":"stage","timeMs":2000,"text":""},
+                {"severity":"warning","rule":"frozen-motion","selector":"composition","timeMs":3500,"text":""}
+            ]""",
+        )
+        val parsed = PiStudioEngine.parseLayoutAuditIssuesJson(raw, authoredW = 1080, authoredH = 1920)
+        assertEquals(4, parsed.size)
+        assertEquals("text_box_overflow", parsed[0].rule)
+        assertEquals("error", parsed[0].severity)
+        assertTrue(parsed[0].message.contains("#headline"))
+        assertTrue(parsed[0].fix.orEmpty().contains("Widen #headline"))
+
+        assertEquals("contrast-low", parsed[1].rule)
+        assertTrue(parsed[1].message.contains("2.65:1"))
+        assertTrue(parsed[1].message.contains("4.5:1"))
+
+        assertEquals("blank-span", parsed[2].rule)
+        assertTrue(parsed[2].message.contains("空白帧"))
+
+        assertEquals("frozen-motion", parsed[3].rule)
+        assertTrue(parsed[3].message.contains("几何签名"))
+    }
+
+    @Test
+    fun `WebViewLocalMediaResponder classifies allowlisted pi-runtime assets and blocks traversal`() {
+        val ok = WebViewLocalMediaResponder.classifyLocalPath("/pi-runtime/shader-transitions.js", null)
+        assertEquals(WebViewLocalMediaResponder.LocalRoute.RuntimeAsset("shader-transitions.js"), ok)
+
+        assertNull(WebViewLocalMediaResponder.classifyLocalPath("/pi-runtime/../secret.js", null))
+        assertNull(WebViewLocalMediaResponder.classifyLocalPath("/pi-runtime/audits/layout-audit.browser.js", null))
+        assertNull(WebViewLocalMediaResponder.classifyLocalPath("/pi-runtime/unknown.js", null))
+    }
 }
 

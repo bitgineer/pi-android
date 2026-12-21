@@ -146,7 +146,8 @@
       "aurora",
       "sky"
     ],
-    "href": "/catalog/blocks/aurora"
+    "href": "/catalog/blocks/aurora",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/aurora.png"
   },
   {
     "name": "aurora-drift",
@@ -194,6 +195,22 @@
     ],
     "href": "/catalog/components/avatar-group-hover",
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/avatar-group-hover.png"
+  },
+  {
+    "name": "avatar-match-cut",
+    "type": "block",
+    "title": "Avatar Match Cut",
+    "description": "One avatar stays fixed at the same point and size while six app scenes hard-cut around it, then it becomes the logo mark and a wordmark appears beside it.",
+    "tags": [
+      "transition",
+      "match-cut",
+      "hard-cut",
+      "showcase",
+      "launch-film",
+      "product"
+    ],
+    "href": "/catalog/blocks/avatar-match-cut",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/avatar-match-cut.png"
   },
   {
     "name": "badge-pop",
@@ -317,7 +334,8 @@
       "organic",
       "gradient"
     ],
-    "href": "/catalog/blocks/blob"
+    "href": "/catalog/blocks/blob",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/blob.png"
   },
   {
     "name": "blue-sweater-intro-video",
@@ -1272,7 +1290,8 @@
       "metal",
       "material"
     ],
-    "href": "/catalog/blocks/chrome-orb"
+    "href": "/catalog/blocks/chrome-orb",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/chrome-orb.png"
   },
   {
     "name": "cinemagraph",
@@ -1524,7 +1543,8 @@
       "rainbow",
       "color"
     ],
-    "href": "/catalog/blocks/color-wheel"
+    "href": "/catalog/blocks/color-wheel",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/color-wheel.png"
   },
   {
     "name": "colorama-wipe",
@@ -1602,6 +1622,22 @@
     ],
     "href": "/catalog/components/constellation-hub",
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/constellation-hub.png"
+  },
+  {
+    "name": "converge-to-mark",
+    "type": "block",
+    "title": "Converge to Mark",
+    "description": "A workspace of windows, a command palette and dock icons drifts, then every piece compresses into the one app icon at the center, which settles and unfolds into the wordmark and a tagline.",
+    "tags": [
+      "logo",
+      "outro",
+      "reveal",
+      "showcase",
+      "launch-film",
+      "branding"
+    ],
+    "href": "/catalog/blocks/converge-to-mark",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/converge-to-mark.png"
   },
   {
     "name": "cosmic-orb",
@@ -1869,6 +1905,15 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/data-chart.png"
   },
   {
+    "name": "decision-tree",
+    "type": "example",
+    "title": "Decision Tree",
+    "description": "Animated flowchart with branching paths",
+    "tags": [],
+    "href": "/catalog/examples/decision-tree",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/decision-tree.png"
+  },
+  {
     "name": "decline-chart",
     "type": "component",
     "title": "Decline Chart",
@@ -2103,7 +2148,8 @@
       "rain",
       "monochrome"
     ],
-    "href": "/catalog/blocks/falling-lines"
+    "href": "/catalog/blocks/falling-lines",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/falling-lines.png"
   },
   {
     "name": "filmed-screen",
@@ -2177,7 +2223,8 @@
       "color",
       "flow"
     ],
-    "href": "/catalog/blocks/flowing-gradient"
+    "href": "/catalog/blocks/flowing-gradient",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/flowing-gradient.png"
   },
   {
     "name": "focus-blur-resolve",
@@ -2237,7 +2284,8 @@
       "texture",
       "clouds"
     ],
-    "href": "/catalog/blocks/fractal-noise"
+    "href": "/catalog/blocks/fractal-noise",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/fractal-noise.png"
   },
   {
     "name": "freeze-frame-dressing",
@@ -2269,7 +2317,8 @@
       "frost",
       "material"
     ],
-    "href": "/catalog/blocks/frost"
+    "href": "/catalog/blocks/frost",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/frost.png"
   },
   {
     "name": "frost-sequence-camera-orbit",
@@ -2302,7 +2351,8 @@
       "noise",
       "monochrome"
     ],
-    "href": "/catalog/blocks/gabor-noise"
+    "href": "/catalog/blocks/gabor-noise",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/gabor-noise.png"
   },
   {
     "name": "gallery-tunnel",
@@ -2409,7 +2459,8 @@
       "light",
       "rays"
     ],
-    "href": "/catalog/blocks/godrays"
+    "href": "/catalog/blocks/godrays",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/godrays.png"
   },
   {
     "name": "goo",
@@ -2424,7 +2475,8 @@
       "organic",
       "orb"
     ],
-    "href": "/catalog/blocks/goo"
+    "href": "/catalog/blocks/goo",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/goo.png"
   },
   {
     "name": "gooey-split",
@@ -2592,7 +2644,8 @@
       "thermal",
       "glow"
     ],
-    "href": "/catalog/blocks/heatmap"
+    "href": "/catalog/blocks/heatmap",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/heatmap.png"
   },
   {
     "name": "heygen-avatar-promo-card",
@@ -2621,7 +2674,8 @@
       "sci-fi",
       "blue"
     ],
-    "href": "/catalog/blocks/hologram"
+    "href": "/catalog/blocks/hologram",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/hologram.png"
   },
   {
     "name": "holographic",
@@ -2636,7 +2690,8 @@
       "rainbow",
       "orb"
     ],
-    "href": "/catalog/blocks/holographic"
+    "href": "/catalog/blocks/holographic",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/holographic.png"
   },
   {
     "name": "hw-arrow",
@@ -2953,6 +3008,15 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/kinetic-center-build.png"
   },
   {
+    "name": "kinetic-type",
+    "type": "example",
+    "title": "Kinetic Type",
+    "description": "Bold kinetic typography promo",
+    "tags": [],
+    "href": "/catalog/examples/kinetic-type",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/kinetic-type.png"
+  },
+  {
     "name": "kinetic-type-swap",
     "type": "component",
     "title": "Kinetic Type Swap",
@@ -2980,7 +3044,8 @@
       "flare",
       "glow"
     ],
-    "href": "/catalog/blocks/lens-flare"
+    "href": "/catalog/blocks/lens-flare",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/lens-flare.png"
   },
   {
     "name": "light-edge",
@@ -2996,7 +3061,8 @@
       "neon",
       "edge"
     ],
-    "href": "/catalog/blocks/light-edge"
+    "href": "/catalog/blocks/light-edge",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/light-edge.png"
   },
   {
     "name": "light-leak",
@@ -3093,7 +3159,8 @@
       "liquid",
       "sphere"
     ],
-    "href": "/catalog/blocks/liquid-metal"
+    "href": "/catalog/blocks/liquid-metal",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/liquid-metal.png"
   },
   {
     "name": "locked-nucleus-orbit",
@@ -3423,7 +3490,25 @@
       "marble",
       "texture"
     ],
-    "href": "/catalog/blocks/marble"
+    "href": "/catalog/blocks/marble",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/marble.png"
+  },
+  {
+    "name": "mark-to-wordmark",
+    "type": "block",
+    "title": "Mark to Wordmark",
+    "description": "A tilted product window pushes in on its tiny sidebar logo, which hands off to a large two-part mark; the mark slides aside and the wordmark unfolds from behind it letter by letter with a tagline.",
+    "tags": [
+      "logo",
+      "outro",
+      "reveal",
+      "wordmark",
+      "showcase",
+      "launch-film",
+      "branding"
+    ],
+    "href": "/catalog/blocks/mark-to-wordmark",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/mark-to-wordmark.png"
   },
   {
     "name": "marker-checklist-card",
@@ -3454,6 +3539,24 @@
     ],
     "href": "/catalog/components/marker-highlight",
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/marker-highlight.png"
+  },
+  {
+    "name": "mascot-rig",
+    "type": "component",
+    "title": "Mascot Rig",
+    "description": "A speech-bubble mascot built as a layered SVG rig that changes expression and pose on cue - happy, sad or surprised, looking around, blinking, pointing, waving, cheering, drooping and perking up. Mount it to play one action, or cue it from your own timeline through a small window.mascotRig API that scopes every cue to one rig, so several mascots can share a page",
+    "tags": [
+      "character",
+      "mascot",
+      "character-animation",
+      "expression",
+      "gesture",
+      "explainer",
+      "svg",
+      "video-primitive"
+    ],
+    "href": "/catalog/components/mascot-rig",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/mascot-rig.png"
   },
   {
     "name": "match-cut",
@@ -3509,7 +3612,8 @@
       "gradient",
       "color"
     ],
-    "href": "/catalog/blocks/mesh-gradient"
+    "href": "/catalog/blocks/mesh-gradient",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/mesh-gradient.png"
   },
   {
     "name": "mesh-gradient-bg",
@@ -3724,7 +3828,8 @@
       "kinetic",
       "animation"
     ],
-    "href": "/catalog/components/morph-text"
+    "href": "/catalog/components/morph-text",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/morph-text.png"
   },
   {
     "name": "motion-blur",
@@ -3803,7 +3908,8 @@
       "nebula",
       "sphere"
     ],
-    "href": "/catalog/blocks/nebula"
+    "href": "/catalog/blocks/nebula",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/nebula.png"
   },
   {
     "name": "news-ticker",
@@ -3958,6 +4064,15 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/nyc-paris-flight.png"
   },
   {
+    "name": "nyt-graph",
+    "type": "example",
+    "title": "NYT Graph",
+    "description": "Animated data chart in print editorial style",
+    "tags": [],
+    "href": "/catalog/examples/nyt-graph",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/nyt-graph.png"
+  },
+  {
     "name": "obsidian",
     "type": "block",
     "title": "Obsidian",
@@ -3970,7 +4085,8 @@
       "iridescent",
       "dark"
     ],
-    "href": "/catalog/blocks/obsidian"
+    "href": "/catalog/blocks/obsidian",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/obsidian.png"
   },
   {
     "name": "offset-path-traveler",
@@ -4251,6 +4367,20 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/particle-text-dissolve.png"
   },
   {
+    "name": "path-traced-3d",
+    "type": "example",
+    "title": "Path-Traced 3D",
+    "description": "Three.js scene with a fast raster preview and an opt-in path-traced export",
+    "tags": [
+      "3d",
+      "three-js",
+      "path-tracing",
+      "webgl"
+    ],
+    "href": "/catalog/examples/path-traced-3d",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/path-traced-3d.png"
+  },
+  {
     "name": "pendulum-swing",
     "type": "component",
     "title": "Pendulum Swing",
@@ -4333,7 +4463,8 @@
       "plasma",
       "purple"
     ],
-    "href": "/catalog/blocks/plasma"
+    "href": "/catalog/blocks/plasma",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/plasma.png"
   },
   {
     "name": "plastic",
@@ -4348,7 +4479,17 @@
       "material",
       "white"
     ],
-    "href": "/catalog/blocks/plastic"
+    "href": "/catalog/blocks/plastic",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/plastic.png"
+  },
+  {
+    "name": "play-mode",
+    "type": "example",
+    "title": "Play Mode",
+    "description": "Playful elastic animations",
+    "tags": [],
+    "href": "/catalog/examples/play-mode",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/play-mode.png"
   },
   {
     "name": "press-ripple",
@@ -4379,7 +4520,17 @@
       "prism",
       "rainbow"
     ],
-    "href": "/catalog/blocks/prism"
+    "href": "/catalog/blocks/prism",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/prism.png"
+  },
+  {
+    "name": "product-promo",
+    "type": "example",
+    "title": "Product Promo",
+    "description": "Multi-scene product showcase with SVG assets",
+    "tags": [],
+    "href": "/catalog/examples/product-promo",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/product-promo.png"
   },
   {
     "name": "product-turntable",
@@ -4541,7 +4692,8 @@
       "waves",
       "monochrome"
     ],
-    "href": "/catalog/blocks/ripples"
+    "href": "/catalog/blocks/ripples",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/ripples.png"
   },
   {
     "name": "rubber-band-bumper",
@@ -4803,7 +4955,8 @@
       "line",
       "glow"
     ],
-    "href": "/catalog/blocks/sine-wave"
+    "href": "/catalog/blocks/sine-wave",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/sine-wave.png"
   },
   {
     "name": "skeleton-reveal",
@@ -4957,7 +5110,8 @@
       "spiral",
       "monochrome"
     ],
-    "href": "/catalog/blocks/spiral"
+    "href": "/catalog/blocks/spiral",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/spiral.png"
   },
   {
     "name": "spiral-galaxy",
@@ -5235,7 +5389,8 @@
       "lines",
       "ribbons"
     ],
-    "href": "/catalog/blocks/strands"
+    "href": "/catalog/blocks/strands",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/strands.png"
   },
   {
     "name": "streaming-text",
@@ -5276,7 +5431,8 @@
       "stripes",
       "monochrome"
     ],
-    "href": "/catalog/blocks/stripes"
+    "href": "/catalog/blocks/stripes",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/stripes.png"
   },
   {
     "name": "success-check",
@@ -5306,7 +5462,8 @@
       "rays",
       "radial"
     ],
-    "href": "/catalog/blocks/sun-burst"
+    "href": "/catalog/blocks/sun-burst",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/sun-burst.png"
   },
   {
     "name": "svg-line-draw-loader",
@@ -5383,7 +5540,8 @@
       "flow",
       "abstract"
     ],
-    "href": "/catalog/blocks/swirl"
+    "href": "/catalog/blocks/swirl",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/swirl.png"
   },
   {
     "name": "swirl-vortex",
@@ -5396,6 +5554,15 @@
     ],
     "href": "/catalog/blocks/swirl-vortex",
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/swirl-vortex.png"
+  },
+  {
+    "name": "swiss-grid",
+    "type": "example",
+    "title": "Swiss Grid",
+    "description": "Structured grid layout",
+    "tags": [],
+    "href": "/catalog/examples/swiss-grid",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/swiss-grid.png"
   },
   {
     "name": "tabs-slide-indicator",
@@ -5570,7 +5737,8 @@
       "bubble",
       "rainbow"
     ],
-    "href": "/catalog/blocks/thin-film"
+    "href": "/catalog/blocks/thin-film",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/thin-film.png"
   },
   {
     "name": "thread-message-stack",
@@ -6263,6 +6431,15 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/vfx-text-cursor.png"
   },
   {
+    "name": "vignelli",
+    "type": "example",
+    "title": "Vignelli",
+    "description": "Bold typography with red accents",
+    "tags": [],
+    "href": "/catalog/examples/vignelli",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/vignelli.png"
+  },
+  {
     "name": "vignette",
     "type": "component",
     "title": "Vignette",
@@ -6289,7 +6466,8 @@
       "cells",
       "voronoi"
     ],
-    "href": "/catalog/blocks/voronoi"
+    "href": "/catalog/blocks/voronoi",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/voronoi.png"
   },
   {
     "name": "vox-annotate",
@@ -6321,6 +6499,15 @@
     "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/vpn-youtube-spot.png"
   },
   {
+    "name": "warm-grain",
+    "type": "example",
+    "title": "Warm Grain",
+    "description": "Cream aesthetic with grain texture",
+    "tags": [],
+    "href": "/catalog/examples/warm-grain",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/examples/warm-grain.png"
+  },
+  {
     "name": "water",
     "type": "block",
     "title": "Water",
@@ -6333,7 +6520,8 @@
       "material",
       "blue"
     ],
-    "href": "/catalog/blocks/water"
+    "href": "/catalog/blocks/water",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/water.png"
   },
   {
     "name": "waveform",
@@ -6348,7 +6536,8 @@
       "visualizer",
       "bars"
     ],
-    "href": "/catalog/blocks/waveform"
+    "href": "/catalog/blocks/waveform",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/waveform.png"
   },
   {
     "name": "week-in-merges",
@@ -6487,7 +6676,8 @@
       "cells",
       "monochrome"
     ],
-    "href": "/catalog/blocks/worley-noise"
+    "href": "/catalog/blocks/worley-noise",
+    "preview": "https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/worley-noise.png"
   },
   {
     "name": "x-follow-card",

@@ -1,6 +1,6 @@
 ---
 name: hyperframes
-description: Author and render deterministic HTML/CSS/SVG/GSAP/Lottie/Canvas/WebGL videos on Pi Android's 3-Tier Media3 Hardware + HyperFrames Studio (`studio` tool and `pimedia` CLI). Includes official HyperFrames craft docs, runtimes guide, 13 frame presets, 3 CSS themes, and 456 bundled offline registry components/blocks/examples.
+description: Author and render deterministic HTML/CSS/SVG/GSAP/Lottie/Canvas/WebGL videos on Pi Android's 3-Tier Media3 Hardware + HyperFrames Studio (`studio` tool and `pimedia` CLI). Includes official HyperFrames craft docs, runtimes guide, 13 frame presets, 3 CSS themes, 13 GLSL shader transitions, and 461 bundled offline registry components/blocks/examples.
 ---
 
 # HyperFrames on Pi Android Studio
@@ -11,7 +11,7 @@ HyperFrames turns a single deterministic `index.html` composition into a frame-a
 
 1. **Root composition attributes** on `<div data-composition-id="root" data-width="1080" data-height="1920" data-fps="30" data-duration="10s">`:
    - Set explicit `data-width`, `data-height`, `data-fps`, and `data-duration` (seconds like `8s` or ms like `8000ms`), plus optional `data-bg="#0A0A0C"`.
-   - Build all color looks, vignettes, grain, captions, transitions, and Lottie motion directly in HTML/CSS/SVG/WebGL (e.g. CSS `filter`, `mix-blend-mode`, `backdrop-filter`, SVG filters, GSAP, `window.__hfLottie`).
+   - Build all color looks, vignettes, grain, captions, transitions, and Lottie motion directly in HTML/CSS/SVG/WebGL (e.g. CSS `filter`, `mix-blend-mode`, `backdrop-filter`, SVG filters, GSAP, `window.__hfLottie`, or `<script src="/pi-runtime/shader-transitions.js"></script>` for upstream's 13 WebGL transitions via `window.HyperFramesShaderTransitions`).
 2. **Real media layers (`<video>` and `<audio>`)**:
    - Place `<video src="..." data-start="0s" data-in="1s" data-out="5s" data-playback-rate="1.0" data-volume="1.0">` (also supports `data-media-start`) and `<audio src="..." data-start="0s" data-duration="10s" data-volume="0.5" data-fade-in="400ms" data-fade-out="600ms" data-auto-duck="true" loop>`. Keep `data-volume` between `0` and `3.98` (`1.0 = 0 dB`, `3.98 = +12 dB`).
    - Both `<video>` and `<audio>` tracks are always extracted into the native Media3 hardware audio/video pipeline — audio is NEVER dropped when HTML graphics are overlaid.
@@ -29,15 +29,15 @@ HyperFrames turns a single deterministic `index.html` composition into a frame-a
 4. **Reuse before hand-building**:
    - Scaffold a new project offline: `pimedia init ./my-video --width 1080 --height 1920 --duration 8s --theme bold`
    - Read bundled craft docs anytime: `pimedia docs list` / `pimedia docs motion`
-   - Search the **456 bundled offline** components, blocks, and examples first:
+   - Search the **461 bundled offline** components, blocks, and examples first:
      `pimedia catalog --query "<effect in English>" --json`
    - Install offline in ~25 ms:
      `pimedia add <name> [destDir] --json`
-   - Use bundled CSS themes (`pimedia themes` -> `bold.css`, `editorial.css`, `neutral.css`) and the 13 bundled `assets/frame-presets/` skins & fonts.
+   - Use bundled CSS themes (`pimedia themes` -> `bold.css`, `editorial.css`, `neutral.css`), the 13 bundled `assets/frame-presets/` skins & fonts, and `pimedia shaders` for the 13 bundled WebGL shader transitions.
 
 ## Build, Verify & Render Workflow
 
-1. **Inspect & Check**: `pimedia info <projectDir>` summarizes clips/timings; `studio` with `action: "check"` (or `pimedia check <projectDir>`) validates HTML, assets, duration, passthrough eligibility, and render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`).
+1. **Inspect & Check**: `pimedia info <projectDir>` summarizes clips/timings; `studio` with `action: "check"` (or `pimedia check <projectDir>`) validates HTML, assets, duration, render tier (`tier0_passthrough` / `tier1_media3_hardware` / `tier2_hyperframes_oes`), and runs upstream Blink audits (layout/overlap, WCAG contrast, blank-span, and frozen-motion).
 2. **Visual still verification**: `studio` with `action: "still"` at key `timeMs` timestamps, or batch multiple timestamps via `pimedia still <projectDir> --at 0.5s,1.5s,3.0s -o stills/` — inspect the rendered PNGs before encoding the full video.
 3. **Fast preview**: `studio` with `action: "preview"` (or `pimedia preview <projectDir>`) for a fast 720p hardware MP4 preview.
 4. **Final hardware render**: `studio` with `action: "render"` (or `pimedia render <projectDir> -o out.mp4`) — supports `quality: "fast"|"balanced"|"high"`, `targetSizeMb` (`--target-size-mb`), `vars` (`--vars`), `verifyFrames: [500, 3000, 7000]`, and `saveToGallery: true`.

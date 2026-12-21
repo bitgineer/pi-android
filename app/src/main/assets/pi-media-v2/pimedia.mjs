@@ -665,6 +665,7 @@ const HELP_MAP = {
 	catalog: "pimedia catalog [--query q] [--tag t] [--type component|block|example] [--limit 30]",
 	add: "pimedia add <name> [destDir] [--vars '{...}'] [--remote]",
 	sfx: "pimedia sfx [list | path <name> | <query>]",
+	shaders: "pimedia shaders [list | path]   List the 13 bundled upstream WebGL shader transitions and offline runtime script path",
 	theme: "pimedia themes | pimedia theme <bold|editorial|neutral> [destDir]",
 	themes: "pimedia themes | pimedia theme <bold|editorial|neutral> [destDir]",
 	health: "pimedia health   Check Pi Android device bridge health",
@@ -680,9 +681,10 @@ export async function main(rawArgs = process.argv.slice(2)) {
 				"  pimedia init [dir] [--width 1080] [--height 1920] [--fps 30] [--duration 5s] [--theme bold|editorial|neutral]",
 				"  pimedia docs [list | <topic>]                                        (offline HyperFrames & Media craft docs)",
 				"  pimedia catalog [--query <q>] [--tag <tag>] [--type component|block|example] [--limit 30] [--json]",
-				"  pimedia add <name> [destDir] [--vars '{...}'] [--remote] [--json]   (456 items 100% offline!)",
+				"  pimedia add <name> [destDir] [--vars '{...}'] [--remote] [--json]   (461 items 100% offline!)",
 				"  pimedia themes | pimedia theme <bold|editorial|neutral> [destDir]",
-				"  pimedia sfx [list | path <name> | <query>]                           (19 bundled offline MP3s)",
+				"  pimedia shaders [list | path]                                        (13 bundled WebGL GLSL transitions)",
+				"  pimedia sfx [list | path <name> | <query>]                           (21 bundled offline MP3s)",
 				"  pimedia check|still|preview|render|pdf|cache-clear <projectOrHtmlOrJson> [flags...]",
 				"  pimedia media <list|albums|probe|frames|strip|contact-sheet|scene-cuts|scan|analyze-audio|exif|import|save> [args...]",
 				"  pimedia timeline|info <projectOrHtml>",
@@ -827,6 +829,44 @@ export async function main(rawArgs = process.argv.slice(2)) {
 		const q = String(flags.query || pos[0] || (sub && sub !== "list" && !isOptionToken(sub) ? sub : "") || "").toLowerCase();
 		const hits = q ? items.filter((it) => JSON.stringify(it).toLowerCase().includes(q)) : items;
 		console.log(JSON.stringify({ sfxDir, count: hits.length, items: hits }, null, 2));
+		return;
+	}
+
+	if (group === "shaders") {
+		const scriptDir = dirname(fileURLToPath(import.meta.url));
+		const runtimePath = join(scriptDir, "runtime", "shader-transitions.js");
+		if (!existsSync(runtimePath)) throw new Error("Bundled shader-transitions.js runtime not found.");
+		if (sub === "path") {
+			console.log(runtimePath);
+			return;
+		}
+		const lockPath = join(scriptDir, "upstream-lock.json");
+		let shaders = [];
+		let upstreamTag = null;
+		if (existsSync(lockPath)) {
+			try {
+				const lock = JSON.parse(await readFile(lockPath, "utf8"));
+				shaders = lock?.runtime?.shaderTransitions?.shaderNames || [];
+				upstreamTag = lock?.releaseTag || null;
+			} catch {
+				shaders = [];
+			}
+		}
+		console.log(
+			JSON.stringify(
+				{
+					source: "bundled-offline",
+					upstreamRelease: upstreamTag,
+					webViewUrl: "/pi-runtime/shader-transitions.js",
+					hostPath: runtimePath,
+					globalName: "HyperFramesShaderTransitions",
+					count: shaders.length,
+					shaders,
+				},
+				null,
+				2,
+			),
+		);
 		return;
 	}
 

@@ -16,7 +16,7 @@ The `target` field in each item's `registry-item.json` specifies a default insta
 
 ## hyperframes.json
 
-Created by `pimedia init` or manually when you want custom install paths. By default `pimedia add <name> [destDir]` writes straight into `destDir` (or `compositions/`):
+Created automatically by `hyperframes init`. If it doesn't exist when you run `add`, the CLI creates it with defaults:
 
 ```json
 {
@@ -42,4 +42,4 @@ To install blocks into a `scenes/` directory instead of `compositions/`:
 }
 ```
 
-Then `pimedia add data-chart` writes to `scenes/data-chart.html` instead of `compositions/data-chart.html`. The snippet output reflects the remapped path.
+Then `hyperframes add data-chart` writes to `scenes/data-chart.html` instead of `compositions/data-chart.html`. The snippet output reflects the remapped path.

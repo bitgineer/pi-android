@@ -31,6 +31,11 @@ internal object WebViewLocalMediaResponder {
     const val LOCAL_ASSET_DOMAIN = "pi-local.androidplatform.net"
     const val LOCAL_ASSET_PREFIX = "/local/"
     const val LOCAL_MEDIA_ROUTE = "/media"
+    const val LOCAL_RUNTIME_PREFIX = "/pi-runtime/"
+
+    private val ALLOWED_RUNTIME_ASSETS: Set<String> = setOf(
+        "shader-transitions.js",
+    )
 
     internal sealed class ByteRange {
         data object Full : ByteRange()
@@ -48,6 +53,7 @@ internal object WebViewLocalMediaResponder {
 
     internal sealed class LocalRoute {
         data object Favicon : LocalRoute()
+        data class RuntimeAsset(val fileName: String) : LocalRoute()
         data class RelativeAsset(val relativePath: String) : LocalRoute()
         data class MediaSource(val rawSource: String) : LocalRoute()
     }
@@ -187,6 +193,19 @@ internal object WebViewLocalMediaResponder {
             return if (clean.isNotEmpty()) LocalRoute.MediaSource(clean) else null
         }
         if (decodedPath == "/favicon.ico") return LocalRoute.Favicon
+        if (decodedPath.startsWith(LOCAL_RUNTIME_PREFIX)) {
+            val name = decodedPath.removePrefix(LOCAL_RUNTIME_PREFIX)
+            if (
+                name.isNotEmpty() &&
+                !name.contains('/') &&
+                !name.contains('\\') &&
+                !name.contains("..") &&
+                name in ALLOWED_RUNTIME_ASSETS
+            ) {
+                return LocalRoute.RuntimeAsset(name)
+            }
+            return null
+        }
         if (decodedPath.startsWith(LOCAL_ASSET_PREFIX)) {
             val rel = decodedPath.removePrefix(LOCAL_ASSET_PREFIX).trimStart('/')
             return if (rel.isNotEmpty()) LocalRoute.RelativeAsset(rel) else null
@@ -243,6 +262,8 @@ internal object WebViewLocalMediaResponder {
                     else emptyStatusResponse(204, "No Content")
                 }
 
+                is LocalRoute.RuntimeAsset -> serveRuntimeAsset(context, route.fileName, isHead)
+
                 is LocalRoute.RelativeAsset -> {
                     if (baseDir == null) return@withRequestCwd emptyStatusResponse(404, "Not Found")
                     when (val lookup = resolveWithinBaseDir(context, baseDir, route.relativePath)) {
@@ -257,6 +278,26 @@ internal object WebViewLocalMediaResponder {
                 null -> emptyStatusResponse(404, "Not Found")
             }
         }
+    }
+
+    private fun serveRuntimeAsset(
+        context: Context,
+        fileName: String,
+        isHead: Boolean,
+    ): WebResourceResponse {
+        if (fileName !in ALLOWED_RUNTIME_ASSETS) return emptyStatusResponse(403, "Forbidden")
+        val assetPath = "pi-media-v2/runtime/$fileName"
+        val bytes = runCatching {
+            context.assets.open(assetPath).use { it.readBytes() }
+        }.getOrNull() ?: return emptyStatusResponse(404, "Not Found")
+        val mime = mimeTypeForFileName(fileName)
+        val encoding = encodingForMime(mime)
+        val headers = LinkedHashMap<String, String>(4)
+        headers["Content-Length"] = bytes.size.toString()
+        headers["Access-Control-Allow-Origin"] = "https://$LOCAL_ASSET_DOMAIN"
+        headers["Cache-Control"] = "public, max-age=3600"
+        val body = if (isHead) ByteArray(0) else bytes
+        return WebResourceResponse(mime, encoding, 200, "OK", headers, ByteArrayInputStream(body))
     }
 
     internal fun isCrossOriginSubresource(headers: Map<String, String>?): Boolean {

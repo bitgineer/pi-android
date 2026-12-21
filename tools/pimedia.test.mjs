@@ -426,4 +426,40 @@ test("pimedia add isolates multiple templates in shared directory and protects a
 	}
 });
 
+test("upstream HyperFrames sync bundles 461 registry items, 13 shader transitions, 5 audit scripts, and pimedia shaders", async () => {
+	const env = { ...process.env, PI_MEDIA_SKILLS_DIR: SKILLS_DIR };
+	const mediaRoot = resolve(SKILLS_DIR, "..");
+
+	// 1. upstream-lock.json metadata
+	const lock = JSON.parse(await readFile(join(mediaRoot, "upstream-lock.json"), "utf8"));
+	assert.equal(lock.repo, "heygen-com/hyperframes");
+	assert.ok(lock.registry.total >= 461, `expected >= 461 registry items, got ${lock.registry.total}`);
+	assert.equal(lock.runtime.shaderTransitions.shaderCount, 13);
+
+	// 2. All 5 upstream visual audit scripts exist verbatim
+	for (const scriptName of [
+		"motion-signature.browser.js",
+		"blank-span.browser.js",
+		"motion-sample.browser.js",
+		"layout-audit.browser.js",
+		"contrast-audit.browser.js",
+	]) {
+		const txt = await readFile(join(mediaRoot, "runtime/audits", scriptName), "utf8");
+		assert.ok(txt.length > 1000, `audit script ${scriptName} must be non-empty`);
+	}
+
+	// 3. `pimedia shaders` reports all 13 bundled shader transitions and local WebView URL
+	const shadersOut = JSON.parse((await execFileAsync(process.execPath, [PIMEDIA_PATH, "shaders"], { env })).stdout);
+	assert.equal(shadersOut.source, "bundled-offline");
+	assert.equal(shadersOut.webViewUrl, "/pi-runtime/shader-transitions.js");
+	assert.equal(shadersOut.count, 13);
+	assert.ok(shadersOut.shaders.includes("chromatic-split"));
+	assert.ok(shadersOut.shaders.includes("domain-warp"));
+
+	// 4. Newly synced registry items are searchable 100% offline
+	const catOut = JSON.parse((await execFileAsync(process.execPath, [PIMEDIA_PATH, "catalog", "--query", "mascot-rig"], { env })).stdout);
+	assert.ok(catOut.total >= 461);
+	assert.ok(catOut.items.some((x) => x.name === "mascot-rig"));
+});
+
 

@@ -9,7 +9,7 @@ User wants to add a shimmer light sweep effect to their title text.
 ### 1. Install the component
 
 ```bash
-pimedia add shimmer-sweep
+hyperframes add shimmer-sweep
 ```
 
 ### 2. Read the snippet
@@ -61,9 +61,8 @@ tl.fromTo(
 ### 4. Lint and preview
 
 ```bash
-pimedia check .
-pimedia still . --at 2s -o verify.png
-pimedia preview .
+hyperframes lint
+hyperframes preview --background
 ```
 
 ### 5. Customize

@@ -1,0 +1,72 @@
+{
+  "repo": "heygen-com/hyperframes",
+  "releaseTag": "v0.10.58",
+  "commit": "78a0dea70297f70025aa852c665f801e70549bf3",
+  "syncedAt": "2026-12-21T15:07:28.561Z",
+  "registry": {
+    "total": 461,
+    "fetched": 5,
+    "bundleBytes": 1200725
+  },
+  "themes": [
+    "CONTRACT.md",
+    "bold.css",
+    "editorial.css",
+    "neutral.css"
+  ],
+  "references": {
+    "hyperframes": 14,
+    "hyperframesTypes": 7,
+    "hyperframesRegistry": 9,
+    "hyperframesRegistryExamples": 2
+  },
+  "runtime": {
+    "shaderTransitions": {
+      "shaderCount": 13,
+      "shaderNames": [
+        "domain-warp",
+        "ridged-burn",
+        "whip-pan",
+        "sdf-iris",
+        "ripple-waves",
+        "gravitational-lens",
+        "cinematic-zoom",
+        "chromatic-split",
+        "swirl-vortex",
+        "thermal-distortion",
+        "flash-through-white",
+        "cross-warp-morph",
+        "light-leak"
+      ],
+      "bytes": 18851,
+      "sha256": "9d318d726944e1e2"
+    },
+    "audits": {
+      "motion-signature.browser.js": {
+        "bytes": 19018,
+        "sha256": "4413c10c7c277aab"
+      },
+      "blank-span.browser.js": {
+        "bytes": 2710,
+        "sha256": "aa206f238f062b99"
+      },
+      "motion-sample.browser.js": {
+        "bytes": 2820,
+        "sha256": "e4987d9447beae92"
+      },
+      "layout-audit.browser.js": {
+        "bytes": 173331,
+        "sha256": "8af7e80d7e06c5c7"
+      },
+      "contrast-audit.browser.js": {
+        "bytes": 27153,
+        "sha256": "0973449401535183"
+      }
+    }
+  },
+  "notes": [
+    "style-sampling is intentionally omitted: upstream templates are HeyGen Pro cloud-gated and absent from the OSS repo.",
+    "plugin-installation.md, skill-lifecycle.md, and contributing.md are desktop/OSS-PR docs and omitted.",
+    "reverse-any-video and media-audio-sfx references keep Pi Android native Media3/MediaStore localization."
+  ]
+}
