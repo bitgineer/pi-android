@@ -666,6 +666,39 @@ class DeviceBridgeRouter(
                 "/app/browser/cookies" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.cookies(params)
                 }
+                "/app/browser/download" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.download(context, params)
+                }
+                "/app/browser/downloads" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.downloads(params)
+                }
+                "/app/browser/upload" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.upload(context, params)
+                }
+                "/app/browser/drag" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.drag(params)
+                }
+                "/app/browser/fill_form" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.fillForm(params)
+                }
+                "/app/browser/handle_dialog" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.handleDialog(params)
+                }
+                "/app/browser/storage" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.storage(params)
+                }
+                "/app/browser/state" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.state(context, params)
+                }
+                "/app/browser/route" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.route(params)
+                }
+                "/app/browser/console" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.console(params)
+                }
+                "/app/browser/offline" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.offline(params)
+                }
                 "/app/browser/close" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.close(params)
                 }
@@ -868,6 +901,17 @@ class DeviceBridgeRouter(
             "/app/browser/pdf",
             "/app/browser/network",
             "/app/browser/cookies",
+            "/app/browser/download",
+            "/app/browser/downloads",
+            "/app/browser/upload",
+            "/app/browser/drag",
+            "/app/browser/fill_form",
+            "/app/browser/handle_dialog",
+            "/app/browser/storage",
+            "/app/browser/state",
+            "/app/browser/route",
+            "/app/browser/console",
+            "/app/browser/offline",
             "/app/browser/request_user",
             "/app/browser/close",
             "/app/browser/sessions",

@@ -17,10 +17,12 @@ import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -33,6 +35,8 @@ import android.webkit.CookieManager
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -272,6 +276,7 @@ internal fun HeadlessBrowserEngine.publishUiState() {
         agentActionLabel = agentActionLabel,
         agentRecentlyActive = recentlyActive,
         pendingUserRequest = pendingUserRequestHolder?.info,
+        latestDownload = latestDownloadNotice,
         displayMode = currentDisplayMode,
     )
 }
@@ -466,7 +471,9 @@ internal fun HeadlessBrowserEngine.updateExistingSessionConfig(
     newWidth: Int?,
     newHeight: Int?,
     deadlineMs: Long?,
+    ignoreHttpsErrors: Boolean? = null,
 ) {
+    if (ignoreHttpsErrors != null) session.ignoreHttpsErrors = ignoreHttpsErrors
     val needsResize = (newWidth != null && newWidth != session.width) ||
         (newHeight != null && newHeight != session.height)
     if (darkMode == null && userAgent == null && initScript == null && !needsResize) return
@@ -614,6 +621,10 @@ internal fun HeadlessBrowserEngine.createSession(
     blockUrls: List<String>,
     requestCwd: String?,
     deadlineMs: Long?,
+    stealth: Boolean = true,
+    ignoreHttpsErrors: Boolean = false,
+    parentSessionId: String? = null,
+    userOpened: Boolean = false,
 ): BrowserSession {
     ensureActivityDestroyHook()
     val buildOnMain: () -> BrowserSession = {
@@ -633,9 +644,12 @@ internal fun HeadlessBrowserEngine.createSession(
         var createdProfile: Profile? = null
         var initScriptAppliedFlag = false
         var createdInitScriptHandler: androidx.webkit.ScriptHandler? = null
+        var createdRuntimeInitHandler: androidx.webkit.ScriptHandler? = null
         val densityDpi = 160
         val msgBridge = MsgBridge(UUID.randomUUID().toString().replace("-", ""))
         val supportsWebMsg = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        val supportsDocStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        val runtimeInitJs = buildBrowserRuntimeInitScript(WEB_MSG_BRIDGE_NAME, msgBridge.secret, stealth)
         val activeActivity = PiActivityTracker.currentActivity()
         var hostContext: Context = appContext
 
@@ -697,6 +711,61 @@ internal fun HeadlessBrowserEngine.createSession(
             var headlessContext: Context = hostContext
             var headlessContainer: FrameLayout? = null
 
+            msgBridge.eventHandler = { msg ->
+                val kind = msg.optString("kind")
+                val s = sessionHolder.get()
+                if (s != null && !s.destroyed) {
+                    when (kind) {
+                        "net_resp" -> {
+                            val respUrl = msg.optString("url").trim()
+                            val respMethod = msg.optString("method").trim()
+                            val nowTs = System.currentTimeMillis()
+                            s.lastNetworkEventMs = nowTs
+                            synchronized(netLog) {
+                                var matched: JSONObject? = null
+                                val iter = netLog.descendingIterator()
+                                while (iter.hasNext()) {
+                                    val entry = iter.next()
+                                    val age = nowTs - entry.optLong("ts", 0L)
+                                    if (age > 20_000L) break
+                                    if (entry.optString("url") == respUrl &&
+                                        (respMethod.isEmpty() || entry.optString("method").equals(respMethod, ignoreCase = true)) &&
+                                        !entry.has("status")
+                                    ) {
+                                        matched = entry
+                                        break
+                                    }
+                                }
+                                val targetObj = matched ?: JSONObject().also { fresh ->
+                                    fresh.put("url", respUrl)
+                                    fresh.put("method", respMethod.ifEmpty { "GET" })
+                                    fresh.put("isMainFrame", false)
+                                    fresh.put("blocked", false)
+                                    fresh.put("ts", nowTs)
+                                    if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
+                                    netLog.addLast(fresh)
+                                }
+                                targetObj.put("transport", msg.optString("transport", "fetch"))
+                                targetObj.put("status", msg.optInt("status", 0))
+                                msg.optString("statusText").takeIf { it.isNotEmpty() }?.let { targetObj.put("statusText", it) }
+                                msg.optString("contentType").takeIf { it.isNotEmpty() }?.let { targetObj.put("contentType", it) }
+                                targetObj.put("durationMs", msg.optLong("durationMs", 0L))
+                                msg.optJSONObject("responseHeaders")?.takeIf { it.length() > 0 }?.let {
+                                    targetObj.put("responseHeaders", it)
+                                }
+                                msg.optString("bodyPreview").takeIf { it.isNotEmpty() }?.let {
+                                    targetObj.put("bodyPreview", it.take(4096))
+                                }
+                                msg.optString("error").takeIf { it.isNotEmpty() }?.let {
+                                    targetObj.put("error", it)
+                                }
+                            }
+                        }
+                        "blob_download" -> onBlobDownloadPayload(appContext, s, msg)
+                    }
+                }
+            }
+
             fun configureBrowserWebView(target: WebView, isSoftware: Boolean): Boolean {
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                     runCatching {
@@ -725,7 +794,14 @@ internal fun HeadlessBrowserEngine.createSession(
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
                     runCatching { WebViewCompat.setAudioMuted(target, true) }
                 }
-                if (initScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                if (supportsDocStart) {
+                    runCatching { createdRuntimeInitHandler?.remove() }
+                    createdRuntimeInitHandler = runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(target, runtimeInitJs, setOf("*"))
+                    }.getOrNull()
+                }
+                if (initScript != null && supportsDocStart) {
+                    runCatching { createdInitScriptHandler?.remove() }
                     val h = runCatching { WebViewCompat.addDocumentStartJavaScript(target, initScript, setOf("*")) }.getOrNull()
                     if (h != null) {
                         createdInitScriptHandler = h
@@ -742,6 +818,8 @@ internal fun HeadlessBrowserEngine.createSession(
                 target.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    setSupportMultipleWindows(true)
+                    javaScriptCanOpenWindowsAutomatically = true
                     // Official Android WebView setting recommended alongside postVisualStateCallback
                     // for offscreen WebViews so tiles rasterize instead of flashing black.
                     offscreenPreRaster = true
@@ -770,6 +848,11 @@ internal fun HeadlessBrowserEngine.createSession(
                     applyClientHints(this, initialDesktop)
                 }
                 val appliedDark = if (darkMode != null) applyDarkModeSetting(target, darkMode) else false
+                target.setDownloadListener { dlUrl, dlUa, contentDisp, mimeType, _ ->
+                    sessionHolder.get()?.let { s ->
+                        onWebViewDownloadTriggered(appContext, s, dlUrl, dlUa, contentDisp, mimeType)
+                    }
+                }
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
                     runCatching {
                         WebViewCompat.setWebViewRenderProcessClient(
@@ -820,13 +903,20 @@ internal fun HeadlessBrowserEngine.createSession(
                             conLog.addLast(
                                 JSONObject()
                                     .put("level", msg.messageLevel().name.lowercase())
-                                    .put("message", msg.message()),
+                                    .put("message", msg.message())
+                                    .put("ts", System.currentTimeMillis()),
                             )
                         }
                         return true
                     }
 
-                    private fun recordHeadlessDialog(type: String, message: String?, defaultValue: String? = null) {
+                    private fun recordHeadlessDialog(
+                        type: String,
+                        message: String?,
+                        defaultValue: String? = null,
+                        handledAction: String = "accept",
+                        promptResponse: String? = null,
+                    ) {
                         val s = sessionHolder.get() ?: return
                         synchronized(s.dialogLog) {
                             if (s.dialogLog.size >= MAX_DIALOG_LOG) s.dialogLog.removeFirst()
@@ -834,29 +924,45 @@ internal fun HeadlessBrowserEngine.createSession(
                                 JSONObject().apply {
                                     put("type", type)
                                     put("message", message.orEmpty().take(300))
+                                    put("handled", handledAction)
                                     if (defaultValue != null) put("defaultValue", defaultValue.take(120))
+                                    if (promptResponse != null) put("promptText", promptResponse.take(120))
                                     put("ts", System.currentTimeMillis())
                                 },
                             )
                         }
                     }
 
+                    private fun consumeDialogPolicy(): BrowserDialogPolicy? {
+                        val s = sessionHolder.get() ?: return null
+                        val current = s.dialogPolicy.get() ?: return null
+                        if (!current.persistent) {
+                            s.dialogPolicy.compareAndSet(current, null)
+                        }
+                        return current
+                    }
+
                     private fun shouldLetUserHandleJsDialog(): Boolean {
                         val s = sessionHolder.get() ?: return false
+                        if (s.dialogPolicy.get() != null) return false
                         return s.isHeaded && (userTakeover || pendingUserRequestHolder != null)
                     }
 
                     override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                         if (shouldLetUserHandleJsDialog()) return false
-                        recordHeadlessDialog("alert", message)
-                        result?.confirm()
+                        val policy = consumeDialogPolicy()
+                        val action = policy?.action ?: "accept"
+                        recordHeadlessDialog("alert", message, handledAction = action)
+                        if (action == "dismiss") result?.cancel() else result?.confirm()
                         return true
                     }
 
                     override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                         if (shouldLetUserHandleJsDialog()) return false
-                        recordHeadlessDialog("confirm", message)
-                        result?.confirm()
+                        val policy = consumeDialogPolicy()
+                        val action = policy?.action ?: "accept"
+                        recordHeadlessDialog("confirm", message, handledAction = action)
+                        if (action == "dismiss") result?.cancel() else result?.confirm()
                         return true
                     }
 
@@ -868,16 +974,102 @@ internal fun HeadlessBrowserEngine.createSession(
                         result: JsPromptResult?,
                     ): Boolean {
                         if (shouldLetUserHandleJsDialog()) return false
-                        recordHeadlessDialog("prompt", message, defaultValue)
-                        result?.confirm(defaultValue ?: "")
+                        val policy = consumeDialogPolicy()
+                        val action = policy?.action ?: "accept"
+                        val reply = policy?.promptText ?: defaultValue ?: ""
+                        recordHeadlessDialog("prompt", message, defaultValue, handledAction = action, promptResponse = if (action == "dismiss") null else reply)
+                        if (action == "dismiss") result?.cancel() else result?.confirm(reply)
                         return true
                     }
 
                     override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                         if (shouldLetUserHandleJsDialog()) return false
-                        recordHeadlessDialog("beforeunload", message)
-                        result?.confirm()
+                        val policy = consumeDialogPolicy()
+                        val action = policy?.action ?: "accept"
+                        recordHeadlessDialog("beforeunload", message, handledAction = action)
+                        if (action == "dismiss") result?.cancel() else result?.confirm()
                         return true
+                    }
+
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?,
+                    ): Boolean {
+                        if (filePathCallback == null) return false
+                        val s = sessionHolder.get() ?: return false
+                        val staged = s.pendingUploadUris.getAndSet(null)
+                        if (staged != null) {
+                            runCatching { filePathCallback.onReceiveValue(staged) }
+                            s.pendingUploadConsumedLatch.getAndSet(null)?.countDown()
+                            return true
+                        }
+                        if (s.isHeaded) {
+                            return BrowserFileChooserBridge.launch(filePathCallback, fileChooserParams)
+                        }
+                        return false
+                    }
+
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?,
+                    ): Boolean {
+                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                        val parent = sessionHolder.get() ?: return false
+                        if (parent.destroyed || parent.renderProcessGone) return false
+                        evictOldestIfAtCapacity()
+                        val childId = "br_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                        val childUa = if (parent.desktopMode) "desktop" else "mobile"
+                        val child = runCatching {
+                            createSession(
+                                appContext = appContext,
+                                id = childId,
+                                width = parent.width,
+                                height = parent.height,
+                                preferHardware = parent.hardware,
+                                isolatedProfile = parent.isolatedProfile,
+                                userAgent = childUa,
+                                darkMode = parent.darkMode,
+                                initScript = null,
+                                blockMedia = parent.blockMedia,
+                                blockUrls = parent.blockUrls,
+                                requestCwd = parent.requestCwd,
+                                deadlineMs = null,
+                                stealth = parent.stealth,
+                                ignoreHttpsErrors = parent.ignoreHttpsErrors,
+                                parentSessionId = parent.id,
+                                userOpened = parent.userOpened,
+                            )
+                        }.getOrNull() ?: return false
+                        child.desktopMode = parent.desktopMode
+                        val prev = sessions.put(childId, child)
+                        if (prev != null && prev !== child) teardownSession(prev)
+                        synchronized(parent.openedChildSessionIds) {
+                            if (parent.openedChildSessionIds.size >= 16) parent.openedChildSessionIds.removeFirst()
+                            parent.openedChildSessionIds.addLast(childId)
+                        }
+                        scheduleIdleReaper()
+                        if (parent.isHeaded && activeOverlaySessionId == parent.id) {
+                            activeOverlaySessionId = childId
+                        }
+                        lastActiveSessionId = childId
+                        transport.webView = child.webView
+                        resultMsg.sendToTarget()
+                        publishUiState()
+                        return true
+                    }
+
+                    override fun onCloseWindow(window: WebView?) {
+                        val s = sessionHolder.get() ?: return
+                        val parentId = s.parentSessionId
+                        destroySession(s.id)
+                        if (parentId != null && sessions.containsKey(parentId)) {
+                            activeOverlaySessionId = parentId
+                            lastActiveSessionId = parentId
+                            publishUiState()
+                        }
                     }
                 }
                 target.webViewClient = object : WebViewClient() {
@@ -892,7 +1084,8 @@ internal fun HeadlessBrowserEngine.createSession(
                                 conLog.addLast(
                                     JSONObject()
                                         .put("level", "warning")
-                                        .put("message", "Blocked external app link: ${reqUrl.orEmpty().take(160)}"),
+                                        .put("message", "Blocked external app link: ${reqUrl.orEmpty().take(160)}")
+                                        .put("ts", System.currentTimeMillis()),
                                 )
                             }
                             return true
@@ -915,6 +1108,78 @@ internal fun HeadlessBrowserEngine.createSession(
                             )?.let { return it }
                         }
                         val reqUrl = request.url.toString()
+                        val reqMethod = request.method
+                        val nowTs = System.currentTimeMillis()
+                        if (sess != null) sess.lastNetworkEventMs = nowTs
+
+                        // 1. User-defined route mock / abort rules
+                        val matchedRule = if (sess != null) {
+                            synchronized(sess.routeRules) {
+                                sess.routeRules.firstOrNull { matchBrowserRouteRule(reqUrl, reqMethod, it) }
+                            }
+                        } else {
+                            null
+                        }
+                        if (matchedRule != null) {
+                            synchronized(netLog) {
+                                if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
+                                netLog.addLast(
+                                    JSONObject().apply {
+                                        put("url", reqUrl)
+                                        put("method", reqMethod)
+                                        put("isMainFrame", request.isForMainFrame)
+                                        put("blocked", matchedRule.abort)
+                                        put("mocked", true)
+                                        put("routeId", matchedRule.id)
+                                        put("status", if (matchedRule.abort) 0 else matchedRule.status)
+                                        put("ts", nowTs)
+                                    },
+                                )
+                            }
+                            return if (matchedRule.abort) {
+                                WebResourceResponse("text/plain", "UTF-8", 502, "Aborted", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            } else {
+                                val reason = when (matchedRule.status) {
+                                    in 200..299 -> "OK"
+                                    in 300..399 -> "Redirect"
+                                    404 -> "Not Found"
+                                    in 400..499 -> "Client Error"
+                                    else -> "Server Error"
+                                }
+                                val respHeaders = LinkedHashMap<String, String>(matchedRule.headers)
+                                if (respHeaders.keys.none { it.equals("Access-Control-Allow-Origin", ignoreCase = true) }) {
+                                    respHeaders["Access-Control-Allow-Origin"] = "*"
+                                }
+                                WebResourceResponse(
+                                    matchedRule.contentType,
+                                    "UTF-8",
+                                    matchedRule.status,
+                                    reason,
+                                    respHeaders,
+                                    ByteArrayInputStream(matchedRule.body.toByteArray(Charsets.UTF_8)),
+                                )
+                            }
+                        }
+
+                        // 2. Offline network simulation
+                        if (sess != null && sess.offline && !request.url.host.equals(LOCAL_ASSET_DOMAIN, ignoreCase = true)) {
+                            synchronized(netLog) {
+                                if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
+                                netLog.addLast(
+                                    JSONObject().apply {
+                                        put("url", reqUrl)
+                                        put("method", reqMethod)
+                                        put("isMainFrame", request.isForMainFrame)
+                                        put("blocked", true)
+                                        put("offlineBlocked", true)
+                                        put("status", 503)
+                                        put("ts", nowTs)
+                                    },
+                                )
+                            }
+                            return WebResourceResponse("text/plain", "UTF-8", 503, "Offline", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        }
+
                         val blocked = if (!request.isForMainFrame && sess != null) {
                             shouldBlockRequest(reqUrl, sess.blockMedia, sess.blockUrls)
                         } else {
@@ -926,14 +1191,12 @@ internal fun HeadlessBrowserEngine.createSession(
                             val safeVal = if (lower == "authorization" || lower == "cookie") "<redacted>" else v.take(256)
                             headerObj.put(k, safeVal)
                         }
-                        val nowTs = System.currentTimeMillis()
-                        if (sess != null) sess.lastNetworkEventMs = nowTs
                         synchronized(netLog) {
                             if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
                             netLog.addLast(
                                 JSONObject().apply {
                                     put("url", reqUrl)
-                                    put("method", request.method)
+                                    put("method", reqMethod)
                                     put("isMainFrame", request.isForMainFrame)
                                     put("blocked", blocked)
                                     if (headerObj.length() > 0) put("headers", headerObj)
@@ -950,6 +1213,7 @@ internal fun HeadlessBrowserEngine.createSession(
                     override fun onPageStarted(view: WebView, startedUrl: String?, favicon: Bitmap?) {
                         val s = sessionHolder.get() ?: return
                         if (!startedUrl.isNullOrEmpty()) s.currentUrl = startedUrl
+                        s.lastError = null
                         s.lastSnapshotTree = null
                         s.lastNetworkEventMs = System.currentTimeMillis()
                         s.loading = true
@@ -961,6 +1225,9 @@ internal fun HeadlessBrowserEngine.createSession(
                                 .put("url", startedUrl ?: s.currentUrl)
                                 .toString(),
                         )
+                        if (!supportsDocStart) {
+                            runCatching { view.evaluateJavascript(runtimeInitJs, null) }
+                        }
                         s.canGoBack = runCatching { view.canGoBack() }.getOrDefault(false)
                         s.canGoForward = runCatching { view.canGoForward() }.getOrDefault(false)
                         val parsed = startedUrl?.let { runCatching { Uri.parse(it) }.getOrNull() }
@@ -987,6 +1254,9 @@ internal fun HeadlessBrowserEngine.createSession(
                             if (!t.isNullOrBlank()) s.title = t
                             if (s.isHeaded && s.desktopMode) {
                                 applyHeadedViewportOverrideOnMain(s)
+                            }
+                            if (!supportsDocStart) {
+                                runCatching { view.evaluateJavascript(runtimeInitJs, null) }
                             }
                             s.loading = false
                             s.progress = 100
@@ -1027,6 +1297,36 @@ internal fun HeadlessBrowserEngine.createSession(
                                 val reason = errorResponse.reasonPhrase?.takeIf { it.isNotBlank() } ?: ""
                                 s.lastError = "HTTP ${errorResponse.statusCode} $reason (${request.url})".trim()
                             }
+                        }
+                    }
+
+                    @SuppressLint("WebViewClientOnReceivedSslError")
+                    override fun onReceivedSslError(
+                        view: WebView,
+                        handler: SslErrorHandler,
+                        error: SslError,
+                    ) {
+                        val s = sessionHolder.get()
+                        val host = runCatching { Uri.parse(error.url)?.host }.getOrNull()
+                        if (s?.ignoreHttpsErrors == true || isLocalDevHttpsHost(host)) {
+                            handler.proceed()
+                            return
+                        }
+                        handler.cancel()
+                        val msg = "SSL error (${error.primaryError}) on ${error.url.orEmpty()}"
+                        s?.lastError = msg
+                        synchronized(conLog) {
+                            if (conLog.size >= MAX_CONSOLE_LOG) conLog.removeFirst()
+                            conLog.addLast(
+                                JSONObject()
+                                    .put("level", "error")
+                                    .put("message", msg)
+                                    .put("ts", System.currentTimeMillis()),
+                            )
+                        }
+                        val waiter = s?.activeNav?.get()
+                        if (waiter != null && s != null && waiter.generation == s.navGeneration.get()) {
+                            waiter.latch.countDown()
                         }
                     }
 
@@ -1135,6 +1435,10 @@ internal fun HeadlessBrowserEngine.createSession(
                 networkLog = netLog,
                 consoleLog = conLog,
                 readerLock = readerLock,
+                parentSessionId = parentSessionId,
+                userOpened = userOpened,
+                stealth = stealth,
+                ignoreHttpsErrors = ignoreHttpsErrors,
                 requestCwd = requestCwd,
                 blockMedia = blockMedia,
                 blockUrls = blockUrls,
@@ -1142,6 +1446,7 @@ internal fun HeadlessBrowserEngine.createSession(
                 darkMode = appliedDarkMode,
                 initScriptApplied = initScriptAppliedFlag,
                 initScriptHandler = createdInitScriptHandler,
+                runtimeInitScriptHandler = createdRuntimeInitHandler,
             )
             sessionHolder.set(s)
             s
@@ -1364,6 +1669,8 @@ internal fun HeadlessBrowserEngine.teardownSession(s: BrowserSession) {
     s.cancelPendingNavigation()
     val releaseOnMain: () -> Unit = {
         runCatching { s.webView.stopLoading() }
+        runCatching { s.initScriptHandler?.remove() }
+        runCatching { s.runtimeInitScriptHandler?.remove() }
         if (s.supportsWebMessageListener) {
             runCatching { WebViewCompat.removeWebMessageListener(s.webView, WEB_MSG_BRIDGE_NAME) }
         }

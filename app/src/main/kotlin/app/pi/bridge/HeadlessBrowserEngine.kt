@@ -111,9 +111,12 @@ object HeadlessBrowserEngine {
     internal val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
+    internal val recentDownloads = ArrayDeque<BrowserDownloadRecord>(MAX_GLOBAL_DOWNLOAD_LOG)
+    @Volatile internal var latestDownloadNotice: BrowserDownloadNotice? = null
+
     internal val isOverlayVisible: Boolean get() = overlayMode != BrowserOverlayMode.Hidden
 
-    internal const val MAX_SESSIONS = 3
+    internal const val MAX_SESSIONS = 6
     internal const val IDLE_TTL_MS = 3 * 60 * 1000L
     internal const val IDLE_PAUSE_MS = 10_000L
     internal const val IDLE_REAPER_INTERVAL_MS = 30_000L
@@ -123,6 +126,8 @@ object HeadlessBrowserEngine {
     internal const val MAX_NETWORK_LOG = 500
     internal const val MAX_CONSOLE_LOG = 100
     internal const val MAX_DIALOG_LOG = 40
+    internal const val MAX_DOWNLOAD_LOG = 40
+    internal const val MAX_GLOBAL_DOWNLOAD_LOG = 100
     internal const val OPEN_BUDGET_MS = 50_000L
     internal const val DEFAULT_FULL_PAGE_MAX_HEIGHT = 8192
     internal const val HARD_FULL_PAGE_MAX_HEIGHT = 12288
@@ -176,6 +181,43 @@ object HeadlessBrowserEngine {
 
     fun requestUser(context: Context, spec: JSONObject): JSONObject = requestUserImpl(context, spec)
 
+    fun download(context: Context, spec: JSONObject): JSONObject = downloadImpl(context, spec)
+
+    fun downloads(spec: JSONObject): JSONObject = downloadsImpl(spec)
+
+    fun upload(context: Context, spec: JSONObject): JSONObject = uploadImpl(context, spec)
+
+    fun drag(spec: JSONObject): JSONObject = dragImpl(spec)
+
+    fun fillForm(spec: JSONObject): JSONObject = fillFormImpl(spec)
+
+    fun handleDialog(spec: JSONObject): JSONObject = handleDialogImpl(spec)
+
+    fun storage(spec: JSONObject): JSONObject = storageImpl(spec)
+
+    fun state(context: Context, spec: JSONObject): JSONObject = stateImpl(context, spec)
+
+    fun route(spec: JSONObject): JSONObject = routeImpl(spec)
+
+    fun console(spec: JSONObject): JSONObject = consoleImpl(spec)
+
+    fun offline(spec: JSONObject): JSONObject = offlineImpl(spec)
+
+    fun dismissDownloadNotice() {
+        latestDownloadNotice = null
+        publishUiState()
+    }
+
+    fun openLatestDownload(context: Context): Boolean {
+        val notice = latestDownloadNotice ?: return false
+        return openDownloadedNotice(context, notice)
+    }
+
+    fun shareLatestDownload(context: Context): Boolean {
+        val notice = latestDownloadNotice ?: return false
+        return shareDownloadedNotice(context, notice)
+    }
+
     /** Called by the Compose overlay when the user finishes or cancels a `request_user` handoff. */
     fun completeUserRequest(requestId: String, cancelled: Boolean) {
         val holder = pendingUserRequestHolder ?: return
@@ -201,16 +243,29 @@ object HeadlessBrowserEngine {
     }
 
     /**
-     * Called when the user switches Pi chat sessions: closes active tab WebViews cleanly so
-     * previous chat pages never leak or drain CPU, while keeping persistent logins intact.
+     * Called when the user switches Pi chat sessions: closes AI-created background tabs cleanly so
+     * previous chat pages never leak or drain CPU, while preserving user-opened manual tabs and
+     * persistent logins intact.
      */
     fun onChatSessionSwitched(): Int {
         cancelPendingUserRequest()
-        overlayMode = BrowserOverlayMode.Hidden
-        restoreFloatingOnChatReturn = false
         userTakeover = false
         blankTabActive = false
-        return closeAllSessions()
+        var closed = 0
+        for (s in sessions.values.toList()) {
+            if (!s.userOpened) {
+                if (destroySession(s.id)) closed++
+            }
+        }
+        val activeUserTab = activeOverlaySessionId?.let { sessions[it] }
+            ?.takeIf { !it.destroyed && !it.renderProcessGone && it.userOpened }
+        if (activeUserTab == null) {
+            overlayMode = BrowserOverlayMode.Hidden
+            restoreFloatingOnChatReturn = false
+        }
+        freezeAllHeadlessSessions()
+        publishUiState()
+        return closed
     }
 
     // -------------------------------------------------------- Headed UI Controls ----
@@ -377,9 +432,11 @@ object HeadlessBrowserEngine {
                     blockUrls = emptyList(),
                     requestCwd = null,
                     deadlineMs = null,
+                    userOpened = true,
                 )
             }.getOrNull() ?: return@post
             created.desktopMode = false
+            created.userOpened = true
             created.currentUrl = normalized
             created.loading = true
             created.progress = 12
@@ -709,6 +766,11 @@ object HeadlessBrowserEngine {
                     put("isolatedProfile", s.isolatedProfile)
                     put("darkMode", s.darkMode)
                     put("blockMedia", s.blockMedia)
+                    put("offline", s.offline)
+                    put("userOpened", s.userOpened)
+                    s.parentSessionId?.let { put("parentSessionId", it) }
+                    put("downloadCount", synchronized(s.downloads) { s.downloads.size })
+                    put("routeCount", synchronized(s.routeRules) { s.routeRules.size })
                     put("lastUsedMs", s.lastUsedMs)
                     s.lastError?.let { put("lastError", it) }
                 },

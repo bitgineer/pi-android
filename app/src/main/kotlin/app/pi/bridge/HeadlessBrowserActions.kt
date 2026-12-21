@@ -96,6 +96,9 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
     val height = spec.optInt("height", 800).coerceIn(128, 3840)
     val hardware = spec.optBoolean("hardware", true)
     val isolatedProfile = spec.optBoolean("isolatedProfile", false)
+    val stealth = spec.optBoolean("stealth", true)
+    val hasIgnoreHttpsErrors = spec.has("ignoreHttpsErrors")
+    val ignoreHttpsErrors = spec.optBoolean("ignoreHttpsErrors", false)
     val darkMode: Boolean? = if (spec.has("darkMode")) spec.optBoolean("darkMode", false) else null
     val userAgent = spec.optString("userAgent").trim().takeIf { it.isNotEmpty() }
     val initScript = spec.optString("initScript").trim().takeIf { it.isNotEmpty() }
@@ -151,6 +154,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
                 newWidth = if (spec.has("width")) width else null,
                 newHeight = if (spec.has("height")) height else null,
                 deadlineMs = openDeadlineMs,
+                ignoreHttpsErrors = if (hasIgnoreHttpsErrors) ignoreHttpsErrors else null,
             )
             applyCookies(existing.cookieManager(), cookiesSpec, effectiveCookieUrl.ifEmpty { existing.currentUrl }, openDeadlineMs)
             if (openTarget != null) {
@@ -175,6 +179,8 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
             blockUrls = blockUrls,
             requestCwd = capturedCwd,
             deadlineMs = openDeadlineMs,
+            stealth = stealth,
+            ignoreHttpsErrors = ignoreHttpsErrors,
         )
         val previous = sessions.put(id, created)
         if (previous != null && previous !== created) {
@@ -224,6 +230,9 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
         put("overlayMode", overlayMode.name.lowercase())
         put("desktopMode", session.desktopMode)
         put("isolatedProfile", session.isolatedProfile)
+        put("stealth", session.stealth)
+        put("ignoreHttpsErrors", session.ignoreHttpsErrors)
+        put("offline", session.offline)
         put("darkMode", session.darkMode)
         put("width", session.width)
         put("height", session.height)
@@ -340,13 +349,15 @@ private fun HeadlessBrowserEngine.readPostActionMeta(session: BrowserSession): J
     ),
 )
 
-private fun HeadlessBrowserEngine.attachPostActionFeedback(
+internal fun HeadlessBrowserEngine.attachPostActionFeedback(
     session: BrowserSession,
     res: JSONObject,
     beforeUrl: String,
     beforeTitle: String,
     beforeDialogCount: Int,
     succeeded: Boolean,
+    beforeChildCount: Int = -1,
+    beforeDownloadCount: Int = -1,
 ): JSONObject {
     val meta = readPostActionMeta(session)
     val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
@@ -367,6 +378,31 @@ private fun HeadlessBrowserEngine.attachPostActionFeedback(
         if (list.size > beforeDialogCount) JSONArray(list.subList(beforeDialogCount, list.size)) else null
     }
     if (newDialogs != null && newDialogs.length() > 0) res.put("newDialogs", newDialogs)
+    if (beforeChildCount >= 0) {
+        val openedChild = synchronized(session.openedChildSessionIds) {
+            val list = session.openedChildSessionIds.toList()
+            if (list.size > beforeChildCount) list.last() else null
+        }
+        if (openedChild != null) {
+            res.put("openedTabId", openedChild)
+            sessions[openedChild]?.let { child ->
+                if (child.currentUrl.isNotEmpty()) res.put("openedTabUrl", child.currentUrl)
+            }
+        }
+    }
+    if (beforeDownloadCount >= 0) {
+        val newDownloads = synchronized(session.downloads) {
+            val list = session.downloads.toList()
+            if (list.size > beforeDownloadCount) {
+                val arr = JSONArray()
+                for (rec in list.subList(beforeDownloadCount, list.size)) arr.put(rec.toJson())
+                arr
+            } else {
+                null
+            }
+        }
+        if (newDownloads != null && newDownloads.length() > 0) res.put("newDownloads", newDownloads)
+    }
     return res
 }
 
@@ -388,6 +424,8 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+        val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
+        val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
         val res: JSONObject = if (ref != null || selector != null) {
             val script = """
                 (() => {
@@ -653,7 +691,16 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         }
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
         waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("clicked", false))
+        attachPostActionFeedback(
+            session = session,
+            res = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogCount = beforeDialogs,
+            succeeded = res.optBoolean("clicked", false),
+            beforeChildCount = beforeChildren,
+            beforeDownloadCount = beforeDownloads,
+        )
     }
 }
 
@@ -965,12 +1012,14 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
     val rawKey = spec.optString("key").trim()
     if (rawKey.isEmpty()) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "press_key 需要提供 key 参数（如 Enter / Escape / Tab / ArrowDown）。"))
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "press_key 需要提供 key 参数（如 Enter / Escape / Tab / Control+a / Shift+Enter）。"))
     }
+    val combo = parseBrowserKeyCombo(rawKey)
     val ref = normalizeBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
     val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 30_000L)
-    val qKey = JSONObject.quote(rawKey)
+    val qKey = JSONObject.quote(combo.key)
+    val qCode = JSONObject.quote(combo.code)
     val targetBlock = if (ref != null || selector != null) {
         """
             ${buildTargetResolveJs(ref, selector)}
@@ -993,47 +1042,102 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
     val script = """
         (() => {
           $targetBlock
-          const elWin = (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+          const elDoc = (el && el.ownerDocument) || document;
+          const elWin = (elDoc && elDoc.defaultView) || window;
           const KbdEvt = elWin.KeyboardEvent || KeyboardEvent;
-          const key = $qKey;
-          const map = {
-            Enter: { code: 'Enter', keyCode: 13 },
-            Escape: { code: 'Escape', keyCode: 27 },
-            Tab: { code: 'Tab', keyCode: 9 },
-            Backspace: { code: 'Backspace', keyCode: 8 },
-            Delete: { code: 'Delete', keyCode: 46 },
-            Space: { code: 'Space', keyCode: 32 },
-            ' ': { code: 'Space', keyCode: 32 },
-            ArrowDown: { code: 'ArrowDown', keyCode: 40 },
-            ArrowUp: { code: 'ArrowUp', keyCode: 38 },
-            ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
-            ArrowRight: { code: 'ArrowRight', keyCode: 39 },
-            PageDown: { code: 'PageDown', keyCode: 34 },
-            PageUp: { code: 'PageUp', keyCode: 33 },
-            Home: { code: 'Home', keyCode: 36 },
-            End: { code: 'End', keyCode: 35 },
+          const Evt = elWin.Event || Event;
+          const init = {
+            key: $qKey,
+            code: $qCode,
+            keyCode: ${combo.keyCode},
+            which: ${combo.keyCode},
+            ctrlKey: ${combo.ctrlKey},
+            altKey: ${combo.altKey},
+            shiftKey: ${combo.shiftKey},
+            metaKey: ${combo.metaKey},
+            bubbles: true,
+            cancelable: true,
+            composed: true
           };
-          const info = map[key] || { code: key.length === 1 ? ('Key' + key.toUpperCase()) : key, keyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0 };
-          const normKey = key === 'Space' ? ' ' : key;
-          const init = { key: normKey, code: info.code, keyCode: info.keyCode, which: info.keyCode, bubbles: true, cancelable: true };
           const downNotCanceled = el.dispatchEvent(new KbdEvt('keydown', init));
           el.dispatchEvent(new KbdEvt('keypress', init));
-          el.dispatchEvent(new KbdEvt('keyup', init));
-          if (normKey === 'Enter' && downNotCanceled && el && el.form) {
-            if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-            else if (typeof el.form.submit === 'function') el.form.submit();
+          if (downNotCanceled && el) {
+            const lk = String(init.key || '').toLowerCase();
+            if ((init.ctrlKey || init.metaKey) && !init.altKey && lk === 'a') {
+              if (typeof el.select === 'function') {
+                el.select();
+              } else if (el.isContentEditable && elWin.getSelection && elDoc.createRange) {
+                const rng = elDoc.createRange();
+                rng.selectNodeContents(el);
+                const sel = elWin.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(rng);
+              }
+            } else if (init.key === 'Tab' && !init.ctrlKey && !init.metaKey && !init.altKey) {
+              const focusables = Array.from(elDoc.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'))
+                .filter(n => { const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+              if (focusables.length > 0) {
+                const idx = focusables.indexOf(el);
+                const nextIdx = init.shiftKey
+                  ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+                  : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+                try { focusables[nextIdx].focus(); } catch (_) {}
+              }
+            } else if (init.key === 'Backspace' && !init.ctrlKey && !init.metaKey && !init.altKey && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.readOnly && !el.disabled) {
+              const v = el.value || '';
+              const s = typeof el.selectionStart === 'number' ? el.selectionStart : v.length;
+              const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : v.length;
+              const nextVal = s !== e ? (v.slice(0, s) + v.slice(e)) : (s > 0 ? (v.slice(0, s - 1) + v.slice(s)) : v);
+              const proto = el.tagName === 'TEXTAREA' ? (elWin.HTMLTextAreaElement || HTMLTextAreaElement).prototype : (elWin.HTMLInputElement || HTMLInputElement).prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (setter) setter.call(el, nextVal); else el.value = nextVal;
+              el.dispatchEvent(new Evt('input', { bubbles: true }));
+            } else if (init.key === 'Enter' && init.shiftKey && !init.ctrlKey && !init.metaKey) {
+              if (el.tagName === 'TEXTAREA' && !el.readOnly && !el.disabled) {
+                const v = el.value || '';
+                const s = typeof el.selectionStart === 'number' ? el.selectionStart : v.length;
+                const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : v.length;
+                const nextVal = v.slice(0, s) + '\n' + v.slice(e);
+                const setter = Object.getOwnPropertyDescriptor((elWin.HTMLTextAreaElement || HTMLTextAreaElement).prototype, 'value')?.set;
+                if (setter) setter.call(el, nextVal); else el.value = nextVal;
+                el.dispatchEvent(new Evt('input', { bubbles: true }));
+              } else if (el.isContentEditable) {
+                try { elDoc.execCommand('insertLineBreak', false); } catch (_) {}
+              }
+            } else if (init.key === 'Enter' && !init.shiftKey && !init.ctrlKey && !init.metaKey && el.form) {
+              if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+              else if (typeof el.form.submit === 'function') el.form.submit();
+            }
           }
-          return JSON.stringify({ pressed: true, key: normKey, targetTag: el ? (el.tagName || '') : '' });
+          el.dispatchEvent(new KbdEvt('keyup', init));
+          return JSON.stringify({
+            pressed: true,
+            key: init.key,
+            code: init.code,
+            modifiers: { ctrl: init.ctrlKey, alt: init.altKey, shift: init.shiftKey, meta: init.metaKey },
+            targetTag: el ? (el.tagName || '') : ''
+          });
         })()
     """.trimIndent()
     return withSessionLock(session, actionLabel = "正在发送按键…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+        val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
+        val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
         val res = parseJson(evalJsSync(session, script, 5_000L))
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
         waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("pressed", false))
+        attachPostActionFeedback(
+            session = session,
+            res = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogCount = beforeDialogs,
+            succeeded = res.optBoolean("pressed", false),
+            beforeChildCount = beforeChildren,
+            beforeDownloadCount = beforeDownloads,
+        )
     }
 }
 

@@ -101,9 +101,98 @@ internal class NavWaiter(
     val latch: CountDownLatch,
 )
 
+internal data class BrowserDownloadRecord(
+    val id: String,
+    val sessionId: String,
+    val url: String,
+    @Volatile var filename: String,
+    @Volatile var mimeType: String,
+    @Volatile var bytes: Long = 0L,
+    @Volatile var status: String = "downloading", // "downloading" | "completed" | "failed"
+    val target: String, // "workspace" | "public_download"
+    @Volatile var guestPath: String? = null,
+    @Volatile var hostPath: String? = null,
+    @Volatile var contentUri: String? = null,
+    @Volatile var publicDownloadUri: String? = null,
+    @Volatile var error: String? = null,
+    val fromUser: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val doneLatch: CountDownLatch = CountDownLatch(1),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("sessionId", sessionId)
+        put("url", url)
+        put("filename", filename)
+        put("mimeType", mimeType)
+        put("bytes", bytes)
+        put("status", status)
+        put("target", target)
+        guestPath?.let { put("path", it) }
+        hostPath?.let { put("hostPath", it) }
+        contentUri?.let { put("contentUri", it) }
+        publicDownloadUri?.let { put("publicDownloadUri", it) }
+        error?.let { put("error", it) }
+        put("fromUser", fromUser)
+        put("ts", createdAtMs)
+    }
+
+    fun toUiNotice(): BrowserDownloadNotice = BrowserDownloadNotice(
+        id = id,
+        filename = filename,
+        status = status,
+        bytes = bytes,
+        mimeType = mimeType,
+        targetLabel = if (target == "public_download" || publicDownloadUri != null) "Download" else "workspace/downloads",
+        contentUri = contentUri ?: publicDownloadUri,
+        hostPath = hostPath,
+        error = error,
+        ts = createdAtMs,
+    )
+}
+
+internal data class BrowserRouteRule(
+    val id: String,
+    val pattern: String,
+    val method: String? = null,
+    val status: Int = 200,
+    val contentType: String = "application/json",
+    val body: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val abort: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("pattern", pattern)
+        method?.let { put("method", it) }
+        put("status", status)
+        put("contentType", contentType)
+        put("abort", abort)
+        if (headers.isNotEmpty()) {
+            val h = JSONObject()
+            headers.forEach { (k, v) -> h.put(k, v) }
+            put("headers", h)
+        }
+        if (!abort) put("bodyLength", body.length)
+    }
+}
+
+internal data class BrowserDialogPolicy(
+    val action: String = "accept", // "accept" | "dismiss"
+    val promptText: String? = null,
+    val persistent: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("action", action)
+        promptText?.let { put("promptText", it) }
+        put("persistent", persistent)
+    }
+}
+
 internal class MsgBridge(val secret: String) {
     private val seq = AtomicLong(0L)
     private val pending = ConcurrentHashMap<String, Pair<CountDownLatch, AtomicReference<String>>>()
+    @Volatile var eventHandler: ((JSONObject) -> Unit)? = null
 
     fun register(): Triple<String, CountDownLatch, AtomicReference<String>> {
         val token = "${secret}_${seq.incrementAndGet()}"
@@ -121,6 +210,11 @@ internal class MsgBridge(val secret: String) {
         if (raw.isNullOrEmpty()) return
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (obj.optString("secret") != secret) return
+        val kind = obj.optString("kind")
+        if (kind.isNotEmpty()) {
+            runCatching { eventHandler?.invoke(obj) }
+            return
+        }
         val token = obj.optString("token")
         val entry = pending.remove(token) ?: return
         entry.second.set(obj.optString("payload", "null"))
@@ -165,10 +259,23 @@ internal class BrowserSession(
     val networkLog: ArrayDeque<JSONObject>,
     val consoleLog: ArrayDeque<JSONObject>,
     val dialogLog: ArrayDeque<JSONObject> = ArrayDeque(HeadlessBrowserEngine.MAX_DIALOG_LOG),
+    val downloads: ArrayDeque<BrowserDownloadRecord> = ArrayDeque(HeadlessBrowserEngine.MAX_DOWNLOAD_LOG),
+    val routeRules: MutableList<BrowserRouteRule> = ArrayList(),
+    val openedChildSessionIds: ArrayDeque<String> = ArrayDeque(16),
     val opLock: ReentrantLock = ReentrantLock(),
     val readerLock: Any = Any(),
     val navGeneration: AtomicLong = AtomicLong(0L),
     val activeNav: AtomicReference<NavWaiter?> = AtomicReference(null),
+    val pendingDownloadLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
+    val latestTriggeredDownload: AtomicReference<BrowserDownloadRecord?> = AtomicReference(null),
+    val pendingUploadUris: AtomicReference<Array<Uri>?> = AtomicReference(null),
+    val pendingUploadConsumedLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
+    val dialogPolicy: AtomicReference<BrowserDialogPolicy?> = AtomicReference(null),
+    @Volatile var parentSessionId: String? = null,
+    @Volatile var userOpened: Boolean = false,
+    @Volatile var stealth: Boolean = true,
+    @Volatile var ignoreHttpsErrors: Boolean = false,
+    @Volatile var offline: Boolean = false,
     @Volatile var requestCwd: String? = null,
     @Volatile var localMediaBaseDir: File? = null,
     @Volatile var allowLocalMedia: Boolean = false,
@@ -190,6 +297,7 @@ internal class BrowserSession(
     @Volatile var darkMode: Boolean = false,
     @Volatile var initScriptApplied: Boolean = false,
     @Volatile var initScriptHandler: androidx.webkit.ScriptHandler? = null,
+    @Volatile var runtimeInitScriptHandler: androidx.webkit.ScriptHandler? = null,
     @Volatile var lastScreenshotWidth: Int = 0,
     @Volatile var lastScreenshotHeight: Int = 0,
     @Volatile var lastViewportWidth: Int = 0,
@@ -210,6 +318,8 @@ internal class BrowserSession(
         activeNav.getAndSet(null)?.latch?.countDown()
         msgBridge.cancelAll()
         frameWaitLatch.getAndSet(null)?.countDown()
+        pendingDownloadLatch.getAndSet(null)?.countDown()
+        pendingUploadConsumedLatch.getAndSet(null)?.countDown()
     }
 }
 

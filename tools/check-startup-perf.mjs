@@ -361,10 +361,61 @@ check(
   "PiSessionEngineOps must defer crash recovery while backgrounded and pin recovery to the exact same session with preserved transcript",
 );
 
+// 13: World-class Agent / Headless browser capabilities & Pi tool schema parity
+const browserRouterKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/bridge/DeviceBridgeRouter.kt"), "utf8");
+const browserSessionOpsKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/bridge/HeadlessBrowserSessionOps.kt"), "utf8");
+const browserDownloadsPath = join(repo, "app/src/main/kotlin/app/pi/bridge/HeadlessBrowserDownloads.kt");
+const browserAdvancedPath = join(repo, "app/src/main/kotlin/app/pi/bridge/HeadlessBrowserAdvancedOps.kt");
+const piBridgeExtTs = readFileSync(join(repo, "app/src/main/assets/pi-extensions/pi-android-bridge/index.ts"), "utf8");
+const hostBundleMjs = readFileSync(bundlePath, "utf8");
+
+check(
+  "HeadlessBrowser decomposed capability modules present",
+  existsSync(browserDownloadsPath) && existsSync(browserAdvancedPath),
+  "HeadlessBrowserDownloads.kt and HeadlessBrowserAdvancedOps.kt must exist",
+);
+check(
+  "HeadlessBrowserSessionOps.kt wires download, upload, multi-window, SSL & document_start hooks",
+  browserSessionOpsKt.includes("setDownloadListener") &&
+    browserSessionOpsKt.includes("onShowFileChooser") &&
+    browserSessionOpsKt.includes("onCreateWindow") &&
+    browserSessionOpsKt.includes("onReceivedSslError") &&
+    browserSessionOpsKt.includes("addDocumentStartJavaScript"),
+  "HeadlessBrowserSessionOps must wire setDownloadListener, onShowFileChooser, onCreateWindow, onReceivedSslError, and addDocumentStartJavaScript",
+);
+check(
+  "MainActivity.kt registers BrowserFileChooserBridge launcher",
+  mainActKt.includes("BrowserFileChooserBridge.registerLauncher") &&
+    mainActKt.includes("BrowserFileChooserBridge.unregisterLauncher()"),
+  "MainActivity must register and unregister BrowserFileChooserBridge for manual <input type=file> uploads",
+);
+
+const requiredBrowserEndpoints = [
+  "/app/browser/download",
+  "/app/browser/downloads",
+  "/app/browser/upload",
+  "/app/browser/drag",
+  "/app/browser/fill_form",
+  "/app/browser/handle_dialog",
+  "/app/browser/storage",
+  "/app/browser/state",
+  "/app/browser/route",
+  "/app/browser/console",
+  "/app/browser/offline",
+];
+for (const ep of requiredBrowserEndpoints) {
+  check(
+    `Browser endpoint ${ep} wired across Router, Extension & host.bundle.mjs`,
+    browserRouterKt.includes(`"${ep}"`) && piBridgeExtTs.includes(`"${ep}"`) && hostBundleMjs.includes(ep),
+    `Endpoint ${ep} must be present in DeviceBridgeRouter.kt, pi-android-bridge/index.ts, and rebuilt host.bundle.mjs`,
+  );
+}
+
 if (failures.length > 0) {
   console.error("startup-perf check FAILED:");
   for (const f of failures) console.error("  - " + f);
   process.exit(1);
 }
-console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival & 2027 Android invariants verified)");
+console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival, browser-parity & 2027 Android invariants verified)");
+
 

@@ -10,9 +10,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import app.pi.bridge.BrowserFileChooserBridge
 import androidx.core.content.IntentCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -38,9 +40,20 @@ import app.pi.ui.theme.ProvidePiUiScale
 
 class MainActivity : ComponentActivity() {
 
+    private val browserFileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        BrowserFileChooserBridge.onActivityResult(result.resultCode, result.data)
+    }
+
     override fun onStart() {
         super.onStart()
         ViewModelProvider(this)[PiSessionViewModel::class.java].onAppForegrounded()
+    }
+
+    override fun onDestroy() {
+        BrowserFileChooserBridge.unregisterLauncher()
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -93,6 +106,12 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        BrowserFileChooserBridge.registerLauncher { chooserIntent ->
+            runCatching {
+                browserFileChooserLauncher.launch(chooserIntent)
+                true
+            }.getOrDefault(false)
+        }
 
         // 在 Compose 首次组合前即触发引擎冷启动（`boot()` 有幂等守卫，PiRoot 重复调用为零开销），
         // 让引擎进程拉起与首帧 UI 布局完全并行。

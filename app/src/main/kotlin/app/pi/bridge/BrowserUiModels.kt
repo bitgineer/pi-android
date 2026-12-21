@@ -274,6 +274,23 @@ internal fun computeBrowserSnapshotDiff(
 }
 
 /**
+ * Minimal UI notification emitted when a browser download starts, completes, or fails.
+ */
+@Immutable
+data class BrowserDownloadNotice(
+    val id: String,
+    val filename: String,
+    val status: String, // "downloading" | "completed" | "failed"
+    val bytes: Long = 0L,
+    val mimeType: String = "application/octet-stream",
+    val targetLabel: String = "",
+    val contentUri: String? = null,
+    val hostPath: String? = null,
+    val error: String? = null,
+    val ts: Long = System.currentTimeMillis(),
+)
+
+/**
  * Reactive state exposed by [HeadlessBrowserEngine] to the decoupled UI layer.
  * Zero coupling with Pi engine or `ChatScreen` transcript state.
  */
@@ -288,6 +305,7 @@ data class BrowserUiState(
     val agentRecentlyActive: Boolean = false,
     val pendingUserRequest: BrowserUserRequest? = null,
     val displayMode: BrowserDisplayMode = BrowserDisplayMode.Background,
+    val latestDownload: BrowserDownloadNotice? = null,
 ) {
     val overlayVisible: Boolean get() = overlayMode != BrowserOverlayMode.Hidden
 

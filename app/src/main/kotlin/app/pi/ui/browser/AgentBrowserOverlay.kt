@@ -109,6 +109,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pi.bridge.BrowserDisplayMode
+import app.pi.bridge.BrowserDownloadNotice
 import app.pi.bridge.BrowserOverlayMode
 import app.pi.bridge.BrowserTabSummary
 import app.pi.bridge.BrowserUiState
@@ -367,6 +368,14 @@ private fun ActiveBrowserOverlay(uiState: BrowserUiState) {
         if (clearedNotice) {
             kotlinx.coroutines.delay(1_800L)
             clearedNotice = false
+        }
+    }
+
+    LaunchedEffect(uiState.latestDownload?.id, uiState.latestDownload?.status) {
+        val dl = uiState.latestDownload
+        if (dl != null && dl.status != "downloading") {
+            kotlinx.coroutines.delay(6_000L)
+            HeadlessBrowserEngine.dismissDownloadNotice()
         }
     }
 
@@ -994,6 +1003,23 @@ private fun FloatingBrowserWindow(
                     }
                 }
 
+                // -------------------------------- Download Status Banner ----
+                AnimatedVisibility(
+                    visible = uiState.latestDownload != null,
+                    enter = expandVertically(PiMotion.quick()) + fadeIn(PiMotion.tweenFast()),
+                    exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
+                ) {
+                    uiState.latestDownload?.let { notice ->
+                        BrowserDownloadBanner(
+                            notice = notice,
+                            compact = true,
+                            onOpen = { HeadlessBrowserEngine.openLatestDownload(context) },
+                            onShare = { HeadlessBrowserEngine.shareLatestDownload(context) },
+                            onDismiss = { HeadlessBrowserEngine.dismissDownloadNotice() },
+                        )
+                    }
+                }
+
                 // -------------------------------- Compact Floating Footer + Resize Grip ----
                 HorizontalDivider(
                     thickness = PiSpacing.hairlineThin,
@@ -1456,6 +1482,23 @@ private fun FullScreenBrowserOverlay(
                 }
             }
 
+            // ---------------------------------------- Download Status Banner ----
+            AnimatedVisibility(
+                visible = uiState.latestDownload != null,
+                enter = expandVertically(PiMotion.quick()) + fadeIn(PiMotion.tweenFast()),
+                exit = shrinkVertically(PiMotion.quick()) + fadeOut(PiMotion.tweenFast()),
+            ) {
+                uiState.latestDownload?.let { notice ->
+                    BrowserDownloadBanner(
+                        notice = notice,
+                        compact = false,
+                        onOpen = { HeadlessBrowserEngine.openLatestDownload(context) },
+                        onShare = { HeadlessBrowserEngine.shareLatestDownload(context) },
+                        onDismiss = { HeadlessBrowserEngine.dismissDownloadNotice() },
+                    )
+                }
+            }
+
             // ------------------------------------------ Symmetric Bottom Bar ----
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -1686,7 +1729,7 @@ private fun BrowserOverflowMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
     ) {
-        if (uiState.sessions.size < 3) {
+        if (uiState.sessions.size < HeadlessBrowserEngine.MAX_SESSIONS) {
             DropdownMenuItem(
                 text = { Text(tr("新建标签页", "New tab"), style = PiType.body) },
                 leadingIcon = {
@@ -1837,7 +1880,7 @@ private fun BrowserTabStrip(
                 }
             }
         }
-        if (tabs.size < 3) {
+        if (tabs.size < HeadlessBrowserEngine.MAX_SESSIONS) {
             Box(
                 modifier = Modifier
                     .size(30.dp)
@@ -2014,6 +2057,136 @@ private fun BrowserStatusStrip(
             }
         }
     }
+}
+
+@Composable
+private fun BrowserDownloadBanner(
+    notice: BrowserDownloadNotice,
+    compact: Boolean,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = PiTheme.palette
+    val isDark = PiTheme.isDark
+    val isFailed = notice.status == "failed"
+    val isDone = notice.status == "completed"
+    val accent = when {
+        isFailed -> palette.error
+        isDone -> palette.success
+        else -> palette.accent
+    }
+    val sizeText = remember(notice.bytes) { formatBrowserDownloadBytes(notice.bytes) }
+    val subtitle = when {
+        isFailed -> notice.error?.take(72) ?: tr("下载失败", "Download failed")
+        isDone -> listOfNotNull(
+            sizeText.takeIf { it.isNotEmpty() },
+            notice.targetLabel.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
+        else -> tr("正在下载…", "Downloading…")
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(accent.copy(alpha = if (isDark) 0.14f else 0.08f))
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 6.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = when {
+                isFailed -> PiIcons.Error
+                isDone -> PiIcons.Check
+                else -> PiIcons.Download
+            },
+            contentDescription = null,
+            modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+            tint = accent,
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = notice.filename,
+                style = (if (compact) PiType.label else PiType.caption).copy(fontWeight = FontWeight.Medium),
+                color = palette.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    text = subtitle,
+                    style = PiType.label,
+                    color = if (isFailed) palette.error else palette.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (isDone && (notice.contentUri != null || notice.hostPath != null)) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(accent.copy(alpha = if (isDark) 0.22f else 0.14f))
+                    .piClickable(
+                        pressedScale = PiMotion.pressScale,
+                        haptic = PiHaptic.Tick,
+                        onClick = onOpen,
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = tr("打开", "Open"),
+                    style = PiType.label.copy(fontWeight = FontWeight.SemiBold),
+                    color = accent,
+                    maxLines = 1,
+                )
+            }
+            if (!compact) {
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .piClickable(
+                            pressedScale = PiMotion.pressScaleStrong,
+                            haptic = PiHaptic.Tick,
+                            onClick = onShare,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = PiIcons.Share,
+                        contentDescription = tr("分享文件", "Share file"),
+                        modifier = Modifier.size(14.dp),
+                        tint = palette.muted,
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .piClickable(
+                    pressedScale = PiMotion.pressScaleStrong,
+                    haptic = PiHaptic.Tick,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = PiIcons.Close,
+                contentDescription = tr("关闭提示", "Dismiss"),
+                modifier = Modifier.size(13.dp),
+                tint = palette.dim,
+            )
+        }
+    }
+}
+
+private fun formatBrowserDownloadBytes(bytes: Long): String = when {
+    bytes <= 0L -> ""
+    bytes < 1024L -> "${bytes} B"
+    bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
 private data class BrowserQuickSite(

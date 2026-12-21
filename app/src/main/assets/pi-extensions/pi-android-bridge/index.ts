@@ -134,13 +134,26 @@ const WebOutputSchema = Type.Object(
 		title: Type.Optional(Type.String()),
 		headed: Type.Optional(Type.Boolean()),
 		desktopMode: Type.Optional(Type.Boolean()),
+		offline: Type.Optional(Type.Boolean()),
 		completed: Type.Optional(Type.Boolean()),
 		cancelled: Type.Optional(Type.Boolean()),
 		timedOut: Type.Optional(Type.Boolean()),
 		matched: Type.Optional(Type.Boolean()),
 		annotated: Type.Optional(Type.Boolean()),
+		downloaded: Type.Optional(Type.Boolean()),
+		uploaded: Type.Optional(Type.Boolean()),
+		dragged: Type.Optional(Type.Boolean()),
+		openedTabId: Type.Optional(Type.String()),
+		openedTabUrl: Type.Optional(Type.String()),
+		filename: Type.Optional(Type.String()),
+		contentUri: Type.Optional(Type.String()),
+		publicDownloadUri: Type.Optional(Type.String()),
 		elements: Type.Optional(Type.Array(Type.Any())),
 		frames: Type.Optional(Type.Array(Type.Any())),
+		downloads: Type.Optional(Type.Array(Type.Any())),
+		newDownloads: Type.Optional(Type.Array(Type.Any())),
+		routes: Type.Optional(Type.Array(Type.Any())),
+		console: Type.Optional(Type.Array(Type.Any())),
 		path: Type.Optional(Type.String()),
 		hostPath: Type.Optional(Type.String()),
 		bytes: Type.Optional(Type.Number()),
@@ -305,6 +318,25 @@ const CookieEntrySpec = Type.Object({
 	cookie: Type.String({ description: "Set-Cookie header string" }),
 });
 
+const FormFieldSpec = Type.Object({
+	ref: Type.Optional(Type.String({ description: "Snapshot ref (e.g. 'e5')" })),
+	selector: Type.Optional(Type.String({ description: "CSS selector (supports '>>>' for Shadow/iframe)" })),
+	type: Type.Optional(StringEnum(["text", "select", "checkbox", "radio", "switch"] as const, { description: "Optional explicit field type" })),
+	value: Type.Optional(Type.String({ description: "Text value or <select> option value" })),
+	label: Type.Optional(Type.String({ description: "<select> visible option label" })),
+	text: Type.Optional(Type.String({ description: "Alias for value or visible label" })),
+	checked: Type.Optional(Type.Boolean({ description: "checkbox/radio/switch target checked state" })),
+	clear: Type.Optional(Type.Boolean({ description: "Clear existing text before typing (def true)" })),
+});
+
+const BrowserStateSpec = Type.Object({
+	origin: Type.Optional(Type.String({ description: "Origin URL" })),
+	url: Type.Optional(Type.String({ description: "Page URL associated with cookies" })),
+	cookies: Type.Optional(Type.Array(CookieEntrySpec, { description: "Cookies to import" })),
+	localStorage: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "localStorage entries" })),
+	sessionStorage: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "sessionStorage entries" })),
+});
+
 const WebBrowserParams = Type.Object({
 	action: StringEnum(
 		[
@@ -315,8 +347,10 @@ const WebBrowserParams = Type.Object({
 			"check",
 			"uncheck",
 			"type",
+			"fill_form",
 			"select",
 			"press_key",
+			"drag",
 			"scroll",
 			"wait",
 			"back",
@@ -326,43 +360,85 @@ const WebBrowserParams = Type.Object({
 			"extract",
 			"screenshot",
 			"pdf",
+			"download",
+			"downloads",
+			"upload",
+			"handle_dialog",
 			"network",
+			"console",
 			"cookies",
+			"storage",
+			"state",
+			"route",
+			"offline",
 			"request_user",
 			"sessions",
 			"close",
 		] as const,
 		{
-			description: "Browser action (snapshot returns compact ARIA tree with e1/e2... refs across DOM, Shadow DOM, and same-origin iframes)",
+			description: "Browser action (snapshot returns compact ARIA ref tree e1/e2... across DOM, Shadow DOM, and same-origin iframes)",
 		},
 	),
 	sessionId: Type.Optional(Type.String({ description: "Target tab ID (omit to use active tab)" })),
-	url: Type.Optional(Type.String({ description: "open/cookies/request_user: target URL or local HTML path" })),
+	url: Type.Optional(Type.String({ description: "open/download/cookies/request_user: target URL or local HTML path" })),
 	headed: Type.Optional(Type.Boolean({ description: "open: request visible floating browser when on Chat screen" })),
 	reason: Type.Optional(Type.String({ description: "request_user: short instruction shown to user (login/CAPTCHA/2FA)" })),
 	html: Type.Optional(Type.String({ description: "open: inline HTML document" })),
 	htmlPath: Type.Optional(Type.String({ description: "open: local HTML file path" })),
 	script: Type.Optional(Type.String({ description: "eval: JS expression/body (awaits Promises; wakes immediately on navigation)" })),
-	ref: Type.Optional(Type.String({ description: "click/hover/check/uncheck/type/select/press_key/scroll: element ref from snapshot (e.g. 'e5')" })),
+	ref: Type.Optional(Type.String({ description: "click/hover/check/uncheck/type/select/press_key/drag/scroll/download/upload: snapshot element ref (e.g. 'e5')" })),
 	selector: Type.Optional(Type.String({ description: "CSS selector (auto-searches same-origin iframes; supports '>>>' for Shadow/iframe)" })),
+	targetRef: Type.Optional(Type.String({ description: "drag: destination element ref" })),
+	targetSelector: Type.Optional(Type.String({ description: "drag: destination CSS selector" })),
+	fromX: Type.Optional(Type.Number({ description: "drag: start X coordinate" })),
+	fromY: Type.Optional(Type.Number({ description: "drag: start Y coordinate" })),
+	toX: Type.Optional(Type.Number({ description: "drag: end X coordinate" })),
+	toY: Type.Optional(Type.Number({ description: "drag: end Y coordinate" })),
+	steps: Type.Optional(Type.Number({ description: "drag: interpolated pointer/touch steps 4..40 (def 12)" })),
+	fields: Type.Optional(Type.Array(FormFieldSpec, { description: "fill_form: batch list of fields to fill in a single call" })),
 	text: Type.Optional(Type.String({ description: "type: input text (supports inputs & contenteditable editors); select: visible label" })),
-	value: Type.Optional(Type.String({ description: "select: option value" })),
+	value: Type.Optional(Type.String({ description: "select/storage: option value or storage item value" })),
 	label: Type.Optional(Type.String({ description: "select: visible option label" })),
-	key: Type.Optional(Type.String({ description: "press_key: key name (Enter, Escape, Tab, ArrowDown, Backspace, Space)" })),
-	submit: Type.Optional(Type.Boolean({ description: "type: press Enter / submit form after typing" })),
+	key: Type.Optional(Type.String({ description: "press_key: key or chord (Enter, Escape, Tab, Shift+Enter, Control+a, Meta+k, Alt+ArrowLeft, F5); storage: item key" })),
+	submit: Type.Optional(Type.Boolean({ description: "type/fill_form: press Enter / submit form after filling" })),
 	doubleClick: Type.Optional(Type.Boolean({ description: "click: dispatch double-click" })),
 	force: Type.Optional(Type.Boolean({ description: "click: bypass occlusion hit-test guard" })),
 	x: Type.Optional(Type.Number({ description: "click/scroll: X coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
 	y: Type.Optional(Type.Number({ description: "click/scroll: Y coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
 	coordSpace: Type.Optional(
 		StringEnum(["viewport", "image"] as const, {
-			description: "click: coordinate unit for (x,y) — 'viewport' CSS px (def) or 'image' px from last screenshot",
+			description: "click/drag: coordinate unit — 'viewport' CSS px (def) or 'image' px from last screenshot",
 		}),
 	),
-	nativeTouch: Type.Optional(Type.Boolean({ description: "click: dispatch real Android touch (auto-used for cross-origin iframes)" })),
+	nativeTouch: Type.Optional(Type.Boolean({ description: "click/drag: dispatch real Android MotionEvent touch (auto-used for cross-origin iframes)" })),
 	deltaX: Type.Optional(Type.Number({ description: "scroll: relative horizontal px (scrolls inner container if ref/selector given)" })),
 	deltaY: Type.Optional(Type.Number({ description: "scroll: relative vertical px (scrolls inner container if ref/selector given)" })),
 	position: Type.Optional(StringEnum(["top", "bottom"] as const, { description: "scroll: jump to top or bottom" })),
+	file: Type.Optional(Type.String({ description: "upload: single local file path to attach" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "upload: one or more local file paths to attach" })),
+	saveToPublicDownload: Type.Optional(Type.Boolean({ description: "download: also mirror downloaded file to public /sdcard/Download" })),
+	waitForLatest: Type.Optional(Type.Boolean({ description: "downloads: wait for latest in-flight download to finish before returning" })),
+	dialogAction: Type.Optional(StringEnum(["accept", "dismiss"] as const, { description: "handle_dialog: accept or dismiss next JS alert/confirm/prompt/beforeunload" })),
+	promptText: Type.Optional(Type.String({ description: "handle_dialog: reply text for window.prompt()" })),
+	persistent: Type.Optional(Type.Boolean({ description: "handle_dialog: keep policy active for multiple dialogs (def false = one-shot)" })),
+	storageType: Type.Optional(StringEnum(["local", "session"] as const, { description: "storage: localStorage (def) or sessionStorage" })),
+	storageAction: Type.Optional(StringEnum(["get", "set", "remove", "clear"] as const, { description: "storage: operation" })),
+	entries: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "storage(set): batch key/value pairs" })),
+	stateAction: Type.Optional(StringEnum(["export", "import"] as const, { description: "state: export or import cookies + localStorage + sessionStorage" })),
+	statePath: Type.Optional(Type.String({ description: "state: workspace JSON file path to save or load auth state" })),
+	state: Type.Optional(BrowserStateSpec),
+	routeAction: Type.Optional(StringEnum(["add", "remove", "list", "clear"] as const, { description: "route: manage network mock/abort rules" })),
+	routeId: Type.Optional(Type.String({ description: "route(remove): rule ID to remove" })),
+	pattern: Type.Optional(Type.String({ description: "route: URL substring, glob with '*', or 're:<regex>'" })),
+	method: Type.Optional(Type.String({ description: "route: optional HTTP method filter (GET, POST, etc.)" })),
+	status: Type.Optional(Type.Number({ description: "route(add): mocked HTTP status code (def 200)" })),
+	contentType: Type.Optional(Type.String({ description: "route(add): mocked Content-Type (def application/json)" })),
+	body: Type.Optional(Type.String({ description: "route(add): mocked response body string" })),
+	abort: Type.Optional(Type.Boolean({ description: "route(add): abort matching requests instead of mocking" })),
+	level: Type.Optional(StringEnum(["all", "log", "tip", "warning", "error", "debug"] as const, { description: "console: minimum/exact log level filter" })),
+	offline: Type.Optional(Type.Boolean({ description: "offline: true to simulate offline mode, false to restore network" })),
+	stealth: Type.Optional(Type.Boolean({ description: "open: apply lightweight webdriver/chrome stealth patches at document_start (def true)" })),
+	ignoreHttpsErrors: Type.Optional(Type.Boolean({ description: "open: allow self-signed HTTPS certs on non-local hosts (localhost/LAN auto-allowed)" })),
 	waitForSelector: Type.Optional(Type.String({ description: "open/wait: wait until CSS selector appears (pierces same-origin iframes)" })),
 	waitForSelectorGone: Type.Optional(Type.String({ description: "wait: wait until CSS selector disappears or hides" })),
 	waitForText: Type.Optional(Type.String({ description: "wait: wait until page or iframe text contains string" })),
@@ -370,7 +446,7 @@ const WebBrowserParams = Type.Object({
 	waitForUrl: Type.Optional(Type.String({ description: "wait: wait until URL contains string" })),
 	networkIdleMs: Type.Optional(Type.Number({ description: "wait: wait until loaded and network quiet for N ms" })),
 	waitMs: Type.Optional(Type.Number({ description: "Extra settle delay ms after action" })),
-	timeoutMs: Type.Optional(Type.Number({ description: "Timeout ms (eval def 20000 max 60000; wait def 10000; request_user def 180000)" })),
+	timeoutMs: Type.Optional(Type.Number({ description: "Timeout ms (eval def 20000; wait def 10000; download def 30000 max 120000; request_user def 180000)" })),
 	width: Type.Optional(Type.Number({ description: "open: viewport width px (def 1280)" })),
 	height: Type.Optional(Type.Number({ description: "open: viewport height px (def 800)" })),
 	hardware: Type.Optional(Type.Boolean({ description: "open: hardware VirtualDisplay rendering (def true)" })),
@@ -385,17 +461,17 @@ const WebBrowserParams = Type.Object({
 	diff: Type.Optional(Type.Boolean({ description: "snapshot: return only +/- tree changes since previous snapshot" })),
 	includeText: Type.Optional(Type.Boolean({ description: "snapshot: include visible text excerpt (def true; false when diff=true)" })),
 	viewportOnly: Type.Optional(Type.Boolean({ description: "snapshot: shorthand for scope='viewport'" })),
-	maxElements: Type.Optional(Type.Number({ description: "snapshot/annotate: max interactive elements (def 120)" })),
+	maxElements: Type.Optional(Type.Number({ description: "snapshot/annotate: max interactive elements (def 150)" })),
 	maxChars: Type.Optional(Type.Number({ description: "snapshot: max page text chars (def 4000)" })),
 	fullPage: Type.Optional(Type.Boolean({ description: "screenshot: capture stitched full-page image" })),
 	maxHeight: Type.Optional(Type.Number({ description: "screenshot(fullPage): max height px" })),
-	headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "open: extra HTTP request headers" })),
+	headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "open/route: extra HTTP headers" })),
 	userAgent: Type.Optional(Type.String({ description: "open: def desktop Chrome; 'mobile' for clean Mobile Chrome; or custom UA" })),
 	includeHtml: Type.Optional(Type.Boolean({ description: "extract: include outerHTML" })),
 	maxLinks: Type.Optional(Type.Number({ description: "extract: max extracted links (def 200)" })),
-	filter: Type.Optional(Type.String({ description: "network: URL substring filter" })),
-	clear: Type.Optional(Type.Boolean({ description: "type: clear before typing (def true); network/cookies: clear existing entries" })),
-	limit: Type.Optional(Type.Number({ description: "network: max returned requests (def 200)" })),
+	filter: Type.Optional(Type.String({ description: "network/console: substring filter" })),
+	clear: Type.Optional(Type.Boolean({ description: "type: clear before typing (def true); network/console/cookies/downloads/handle_dialog/route/storage: clear entries" })),
+	limit: Type.Optional(Type.Number({ description: "network/console/downloads: max returned items" })),
 	set: Type.Optional(Type.Array(CookieEntrySpec, { description: "cookies: cookies to set" })),
 	cookies: Type.Optional(
 		Type.Object(
@@ -415,7 +491,7 @@ const WebBrowserParams = Type.Object({
 	marginMm: Type.Optional(Type.Number({ description: "pdf: margin mm" })),
 	maxPages: Type.Optional(Type.Number({ description: "pdf: max page count" })),
 	inlineImage: Type.Optional(Type.Boolean({ description: "screenshot: attach image directly in tool response" })),
-	outputPath: Type.Optional(Type.String({ description: "screenshot/pdf: custom save path" })),
+	outputPath: Type.Optional(Type.String({ description: "screenshot/pdf/download/state: custom save path" })),
 });
 
 // ------------------------------------------------------------ Tool Helpers ----
@@ -963,11 +1039,12 @@ export default async function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "web_browser",
 		label: "Built-in Browser",
-		description: "Control the built-in Chromium browser (headless + floating live view): open URLs, inspect compact ARIA ref trees (e1/e2... across DOM, Shadow DOM, and same-origin iframes, auto-scoped to active modals) with optional diff/query, click/hover/check/uncheck/type/select/press_key/scroll/wait, navigate history, eval JS, capture full-viewport/SoM screenshots or PDF, inspect network/cookies, request_user for login/CAPTCHA, and close.",
-		promptSnippet: "Control built-in Chromium browser (open, compact ARIA ref snapshot/diff, click/hover/check/type/select/press_key/wait, full-viewport/SoM screenshot, PDF, cookies/network, request_user)",
+		description: "Control the built-in Chromium browser (headless background + interactive floating/full-screen view, up to 6 tabs with target=_blank popup tracking): open URLs/local HTML (with stealth + local HTTPS support), inspect compact ARIA ref trees (e1/e2... across DOM, Shadow DOM, and same-origin iframes, auto-scoped to active modals) with diff/query, interact via click/hover/check/uncheck/type/fill_form/select/press_key (modifier chords)/drag/scroll/wait, navigate history, eval async JS, download files (HTTP/data/blob to workspace/downloads or public Download) and upload local files, configure JS dialog policies, inspect fetch/XHR network responses & console logs, manage cookies/storage/auth state export-import/route mocking/offline mode, capture full-viewport/SoM screenshots or PDF, hand off login/CAPTCHA via request_user, and close.",
+		promptSnippet: "Control built-in Chromium browser (open, ARIA ref snapshot/diff, click/type/fill_form/select/press_key/drag/wait, download/upload, dialog/storage/state/route/network/console/offline, SoM screenshot, PDF, request_user)",
 		promptGuidelines: [
-			"With web_browser, call action=\"snapshot\" after open/navigation for compact ARIA refs (e1, e2...; auto-scopes to active modals, pass scope=\"all\" for full page, query=... to filter, or diff=true to verify changes), then target elements via ref in click/hover/check/uncheck/type/select/press_key; omit sessionId for active tab.",
-			"With web_browser, inspect action feedback (urlChanged, modalActive, occludedBy, stale_ref) and re-snapshot before retrying; use screenshot(annotate=true, inlineImage=true) for visual/canvas grounding, call action=\"request_user\" immediately for login/2FA/CAPTCHA, and action=\"close\" when done.",
+			"With web_browser, call action=\"snapshot\" after open/navigation for compact ARIA refs (e1, e2...; auto-scopes to active modals, pass scope=\"all\", query=..., or diff=true), then act via ref in click/hover/check/uncheck/type/fill_form/select/press_key/drag/upload; omit sessionId for active tab.",
+			"With web_browser, check post-action feedback (urlChanged, modalActive, occludedBy, stale_ref, openedTabId, newDownloads) and re-snapshot before retrying; use action=\"download\" (saves to workspace/downloads or outputPath; set saveToPublicDownload=true to mirror to phone Download) and action=\"upload\" for file transfers.",
+			"With web_browser, use handle_dialog/route/storage/state/console/network/offline for complex web apps, screenshot(annotate=true, inlineImage=true) for visual/canvas grounding, request_user immediately for login/2FA/CAPTCHA, and action=\"close\" when finished.",
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -978,10 +1055,37 @@ export default async function (pi: ExtensionAPI) {
 		outputSchema: WebOutputSchema,
 		prepareArguments(raw) {
 			if (!raw || typeof raw !== "object") return raw as Static<typeof WebBrowserParams>;
-			const obj = normalizePathFields(raw as Record<string, unknown>, ["outputPath", "htmlPath", "url"]);
+			const obj = normalizePathFields(raw as Record<string, unknown>, [
+				"outputPath",
+				"htmlPath",
+				"url",
+				"file",
+				"statePath",
+			]);
+			if (Array.isArray(obj.files)) {
+				obj.files = obj.files.map((v) => (typeof v === "string" ? v.trim().replace(/^@+/, "") : v));
+			}
 			if (obj.action === "dblclick" || obj.action === "double_click") {
 				obj.action = "click";
 				obj.doubleClick = true;
+			} else if (obj.action === "dismiss_dialog") {
+				obj.action = "handle_dialog";
+				if (obj.dialogAction === undefined) obj.dialogAction = "dismiss";
+			} else if (obj.action === "accept_dialog") {
+				obj.action = "handle_dialog";
+				if (obj.dialogAction === undefined) obj.dialogAction = "accept";
+			} else if (obj.action === "unroute") {
+				obj.action = "route";
+				if (obj.routeAction === undefined) obj.routeAction = "remove";
+			} else if (obj.action === "session_storage") {
+				obj.action = "storage";
+				if (obj.storageType === undefined) obj.storageType = "session";
+			} else if (obj.action === "save_state" || obj.action === "export_state") {
+				obj.action = "state";
+				if (obj.stateAction === undefined) obj.stateAction = "export";
+			} else if (obj.action === "load_state" || obj.action === "import_state") {
+				obj.action = "state";
+				if (obj.stateAction === undefined) obj.stateAction = "import";
 			}
 			const aliasMap: Record<string, string> = {
 				goto: "open",
@@ -991,8 +1095,13 @@ export default async function (pi: ExtensionAPI) {
 				mouse_over: "hover",
 				fill: "type",
 				input: "type",
+				batch_fill: "fill_form",
+				form_fill: "fill_form",
 				press: "press_key",
 				hotkey: "press_key",
+				key: "press_key",
+				drag_and_drop: "drag",
+				dnd: "drag",
 				refresh: "reload",
 				go_back: "back",
 				go_forward: "forward",
@@ -1000,6 +1109,18 @@ export default async function (pi: ExtensionAPI) {
 				list: "sessions",
 				get_cookies: "cookies",
 				set_cookies: "cookies",
+				upload_file: "upload",
+				file_upload: "upload",
+				set_input_files: "upload",
+				list_downloads: "downloads",
+				get_downloads: "downloads",
+				dialog: "handle_dialog",
+				mock: "route",
+				intercept: "route",
+				local_storage: "storage",
+				console_messages: "console",
+				logs: "console",
+				set_offline: "offline",
 			};
 			if (typeof obj.action === "string" && aliasMap[obj.action]) {
 				obj.action = aliasMap[obj.action];
@@ -1013,20 +1134,30 @@ export default async function (pi: ExtensionAPI) {
 				? (args?.reason ?? args?.url ?? "")
 				: action === "press_key"
 					? (args?.key ?? "")
-					: (
-						args?.query ??
-						args?.url ??
-						args?.ref ??
-						args?.selector ??
-						args?.waitForText ??
-						args?.waitForTextGone ??
-						args?.waitForSelector ??
-						args?.waitForSelectorGone ??
-						(args?.diff === true ? "[diff]" : undefined) ??
-						(typeof args?.networkIdleMs === "number" ? `idle ${args.networkIdleMs}ms` : undefined) ??
-						args?.sessionId ??
-						""
-					);
+					: action === "upload"
+						? (Array.isArray(args?.files) ? `${args.files.length} file(s)` : (args?.file ?? args?.ref ?? ""))
+						: action === "fill_form"
+							? (Array.isArray(args?.fields) ? `${args.fields.length} field(s)` : "")
+							: action === "route"
+								? (args?.pattern ?? args?.routeAction ?? "")
+								: action === "offline"
+									? (args?.offline === false ? "online" : "offline")
+									: (
+										args?.query ??
+										args?.url ??
+										args?.ref ??
+										args?.selector ??
+										args?.statePath ??
+										args?.dialogAction ??
+										args?.waitForText ??
+										args?.waitForTextGone ??
+										args?.waitForSelector ??
+										args?.waitForSelectorGone ??
+										(args?.diff === true ? "[diff]" : undefined) ??
+										(typeof args?.networkIdleMs === "number" ? `idle ${args.networkIdleMs}ms` : undefined) ??
+										args?.sessionId ??
+										""
+									);
 			return textComponent([`${theme.bold("web_browser")} ${theme.fg("accent", action)}${headedTag}${target ? ` ${theme.fg("muted", String(target).slice(0, 64))}` : ""}`]);
 		},
 		renderResult(result, opts, theme) {
@@ -1040,6 +1171,20 @@ export default async function (pi: ExtensionAPI) {
 						: theme.fg("warning", "Timed out");
 				const dest = d.title || d.url ? ` · ${String(d.title || d.url).slice(0, 60)}` : "";
 				summary = `${status}${theme.fg("muted", dest)}`;
+			} else if (typeof d.downloaded === "boolean" || (typeof d.filename === "string" && typeof d.status === "string" && d.target)) {
+				const okDl = d.status === "completed" || d.downloaded === true;
+				const label = `${d.filename ?? d.path ?? "file"} ${formatBytesShort(d.bytes)}`.trim();
+				summary = okDl
+					? theme.fg("success", `Downloaded ${label}`)
+					: theme.fg("warning", `Download ${String(d.status || "failed")}${d.error ? `: ${String(d.error).slice(0, 48)}` : ""}`);
+			} else if (typeof d.uploaded === "boolean") {
+				summary = d.uploaded
+					? theme.fg("success", `Uploaded ${d.fileCount ?? 1} file(s)`)
+					: theme.fg("warning", `Upload failed${d.reason ? ` (${d.reason})` : ""}`);
+			} else if (typeof d.filledCount === "number") {
+				summary = d.failedCount === 0
+					? theme.fg("success", `Filled ${d.filledCount} field(s)`)
+					: theme.fg("warning", `Filled ${d.filledCount}, failed ${d.failedCount}`);
 			} else if (d.path) {
 				const som = d.annotated === true ? "[SoM] " : "";
 				const dims = typeof d.width === "number" && typeof d.height === "number" ? ` ${d.width}×${d.height}` : "";
@@ -1053,16 +1198,25 @@ export default async function (pi: ExtensionAPI) {
 				const modalTag = d.modalActive === true ? " [modal]" : "";
 				const titlePart = d.title ? ` · ${String(d.title).slice(0, 44)}` : "";
 				summary = theme.fg("muted", `${count} element(s)${modalTag}${titlePart}`);
+			} else if (Array.isArray(d.downloads)) {
+				summary = theme.fg("muted", `${d.downloads.length} download(s)`);
+			} else if (Array.isArray(d.routes)) {
+				summary = theme.fg("muted", `${d.routes.length} active route(s)`);
+			} else if (Array.isArray(d.console)) {
+				summary = theme.fg("muted", `${d.console.length} console entry(ies)`);
 			} else if (Array.isArray(d.sessions)) {
 				summary = theme.fg("muted", `${d.sessions.length} active tab(s)`);
 			} else if (typeof d.count === "number" && Array.isArray(d.requests)) {
 				summary = theme.fg("muted", `${d.count} network request(s)`);
+			} else if (typeof d.offline === "boolean") {
+				summary = theme.fg("muted", d.offline ? "Offline mode enabled" : "Online mode restored");
 			} else if (typeof d.matched === "boolean") {
 				summary = d.matched
 					? theme.fg("success", `Ready (${d.elapsedMs ?? 0}ms)`)
 					: theme.fg("warning", `Wait timed out (${d.elapsedMs ?? 0}ms)`);
 			} else if (d.title || d.url) {
-				summary = theme.fg("muted", `${d.title ? `${d.title} — ` : ""}${d.url ?? ""}`.slice(0, 88));
+				const tabTag = d.openedTabId ? ` [new tab ${d.openedTabId}]` : "";
+				summary = theme.fg("muted", `${d.title ? `${d.title} — ` : ""}${d.url ?? ""}${tabTag}`.slice(0, 96));
 			}
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
@@ -1075,8 +1229,10 @@ export default async function (pi: ExtensionAPI) {
 				check: "/app/browser/check",
 				uncheck: "/app/browser/uncheck",
 				type: "/app/browser/type",
+				fill_form: "/app/browser/fill_form",
 				select: "/app/browser/select",
 				press_key: "/app/browser/press_key",
+				drag: "/app/browser/drag",
 				scroll: "/app/browser/scroll",
 				wait: "/app/browser/wait",
 				back: "/app/browser/back",
@@ -1086,8 +1242,17 @@ export default async function (pi: ExtensionAPI) {
 				extract: "/app/browser/extract",
 				screenshot: "/app/browser/screenshot",
 				pdf: "/app/browser/pdf",
+				download: "/app/browser/download",
+				downloads: "/app/browser/downloads",
+				upload: "/app/browser/upload",
+				handle_dialog: "/app/browser/handle_dialog",
 				network: "/app/browser/network",
+				console: "/app/browser/console",
 				cookies: "/app/browser/cookies",
+				storage: "/app/browser/storage",
+				state: "/app/browser/state",
+				route: "/app/browser/route",
+				offline: "/app/browser/offline",
 				request_user: "/app/browser/request_user",
 				sessions: "/app/browser/sessions",
 				close: "/app/browser/close",
@@ -1096,7 +1261,9 @@ export default async function (pi: ExtensionAPI) {
 			if (!endpoint) throw new Error(`Unsupported web_browser action: ${String(params.action)}`);
 			const timeoutMs = params.action === "request_user"
 				? Math.min(Math.max((typeof params.timeoutMs === "number" ? params.timeoutMs : 180_000) + 15_000, 60_000), 330_000)
-				: Math.min(Math.max((typeof params.timeoutMs === "number" ? params.timeoutMs : 45_000) + 15_000, 60_000), 90_000);
+				: params.action === "download"
+					? Math.min(Math.max((typeof params.timeoutMs === "number" ? params.timeoutMs : 60_000) + 15_000, 60_000), 135_000)
+					: Math.min(Math.max((typeof params.timeoutMs === "number" ? params.timeoutMs : 45_000) + 15_000, 60_000), 90_000);
 			let res = await bridgeCall<Record<string, unknown>>(
 				endpoint,
 				withRequestCwd(params as unknown as Record<string, unknown>, ctx),
