@@ -24,7 +24,7 @@ class EngineRuntimeRepository(
      * Consumed immediately on the next foreground resume (`MainActivity.onStart`) so recovery
      * ALWAYS reconnects the exact same session and NEVER spawns into a frozen background cgroup.
      */
-    data class PendingCrashRecovery(
+    internal data class PendingCrashRecovery(
         val resumeTarget: ResumeTarget,
         val system: GuestSystem,
         val wasTurnRunning: Boolean,

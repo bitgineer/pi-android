@@ -1174,7 +1174,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
      */
     internal var bootInFlight: Boolean = false
 
-    fun boot(
+    internal fun boot(
         rebuild: Boolean = false,
         forceRepair: Boolean = false,
         targetSystemOverride: app.pi.runtime.termux.GuestSystem? = null,

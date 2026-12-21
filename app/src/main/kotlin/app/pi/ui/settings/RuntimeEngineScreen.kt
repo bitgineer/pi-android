@@ -2007,7 +2007,7 @@ private fun BackgroundPermissionsCard(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         tr("后台运行权限", "Background Permissions"),
-                        style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                        style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
                         color = palette.text,
                     )
                     if (!expanded) {
@@ -2031,7 +2031,7 @@ private fun BackgroundPermissionsCard(
                 if (status.allPermissionsReady) {
                     TagPill(
                         text = tr("已就绪", "Ready"),
-                        color = palette.success,
+                        tone = palette.success,
                     )
                 }
                 Icon(
@@ -2142,7 +2142,7 @@ private fun BackgroundPermissionRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 title,
-                style = PiTheme.text.body.copy(fontWeight = FontWeight.Medium),
+                style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
                 color = palette.text,
             )
             Text(
@@ -2151,7 +2151,7 @@ private fun BackgroundPermissionRow(
                 color = palette.muted,
             )
         }
-        TagPill(text = tagText, color = tagColor)
+        TagPill(text = tagText, tone = tagColor)
     }
 }
 
