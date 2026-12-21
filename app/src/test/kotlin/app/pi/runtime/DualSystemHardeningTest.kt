@@ -166,7 +166,7 @@ class DualSystemHardeningTest {
     fun `EngineCrashRecovery enforces single silent recovery max and gives up on fatal codes`() {
         assertEquals(1, EngineCrashRecovery.MAX_AUTO_RESTARTS)
         assertEquals(
-            EngineCrashRecovery.Decision.Restart,
+            EngineCrashRecovery.Decision.RestartNow,
             EngineCrashRecovery.decide(attempts = 0, exitCode = 137, stderr = "Killed"),
         )
         assertEquals(
