@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -234,7 +233,7 @@ internal fun WorkspaceEntryRow(
             },
             value = if (!selectionMode && diff != null && (diff.added > 0 || diff.removed > 0)) {
                 {
-                    val pillShape = RoundedCornerShape(999.dp)
+                    val pillShape = PiShapes.badge
                     Row(
                         modifier = Modifier
                             .clip(pillShape)
@@ -315,7 +314,7 @@ internal fun ContentSearchHitRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(PiSettingsMetrics.rowGap),
         ) {
-            val hitTileShape = RoundedCornerShape(10.dp)
+            val hitTileShape = PiShapes.chip
             Box(
                 modifier = Modifier
                     .size(PiSpacing.glyphBox)
@@ -342,7 +341,7 @@ internal fun ContentSearchHitRow(
                     Text(
                         text = "L${hit.lineNumber}",
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
+                            .clip(PiShapes.badge)
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .padding(horizontal = 6.dp, vertical = 1.dp),
                         style = PiTheme.text.monoSmall.copy(fontWeight = FontWeight.Medium),
@@ -370,7 +369,7 @@ internal fun ContentSearchHitRow(
                 .padding(start = PiSpacing.glyphBox + PiSettingsMetrics.rowGap, end = 6.dp, top = 5.dp)
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = PiShapes.tag,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
                 )
                 .padding(horizontal = 8.dp, vertical = 5.dp),
@@ -407,7 +406,7 @@ internal fun WorkspaceFilterField(
                 .heightIn(min = 42.dp)
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = PiShapes.control,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     borderColor = palette.borderMuted.copy(alpha = if (isDark) 0.55f else 0.72f),
                     borderWidth = PiSpacing.hairlineThin,
@@ -482,7 +481,7 @@ internal fun WorkspaceFilterField(
                     .fillMaxWidth()
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.chip,
                         containerColor = trackBg,
                         borderColor = trackBorder,
                         borderWidth = PiSpacing.hairlineThin,
@@ -510,7 +509,7 @@ internal fun WorkspaceFilterField(
                                 .weight(1f)
                                 .piInteractiveSurface(
                                     depth = if (active) PiDepth.Raised else PiDepth.Flat,
-                                    shape = RoundedCornerShape(7.dp),
+                                    shape = PiShapes.tag,
                                     containerColor = tabBg,
                                     borderColor = if (active) activeBorder else null,
                                     borderWidth = if (active) PiSpacing.hairlineThin else 0.dp,
@@ -779,7 +778,7 @@ internal fun WorkspaceInlineSearchSortBar(
                     .padding(start = 4.dp)
                     .piInteractiveSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(999.dp),
+                        shape = PiShapes.badge,
                         containerColor = palette.accent.copy(alpha = 0.12f),
                         pressedScale = PiMotion.pressScale,
                         haptic = PiHaptic.Tick,
@@ -830,7 +829,7 @@ internal fun WorkspaceInlineSearchSortBar(
         Box {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(PiShapes.tag)
                     .piClickable(
                         pressedScale = PiMotion.pressScale,
                         haptic = PiHaptic.Tick,
@@ -897,7 +896,7 @@ private fun ToolbarIconButton(
             .size(34.dp)
             .piInteractiveBackground(
                 color = bgColor,
-                shape = RoundedCornerShape(9.dp),
+                shape = PiShapes.controlInner,
                 pressedScale = PiMotion.pressScaleStrong,
                 haptic = PiHaptic.Tick,
                 indication = null,
@@ -1038,7 +1037,7 @@ internal fun WorkspacePathBar(
             )
         }
 
-        val locShape = RoundedCornerShape(9.dp)
+        val locShape = PiShapes.controlInner
         Row(
             modifier = Modifier
                 .heightIn(min = 30.dp)
@@ -1138,7 +1137,7 @@ private fun Crumb(text: String, mono: Boolean, current: Boolean, onClick: () -> 
     Text(
         text,
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(PiShapes.cardGroupInner)
             .then(
                 if (current) {
                     Modifier
@@ -1175,7 +1174,7 @@ private fun PathBarIconButton(
             .size(30.dp)
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(9.dp),
+                shape = PiShapes.controlInner,
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 pressedScale = PiMotion.pressScaleStrong,
                 haptic = PiHaptic.Tick,

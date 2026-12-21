@@ -178,7 +178,7 @@ fun ExtensionSurfaceHost(
                 .padding(bottom = minimizedBottomPadding),
             contentAlignment = Alignment.BottomEnd,
         ) {
-            val pillShape = RoundedCornerShape(10.dp)
+            val pillShape = PiShapes.chip
             Row(
                 modifier = Modifier
                     .piInteractiveSurface(
@@ -308,7 +308,7 @@ fun ExtensionFloatingOverlayCard(
         overlayAnchorAlignment(custom.overlayOptions?.anchor)
     }
     var collapsed by remember(id) { mutableStateOf(false) }
-    val cardShape = RoundedCornerShape(14.dp)
+    val cardShape = PiShapes.field
 
     Box(
         modifier = Modifier
@@ -320,7 +320,7 @@ fun ExtensionFloatingOverlayCard(
         contentAlignment = alignment,
     ) {
         if (collapsed) {
-            val pillShape = RoundedCornerShape(10.dp)
+            val pillShape = PiShapes.chip
             Row(
                 modifier = Modifier
                     .piInteractiveSurface(
@@ -359,7 +359,7 @@ fun ExtensionFloatingOverlayCard(
                     color = palette.accent,
                     maxLines = 1,
                 )
-                val hudBtnShape = RoundedCornerShape(8.dp)
+                val hudBtnShape = PiShapes.tag
                 val hudCloseLabel = tr("关闭悬浮层", "Close overlay")
                 PiIconTile(
                     icon = PiIcons.Close,
@@ -436,7 +436,7 @@ fun ExtensionFloatingOverlayCard(
                         maxLines = 1,
                     )
                 }
-                val hudBtnShape = RoundedCornerShape(8.dp)
+                val hudBtnShape = PiShapes.tag
                 PiIconTile(
                     icon = PiIcons.Remove,
                     modifier = Modifier.piClickable(
@@ -782,7 +782,7 @@ private fun SurfaceSheetBody(
                         SurfaceMetaBadge(text = tr("${stackCount}层", "${stackCount}L"), tint = palette.accent)
                     }
                 }
-                val iconBtnShape = RoundedCornerShape(8.dp)
+                val iconBtnShape = PiShapes.tag
                 if (onMinimize != null) {
                     PiIconTile(
                         icon = PiIcons.Remove,
@@ -921,7 +921,7 @@ private fun SurfaceSheetBody(
         // ---- 沉降式终端 Cell Grid 视口 ----
         val swipeStepPx = with(density) { 28.dp.toPx() }
         val wheelStepPx = with(density) { 18.dp.toPx() }
-        val viewportShape = RoundedCornerShape(10.dp)
+        val viewportShape = PiShapes.chip
         val viewportModifier = Modifier
             .fillMaxWidth()
             .then(
@@ -1157,7 +1157,7 @@ private fun QuickLegendChip(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(9.dp)
+    val shape = PiShapes.controlInner
     Row(
         modifier = Modifier
             .piInteractiveSurface(
@@ -1297,7 +1297,7 @@ private fun SurfaceControlDock(
                     modifier = Modifier
                         .piSurface(
                             depth = PiDepth.Flat,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = PiShapes.chip,
                             containerColor = surfaceKeyBg(palette),
                             borderColor = palette.borderMuted.copy(alpha = 0.55f),
                         ),
@@ -1329,7 +1329,7 @@ private fun SurfaceControlDock(
                     .fillMaxWidth()
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = PiShapes.control,
                         containerColor = surfaceWellBg(palette),
                         borderColor = palette.accent.copy(alpha = 0.45f),
                         borderWidth = 1.dp,
@@ -1343,7 +1343,7 @@ private fun SurfaceControlDock(
                     modifier = Modifier
                         .piInteractiveSurface(
                             depth = if (liveTyping) PiDepth.Raised else PiDepth.Flat,
-                            shape = RoundedCornerShape(7.dp),
+                            shape = PiShapes.tag,
                             containerColor = if (liveTyping) palette.accent.copy(alpha = 0.16f) else surfaceKeyBg(palette),
                             borderColor = if (liveTyping) palette.accent.copy(alpha = 0.40f) else palette.borderMuted.copy(alpha = 0.45f),
                             role = Role.Button,
@@ -1612,7 +1612,7 @@ private fun RepeatableKeySurface(
     val scope = rememberCoroutineScope()
     val latestTrigger by rememberUpdatedState(onTrigger)
     var pressed by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.chip
     val bg = when {
         pressed -> palette.accent.copy(alpha = 0.24f)
         subtle -> surfaceWellBg(palette)
@@ -1678,7 +1678,7 @@ private fun GamepadActionButton(
     val scope = rememberCoroutineScope()
     val latestClick by rememberUpdatedState(onClick)
     var pressed by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = PiShapes.control
     val bg = when {
         pressed -> palette.accent.copy(alpha = 0.26f)
         primary -> palette.accent.copy(alpha = 0.16f)
@@ -1802,7 +1802,7 @@ private fun DockActionButton(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(10.dp)
+    val shape = PiShapes.chip
     val bg = when {
         primary -> palette.accent.copy(alpha = 0.16f)
         active -> palette.selectedBg
@@ -1855,7 +1855,7 @@ private fun DockActionButton(
 @Composable
 private fun SecondaryKeyChip(label: String, danger: Boolean = false, onClick: () -> Unit) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(8.dp)
+    val shape = PiShapes.tag
     Box(
         modifier = Modifier
             .piInteractiveSurface(
@@ -1889,7 +1889,7 @@ private fun MiniInputButton(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(8.dp)
+    val shape = PiShapes.tag
     val bg = when {
         !enabled -> Color.Transparent
         primary -> palette.accent.copy(alpha = 0.16f)
@@ -1940,7 +1940,7 @@ private fun SurfaceToolbarPill(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(7.dp)
+    val shape = PiShapes.tag
     Row(
         modifier = Modifier
             .heightIn(min = 26.dp)
@@ -1978,7 +1978,7 @@ private fun SurfaceToolbarPill(
 
 @Composable
 private fun SurfaceMetaBadge(text: String, tint: Color) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = PiShapes.cardGroupInner
     Box(
         modifier = Modifier
             .clip(shape)

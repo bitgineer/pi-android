@@ -25,7 +25,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -68,6 +67,7 @@ import app.pi.ui.components.PiDepth
 import app.pi.ui.components.piCeramicSurface
 import app.pi.ui.components.piFloatingCapsuleShadow
 import app.pi.ui.components.LocalPiSheetDismiss
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -83,6 +83,7 @@ import app.pi.ui.theme.LocalPiSharedScope
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSharedKeys
 import app.pi.ui.theme.PiSpacing
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.piSharedBounds
 
@@ -552,7 +553,7 @@ private fun ChatCommandCenterSheet(
                     if (!workspaceName.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(PiShapes.cardGroupInner)
                                 .clickable(
                                     onClickLabel = tr("打开项目与文件", "Open project & files"),
                                     onClick = {
@@ -823,7 +824,7 @@ private fun PromptJumpButton(
         modifier = modifier
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.chip,
                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetControlBg,
                 role = Role.Button,
                 onClickLabel = label,
@@ -864,7 +865,7 @@ private fun QuickTile(
         modifier = modifier
             .piInteractiveSurface(
                 depth = PiDepth.Card,
-                shape = RoundedCornerShape(14.dp),
+                shape = PiShapes.field,
                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                 role = Role.Button,
                 onClickLabel = label,
@@ -909,7 +910,7 @@ private fun ActionGroupCard(
         app.pi.ui.components.PiCard(
             modifier = Modifier.fillMaxWidth(),
             depth = PiDepth.Card,
-            shape = RoundedCornerShape(14.dp),
+            shape = PiShapes.field,
             containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
         ) {
             content()
@@ -966,9 +967,9 @@ private fun SheetActionRow(
             Text(
                 text = trailingBadge,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(PiShapes.badge)
                     .background(app.pi.ui.components.PiSheetChromeMetrics.sheetControlBg)
-                    .border(PiSpacing.hairlineThin, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                    .border(PiSpacing.hairlineThin, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f), PiShapes.badge)
                     .padding(horizontal = 8.dp, vertical = 2.dp),
                 style = PiTheme.text.meta,
                 color = PiTheme.palette.muted,
@@ -1036,8 +1037,8 @@ private fun ToolDisplayModeSwitchRow(
                 )
             }
         }
-        val trackShape = RoundedCornerShape(10.dp)
-        val itemShape = RoundedCornerShape(7.dp)
+        val trackShape = PiShapes.chip
+        val itemShape = PiShapes.tag
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = trackShape,
@@ -1088,9 +1089,5 @@ private fun ToolDisplayModeSwitchRow(
 
 @Composable
 private fun SheetHairline() {
-    HorizontalDivider(
-        modifier = Modifier.padding(start = 45.dp),
-        thickness = PiSpacing.hairlineThin,
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-    )
+    PiHairline(insetStart = 45.dp)
 }

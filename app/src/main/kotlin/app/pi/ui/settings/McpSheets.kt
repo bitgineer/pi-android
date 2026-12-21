@@ -18,9 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -43,6 +41,7 @@ import app.pi.i18n.tr
 import app.pi.packages.PiMcpConfig
 import app.pi.packages.PiMcpStatus
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiPrimaryButton
@@ -131,7 +130,7 @@ private fun McpLabeledField(
                     Box(
                         modifier = Modifier
                             .size(28.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(PiShapes.tag)
                             .piClickable(
                                 pressedScale = PiMotion.pressScaleStrong,
                                 haptic = PiHaptic.Tick,
@@ -170,7 +169,7 @@ private fun McpInlinePasteChip(onPaste: (String) -> Unit) {
         modifier = Modifier
             .piInteractiveSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(7.dp),
+                shape = PiShapes.tag,
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                 pressedScale = PiMotion.pressScale,
@@ -460,7 +459,7 @@ internal fun McpEditSheet(
                                     .fillMaxWidth()
                                     .piSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = PiShapes.chip,
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
                                         borderColor = fieldBorder,
                                     ),
@@ -499,10 +498,7 @@ internal fun McpEditSheet(
                                     )
                                 }
                                 if (oauthAdvanced) {
-                                    HorizontalDivider(
-                                        thickness = PiSpacing.hairlineThin,
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                                    )
+                                    PiHairline()
                                     Column(
                                         modifier = Modifier.padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -565,10 +561,7 @@ internal fun McpEditSheet(
                     }
 
                     if (state != null) {
-                        HorizontalDivider(
-                            thickness = PiSpacing.hairlineThin,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                        )
+                        PiHairline()
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
                                 text = PiMcpStatus.stateLabel(state),
@@ -624,7 +617,7 @@ internal fun McpEditSheet(
                                         .weight(1f)
                                         .piInteractiveSurface(
                                             depth = if (selected) PiDepth.Raised else PiDepth.Flat,
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = PiShapes.chip,
                                             containerColor = if (selected) palette.accent.copy(alpha = 0.11f) else fieldBg,
                                             borderColor = if (selected) palette.accent.copy(alpha = 0.60f) else fieldBorder,
                                             borderWidth = if (selected) 1.dp else PiSpacing.hairlineThin,
@@ -706,10 +699,7 @@ internal fun McpEditSheet(
                     )
                 }
                 if (advanced) {
-                    HorizontalDivider(
-                        thickness = PiSpacing.hairlineThin,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                    )
+                    PiHairline()
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -750,7 +740,7 @@ internal fun McpEditSheet(
                                             .weight(1f)
                                             .piInteractiveSurface(
                                                 depth = PiDepth.Flat,
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = PiShapes.chip,
                                                 containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
                                                 borderColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                                                 pressedScale = PiMotion.pressScale,
@@ -868,7 +858,7 @@ internal fun McpEditSheet(
                         .padding(horizontal = PiSettingsMetrics.pageHorizontal)
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = PiShapes.chip,
                             containerColor = palette.error.copy(alpha = 0.08f),
                             borderColor = palette.error.copy(alpha = 0.35f),
                         ),
@@ -883,7 +873,7 @@ internal fun McpEditSheet(
                         .padding(horizontal = PiSettingsMetrics.pageHorizontal)
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = PiShapes.chip,
                             containerColor = palette.error.copy(alpha = 0.08f),
                             borderColor = palette.error.copy(alpha = 0.35f),
                         ),

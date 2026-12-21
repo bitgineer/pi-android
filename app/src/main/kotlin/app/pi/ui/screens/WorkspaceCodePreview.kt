@@ -68,9 +68,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiSpinner
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -308,7 +308,7 @@ internal fun CodeBody(
                 },
             )
         }
-        HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.4f))
+        PiHairline()
 
         if (opened.longLinesClipped) {
             WsNotice(
@@ -407,7 +407,7 @@ internal fun CodeBody(
                         PiIcon(PiIcons.Close, size = PiIconSize.Control, tint = palette.muted, contentDescription = tr("关闭查找", "Close find"))
                     }
                 }
-                HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.4f))
+                PiHairline()
             }
         }
 

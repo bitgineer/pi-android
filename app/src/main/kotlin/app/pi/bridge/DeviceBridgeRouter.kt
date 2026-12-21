@@ -751,7 +751,48 @@ class DeviceBridgeRouter(
                     )
                 }
                 "/app/shizuku/prop" -> withCapability(DeviceCapability.ShizukuShell) {
-                    DeviceShizuku.getSystemProp(context, optNullableString(params, "key").orEmpty())
+                    val key = optNullableString(params, "key").orEmpty()
+                    val value = if (params.has("value") && !params.isNull("value")) params.optString("value") else null
+                    DeviceShizuku.systemProp(context, key, value)
+                }
+                "/app/shizuku/settings" -> withCapability(DeviceCapability.ShizukuShell) {
+                    DeviceShizuku.settings(
+                        context = context,
+                        op = optNullableString(params, "op"),
+                        namespace = optNullableString(params, "namespace"),
+                        key = optNullableString(params, "key"),
+                        value = if (params.has("value") && !params.isNull("value")) params.optString("value") else null,
+                        filter = optNullableString(params, "filter"),
+                        limit = params.optInt("limit", 100),
+                    )
+                }
+                "/app/shizuku/appops" -> withCapability(DeviceCapability.ShizukuShell) {
+                    DeviceShizuku.appOps(
+                        context = context,
+                        op = optNullableString(params, "op"),
+                        packageName = optNullableString(params, "packageName"),
+                        appOp = optNullableString(params, "appOp"),
+                        mode = optNullableString(params, "mode"),
+                    )
+                }
+                "/app/shizuku/permission" -> withCapability(DeviceCapability.ShizukuShell) {
+                    DeviceShizuku.permission(
+                        context = context,
+                        op = optNullableString(params, "op"),
+                        packageName = optNullableString(params, "packageName"),
+                        permissionName = optNullableString(params, "permission"),
+                    )
+                }
+                "/app/shizuku/services" -> withCapability(DeviceCapability.ShizukuShell) {
+                    DeviceShizuku.systemServices(
+                        context = context,
+                        serviceName = optNullableString(params, "service"),
+                        filter = optNullableString(params, "filter"),
+                        limit = params.optInt("limit", 100),
+                    )
+                }
+                "/app/shizuku/rebind" -> {
+                    BridgeHttpResponse.okRaw(DeviceShizuku.rebind(context))
                 }
                 "/app/shizuku/unbind" -> {
                     DeviceShizuku.unbindIfBound(context)

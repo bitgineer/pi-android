@@ -11,7 +11,9 @@ import android.os.Process
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import app.pi.bridge.DeviceActionException
 import app.pi.bridge.DeviceShizuku
+import app.pi.bridge.DeviceShizukuPolicy
 import app.pi.runtime.ChrootCommand
 import app.pi.runtime.GuestTreeReaper
 import kotlinx.coroutines.CoroutineScope
@@ -70,7 +72,7 @@ object BackgroundProtectionPolicy {
             "device_config set_sync_disabled_for_tests persistent 2>/dev/null || true",
             "device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null || true",
             "settings put global settings_enable_monitor_phantom_procs 0 2>/dev/null || true",
-            "dumpsys deviceidle whitelist +$pkg 2>/dev/null || true",
+            "dumpsys deviceidle whitelist +$pkg 2>/dev/null || cmd deviceidle whitelist +$pkg 2>/dev/null || true",
             "cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true",
             "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true",
         ).joinToString("; ")
@@ -244,22 +246,39 @@ object BackgroundProtection {
                 )
             }
             val script = BackgroundProtectionPolicy.systemAntiKillScript(pkg)
-            val result = runCatching {
-                DeviceShizuku.execSync(context = appCtx, command = script, timeoutMs = 8_000)
-            }.getOrNull()
+            var thrownMessage: String? = null
+            val result = try {
+                DeviceShizuku.execSync(context = appCtx, command = script, timeoutMs = 12_000)
+            } catch (error: DeviceActionException) {
+                thrownMessage = error.denial.reason
+                null
+            } catch (error: Throwable) {
+                thrownMessage = error.message ?: error::class.java.simpleName
+                null
+            }
             val exitCode = result?.optInt("exitCode", -1) ?: -1
             if (exitCode == 0) {
                 systemRulesApplied.set(true)
+                val backend = result?.optString("backend").orEmpty()
+                val viaTag = if (backend == DeviceShizukuPolicy.ExecutionBackend.REMOTE_PROCESS.wireName) {
+                    "Shizuku（直连通道）"
+                } else {
+                    "Shizuku"
+                }
                 return HardeningResult(
                     ok = true,
-                    via = "Shizuku",
-                    detail = "已通过 Shizuku 解除子进程限制并加入系统后台白名单。",
+                    via = viaTag,
+                    detail = "已通过 $viaTag 解除子进程限制并加入系统后台白名单。",
                 )
             }
             return HardeningResult(
                 ok = false,
                 via = "Shizuku",
-                detail = "Shizuku 执行返回退出码 $exitCode。",
+                detail = DeviceShizukuPolicy.formatHardeningFailureDetail(
+                    exitCode = if (result != null) exitCode else null,
+                    stderr = result?.optString("stderr"),
+                    errorMessage = thrownMessage,
+                ),
             )
         }
 

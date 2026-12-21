@@ -27,7 +27,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,6 +57,7 @@ import app.pi.i18n.tr
 import app.pi.ui.PiSeg
 import app.pi.ui.PiTopBar
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -540,10 +540,7 @@ internal fun MessageTextSelectDialog(
                     }
 
                     // 吸底操作栏：实时字数/段数反馈 + 引用 + 复制所选 / 复制全部
-                    HorizontalDivider(
-                        thickness = PiSpacing.hairlineThin,
-                        color = palette.borderMuted.copy(alpha = 0.55f),
-                    )
+                    PiHairline()
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

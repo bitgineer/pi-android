@@ -22,7 +22,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,6 +55,7 @@ import app.pi.ui.components.PiDialogActions
 import app.pi.ui.components.PiDialogBody
 import app.pi.ui.components.PiDialogTitle
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -66,6 +66,7 @@ import app.pi.ui.components.piClickable
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.contrastOn
@@ -117,7 +118,7 @@ fun SessionToolsSheet(
                     tone = palette.warning,
                     onPick = onSteeringMode,
                 )
-                HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.7f))
+                PiHairline()
                 QueueModeRow(
                     title = tr("后续消息（Follow-up）", "Follow-up Messages"),
                     supporting = tr("整轮回复结束后顺序投递", "Delivered in order after the current turn completes"),
@@ -135,14 +136,14 @@ fun SessionToolsSheet(
                     checked = state.meta.autoCompaction,
                     onCheckedChange = onAutoCompaction,
                 )
-                HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.7f))
+                PiHairline()
                 PiSwitchRow(
                     title = tr("自动退避重试", "Auto-Retry"),
                     supporting = tr("遇到限流或网络抖动时自动重试", "Retry automatically on rate limits or transient errors"),
                     checked = state.meta.autoRetry,
                     onCheckedChange = onAutoRetry,
                 )
-                HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.7f))
+                PiHairline()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -183,7 +184,7 @@ fun SessionToolsSheet(
                             modifier = Modifier
                                 .piInteractiveSurface(
                                     depth = PiDepth.Flat,
-                                    shape = RoundedCornerShape(9.dp),
+                                    shape = PiShapes.controlInner,
                                     containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                                     borderColor = palette.borderMuted.copy(alpha = 0.55f),
                                     role = Role.Button,
@@ -243,7 +244,7 @@ private fun QueueModeRow(
                 .fillMaxWidth()
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.chip,
                     containerColor = trackBg,
                     borderColor = trackBorder,
                 )
@@ -256,7 +257,7 @@ private fun QueueModeRow(
             )
             options.forEach { (mode, label) ->
                 val active = current == mode
-                val itemShape = RoundedCornerShape(7.dp)
+                val itemShape = PiShapes.tag
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -330,7 +331,7 @@ fun ForkPickerSheet(
                         .fillMaxWidth()
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = PiShapes.field,
                             containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                             borderColor = palette.borderMuted.copy(alpha = 0.55f),
                         )
@@ -370,7 +371,7 @@ fun ForkPickerSheet(
                             Box(
                                 modifier = Modifier
                                     .size(26.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(PiShapes.tag)
                                     .background(palette.accent.copy(alpha = 0.14f)),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -426,7 +427,7 @@ fun RenameSessionDialog(
                 .height(44.dp)
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.chip,
                     containerColor = palette.cardBg,
                     borderColor = palette.accent.copy(alpha = 0.55f),
                     borderWidth = 1.dp,
@@ -669,7 +670,7 @@ internal fun ActiveSystemPromptSheet(
                             modifier = Modifier
                                 .piInteractiveSurface(
                                     depth = if (active) PiDepth.Raised else PiDepth.Flat,
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = PiShapes.tag,
                                     containerColor = if (active) palette.accent else palette.cardBg,
                                     borderColor = if (active) palette.accent else palette.borderMuted,
                                     borderWidth = if (active) 0.dp else PiSpacing.hairlineThin,
@@ -695,7 +696,7 @@ internal fun ActiveSystemPromptSheet(
                     .weight(1f)
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = PiShapes.field,
                         containerColor = palette.cardBg,
                         borderColor = palette.borderMuted.copy(alpha = 0.65f),
                     ),
@@ -833,7 +834,7 @@ internal fun ChangelogSheet(
                     .weight(1f)
                     .piSurface(
                         depth = PiDepth.Card,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = PiShapes.control,
                         containerColor = palette.cardBg,
                         borderColor = palette.borderMuted,
                     ),
@@ -958,7 +959,7 @@ internal fun LogoutPickerSheet(
                         .fillMaxWidth()
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = PiShapes.control,
                             containerColor = palette.cardBg,
                             borderColor = palette.borderMuted,
                         )
@@ -972,7 +973,7 @@ internal fun LogoutPickerSheet(
                         .fillMaxWidth()
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = PiShapes.control,
                             containerColor = palette.cardBg,
                             borderColor = palette.borderMuted,
                         )
@@ -986,7 +987,7 @@ internal fun LogoutPickerSheet(
                         .fillMaxWidth()
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = PiShapes.control,
                             containerColor = palette.cardBg,
                             borderColor = palette.borderMuted,
                         )
@@ -1051,7 +1052,7 @@ internal fun LogoutPickerSheet(
                                 modifier = Modifier
                                     .piInteractiveSurface(
                                         depth = PiDepth.Raised,
-                                        shape = RoundedCornerShape(8.dp),
+                                        shape = PiShapes.tag,
                                         containerColor = palette.error.copy(alpha = 0.12f),
                                         borderColor = palette.error.copy(alpha = 0.40f),
                                         enabled = busyId == null,

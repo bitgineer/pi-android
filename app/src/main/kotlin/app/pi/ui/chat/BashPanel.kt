@@ -13,7 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import app.pi.i18n.tr
 import app.pi.ui.BashRun
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -181,7 +181,7 @@ fun BashPanel(
                 androidx.compose.runtime.LaunchedEffect(run.output.length) {
                     outputScroll.scrollTo(outputScroll.maxValue)
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = palette.borderMuted.copy(alpha = 0.42f))
+                PiHairline()
                 Text(
                     text = run.output,
                     modifier = Modifier
@@ -197,7 +197,7 @@ fun BashPanel(
             // 状态尾注（运行中 / 取消 / 报错 / 截断时展示）
             if (status != null) {
                 val tone = statusTone(run, palette)
-                HorizontalDivider(thickness = 0.5.dp, color = palette.borderMuted.copy(alpha = 0.42f))
+                PiHairline()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

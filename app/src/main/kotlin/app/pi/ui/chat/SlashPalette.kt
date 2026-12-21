@@ -8,8 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,6 +24,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import app.pi.i18n.tr
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piSurface
@@ -97,10 +96,10 @@ fun SlashPalette(
 private fun SlashPaletteGroupHeader(source: PiCommandSource, count: Int, showTopDivider: Boolean) {
     Column(Modifier.fillMaxWidth()) {
         if (showTopDivider) {
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = PiSpacing.pageHorizontal, vertical = 4.dp),
-                thickness = PiSpacing.hairlineThin,
-                color = PiTheme.palette.borderMuted.copy(alpha = 0.45f),
+            PiHairline(
+                modifier = Modifier.padding(vertical = 4.dp),
+                insetStart = PiSpacing.pageHorizontal,
+                insetEnd = PiSpacing.pageHorizontal,
             )
         }
         Row(
@@ -123,7 +122,7 @@ private fun SlashPaletteGroupHeader(source: PiCommandSource, count: Int, showTop
             Text(
                 "$count",
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(PiShapes.badge)
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
                     .padding(horizontal = 6.dp, vertical = 1.dp),
                 style = PiTheme.text.monoSmall.copy(fontFeatureSettings = "tnum"),

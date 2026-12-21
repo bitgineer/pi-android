@@ -25,7 +25,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,6 +55,7 @@ import app.pi.ui.components.PiCardGroupMetrics
 import app.pi.ui.components.PiCardGroupPosition
 import app.pi.ui.components.PiCardGroupRow
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -494,11 +494,7 @@ internal fun WsHairline(
     inset: Boolean = true,
     startInset: Dp = PiSettingsMetrics.rowPaddingHorizontal,
 ) {
-    HorizontalDivider(
-        modifier = if (inset) Modifier.padding(start = startInset) else Modifier,
-        thickness = PiSpacing.hairlineThin,
-        color = MaterialTheme.colorScheme.outlineVariant,
-    )
+    PiHairline(insetStart = if (inset) startInset else 0.dp)
 }
 
 @Composable
@@ -664,10 +660,7 @@ internal fun WsSheet(
             }
 
             if (footer != null) {
-                HorizontalDivider(
-                    thickness = PiSettingsMetrics.hairline,
-                    color = palette.borderMuted,
-                )
+                PiHairline()
                 Text(
                     text = footer,
                     modifier = Modifier

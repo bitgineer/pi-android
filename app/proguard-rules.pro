@@ -54,9 +54,13 @@
 -dontwarn com.termux.terminal.**
 -dontwarn com.termux.view.**
 
-# Shizuku Binder / AIDL / ContentProvider
--keep class app.pi.bridge.DeviceShizukuUserService { *; }
+# Shizuku Binder / AIDL / ContentProvider / UserService
+-keep class app.pi.bridge.DeviceShizukuUserService {
+    public <init>();
+    *;
+}
 -keep class app.pi.bridge.IShizukuExecService** { *; }
+-keep class * implements android.os.IInterface { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
 -dontwarn rikka.shizuku.**

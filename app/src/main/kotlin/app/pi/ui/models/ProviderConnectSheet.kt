@@ -294,7 +294,7 @@ internal fun ProviderSheet(
                             .padding(horizontal = PiSettingsMetrics.pageHorizontal)
                             .piInteractiveSurface(
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = PiShapes.control,
                                 containerColor = tone.copy(alpha = 0.09f),
                                 borderColor = tone,
                                 pressedScale = PiMotion.pressScaleSubtle,
@@ -478,7 +478,7 @@ internal fun ProviderSheet(
                                             modifier = Modifier
                                                 .piInteractiveSurface(
                                                     depth = PiDepth.Flat,
-                                                    shape = RoundedCornerShape(7.dp),
+                                                    shape = PiShapes.tag,
                                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                                     borderColor = MaterialTheme.colorScheme.outlineVariant,
                                                     pressedScale = PiMotion.pressScale,
@@ -644,7 +644,7 @@ internal fun ProviderSheet(
                                 icon = PiIcons.Tune,
                                 size = 34.dp,
                                 iconSize = 17.dp,
-                                shape = RoundedCornerShape(9.dp),
+                                shape = PiShapes.controlInner,
                                 contentDescription = null,
                             )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -708,7 +708,7 @@ internal fun ProviderSheet(
                                     icon = PiIcons.Logout,
                                     size = 34.dp,
                                     iconSize = 17.dp,
-                                    shape = RoundedCornerShape(9.dp),
+                                    shape = PiShapes.controlInner,
                                     tone = palette.error,
                                     contentDescription = null,
                                 )
@@ -1016,7 +1016,7 @@ private fun LoginProgress(
                                 modifier = Modifier
                                     .piInteractiveSurface(
                                         depth = PiDepth.Flat,
-                                        shape = RoundedCornerShape(6.dp),
+                                        shape = PiShapes.cardGroupInner,
                                         containerColor = palette.accent.copy(alpha = 0.12f),
                                         borderWidth = 0.dp,
                                         pressedScale = PiMotion.pressScale,
@@ -1051,7 +1051,7 @@ private fun LoginProgress(
                     .fillMaxWidth()
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.chip,
                         containerColor = palette.error.copy(alpha = 0.10f),
                         borderColor = palette.error,
                     ),

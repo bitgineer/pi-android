@@ -34,7 +34,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
 import app.pi.engine.EngineFailure
 import app.pi.runtime.DualSystemSwitchState
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -75,6 +74,7 @@ import app.pi.runtime.termux.TermuxCapability
 import app.pi.ui.Boot
 import app.pi.ui.components.PiCard
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -86,6 +86,7 @@ import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.components.piInteractiveBackground
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.contrastOn
@@ -540,10 +541,7 @@ private fun ProvisionProgressCard(step: RuntimeProvisioner.Step) {
                 fillColor = palette.accent,
             )
 
-            HorizontalDivider(
-                thickness = PiSpacing.hairlineThin,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-            )
+            PiHairline()
 
             // 3. 四阶段清晰里程碑清单
             Column(
@@ -587,7 +585,7 @@ private fun ContinuousProgressBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(6.dp)
-            .clip(RoundedCornerShape(999.dp)),
+            .clip(PiShapes.badge),
     ) {
         val radius = CornerRadius(size.height / 2f, size.height / 2f)
         drawRoundRect(
@@ -712,7 +710,7 @@ private fun FirstInstallSystemCard(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(16.dp)
+    val shape = PiShapes.card
     val borderColor = if (highlighted) {
         palette.accent.copy(alpha = 0.45f)
     } else {
@@ -745,7 +743,7 @@ private fun FirstInstallSystemCard(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(PiShapes.cardGroupInner)
                         .background(badgeTone.copy(alpha = 0.14f))
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
@@ -847,7 +845,7 @@ private fun BootFailureHeaderBadge(
     Box(
         modifier = Modifier.piSurface(
             depth = PiDepth.Flat,
-            shape = RoundedCornerShape(999.dp),
+            shape = PiShapes.badge,
             containerColor = palette.error.copy(alpha = 0.08f),
             borderColor = palette.error.copy(alpha = 0.24f),
             borderWidth = PiSpacing.hairlineThin,
@@ -875,7 +873,7 @@ private fun BootFailureCard(failure: EngineFailure) {
 
     PiCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = PiShapes.card,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         borderColor = MaterialTheme.colorScheme.outlineVariant,
         borderWidth = PiSpacing.hairlineThin,
@@ -893,7 +891,7 @@ private fun BootFailureCard(failure: EngineFailure) {
             )
 
             if (hasDetail) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                PiHairline()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -902,7 +900,7 @@ private fun BootFailureCard(failure: EngineFailure) {
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(PiShapes.tag)
                             .piClickable(
                                 role = Role.Button,
                                 pressedScale = PiMotion.pressScale,
@@ -933,7 +931,7 @@ private fun BootFailureCard(failure: EngineFailure) {
                         modifier = Modifier
                             .piInteractiveBackground(
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = RoundedCornerShape(8.dp),
+                                shape = PiShapes.tag,
                                 role = Role.Button,
                                 pressedScale = PiMotion.pressScale,
                                 haptic = PiHaptic.Tick,
@@ -981,7 +979,7 @@ private fun BootFailureCard(failure: EngineFailure) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(PiShapes.chip)
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .padding(12.dp),
                     )
@@ -997,7 +995,7 @@ private fun BootFallbackButton(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(12.dp)
+    val shape = PiShapes.control
     val label = when (fallback.system) {
         GuestSystem.Ubuntu -> when {
             fallback.isReturnFromSwitch -> tr("切回 Ubuntu 24.04（立即可用）", "Switch back to Ubuntu 24.04")
@@ -1066,7 +1064,7 @@ private fun BootButton(
     icon: ImageVector? = PiIcons.Refresh,
 ) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(12.dp)
+    val shape = PiShapes.control
     val bg = if (destructive) palette.error.copy(alpha = 0.12f) else palette.accent
     val fg = if (destructive) palette.error else palette.contrastOn(palette.accent)
     Box(

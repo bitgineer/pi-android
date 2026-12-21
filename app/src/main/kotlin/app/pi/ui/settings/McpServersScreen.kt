@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +61,7 @@ import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiTheme
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -444,7 +444,7 @@ internal fun McpServersScreen(
                                 size = 38.dp,
                                 iconSize = 19.dp,
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = PiShapes.chip,
                                 depth = PiDepth.Flat,
                             )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1074,7 +1074,7 @@ internal fun McpSegmentedTrack(
             .fillMaxWidth()
             .piSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.chip,
                 containerColor = trackBg,
                 borderColor = trackBorder,
             )
@@ -1086,12 +1086,12 @@ internal fun McpSegmentedTrack(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(PiShapes.tag)
                     .background(if (active) activeBg else Color.Transparent)
                     .border(
                         width = if (active) PiSpacing.hairlineThin else 0.dp,
                         color = if (active) activeBorder else Color.Transparent,
-                        shape = RoundedCornerShape(7.dp),
+                        shape = PiShapes.tag,
                     )
                     .piClickable(
                         pressedScale = PiMotion.pressScale,
@@ -1163,7 +1163,7 @@ private fun McpServerRow(
                     .align(Alignment.Center)
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.chip,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ),
                 contentAlignment = Alignment.Center,
@@ -1295,7 +1295,7 @@ private fun InheritedServerRow(
             modifier = Modifier
                 .piInteractiveSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = PiShapes.tag,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     borderColor = if (row.effectiveExposure != row.globalExposure) palette.accent.copy(alpha = 0.55f)
                     else MaterialTheme.colorScheme.outlineVariant,
@@ -1342,7 +1342,7 @@ private fun ExtensionMcpServerRow(
                 .size(36.dp)
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = PiShapes.chip,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ),
             contentAlignment = Alignment.Center,
@@ -1399,7 +1399,7 @@ private fun McpMetaTag(text: String, tone: Color? = null) {
     Box(
         modifier = Modifier.piSurface(
             depth = PiDepth.Flat,
-            shape = RoundedCornerShape(6.dp),
+            shape = PiShapes.cardGroupInner,
             containerColor = if (tone != null) tone.copy(alpha = 0.11f) else MaterialTheme.colorScheme.surfaceContainerHigh,
             borderColor = if (tone != null) tone.copy(alpha = 0.35f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
         ),
@@ -1457,7 +1457,7 @@ private fun McpOAuthSheet(
                         .size(38.dp)
                         .piSurface(
                             depth = PiDepth.Flat,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = PiShapes.chip,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ),
                     contentAlignment = Alignment.Center,
@@ -1537,7 +1537,7 @@ private fun McpOAuthSheet(
                             Box(
                                 modifier = Modifier.piSurface(
                                     depth = PiDepth.Flat,
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = PiShapes.chip,
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                                     borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                                 ),
@@ -1601,7 +1601,7 @@ private fun McpOAuthSheet(
                                     modifier = Modifier
                                         .piInteractiveSurface(
                                             depth = PiDepth.Flat,
-                                            shape = RoundedCornerShape(7.dp),
+                                            shape = PiShapes.tag,
                                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                             borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                                             pressedScale = PiMotion.pressScale,

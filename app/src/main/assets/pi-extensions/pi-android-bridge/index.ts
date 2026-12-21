@@ -117,11 +117,19 @@ const StudioOutputSchema = Type.Object(
 
 const ShizukuOutputSchema = Type.Object(
 	{
+		ok: Type.Optional(Type.Boolean()),
 		exitCode: Type.Optional(Type.Number()),
 		stdout: Type.Optional(Type.String()),
 		stderr: Type.Optional(Type.String()),
 		timedOut: Type.Optional(Type.Boolean()),
+		backend: Type.Optional(Type.String()),
+		executionBackend: Type.Optional(Type.String()),
+		fallbackActive: Type.Optional(Type.Boolean()),
+		seLinuxContext: Type.Optional(Type.String()),
 		packages: Type.Optional(Type.Array(Type.Any())),
+		services: Type.Optional(Type.Array(Type.Any())),
+		entries: Type.Optional(Type.Array(Type.Any())),
+		granted: Type.Optional(Type.Boolean()),
 		value: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: true },
@@ -296,9 +304,10 @@ const StudioParams = Type.Object(
 
 const ShizukuParams = Type.Object({
 	action: Type.Optional(
-		StringEnum(["exec", "packages", "prop", "status"] as const, {
-			description: "Operation (def exec)",
-		}),
+		StringEnum(
+			["exec", "status", "packages", "prop", "settings", "appops", "permission", "services", "rebind", "unbind"] as const,
+			{ description: "Operation (def exec)" },
+		),
 	),
 	command: Type.Optional(Type.String({ description: "exec: shell command (ADB/root)" })),
 	cwd: Type.Optional(Type.String({ description: "exec: working directory" })),
@@ -307,10 +316,26 @@ const ShizukuParams = Type.Object({
 	timeoutMs: Type.Optional(Type.Number({ description: "exec: timeout ms (def 30000)" })),
 	maxOutputBytes: Type.Optional(Type.Number({ description: "exec: stdout/stderr byte cap" })),
 	async: Type.Optional(Type.Boolean({ description: "exec: run as background job" })),
-	filter: Type.Optional(Type.String({ description: "packages: package name substring" })),
+	filter: Type.Optional(Type.String({ description: "packages/services/settings list: substring filter" })),
 	includeSystem: Type.Optional(Type.Boolean({ description: "packages: include system apps" })),
-	limit: Type.Optional(Type.Number({ description: "packages: max results" })),
-	key: Type.Optional(Type.String({ description: "prop: Android system property key" })),
+	limit: Type.Optional(Type.Number({ description: "packages/services/settings list: max results (def 100)" })),
+	key: Type.Optional(Type.String({ description: "prop/settings: property or setting key" })),
+	value: Type.Optional(Type.String({ description: "prop/settings put: value to write" })),
+	op: Type.Optional(
+		StringEnum(["get", "put", "delete", "list", "set", "reset", "grant", "revoke", "check"] as const, {
+			description: "settings (get/put/delete/list), appops (get/set/reset), permission (grant/revoke/check)",
+		}),
+	),
+	namespace: Type.Optional(
+		StringEnum(["system", "secure", "global"] as const, { description: "settings: namespace" }),
+	),
+	packageName: Type.Optional(Type.String({ description: "appops/permission: target package (omit on permission check to query Shizuku server)" })),
+	appOp: Type.Optional(Type.String({ description: "appops: op name (e.g. RUN_IN_BACKGROUND, SYSTEM_ALERT_WINDOW)" })),
+	mode: Type.Optional(
+		StringEnum(["allow", "ignore", "deny", "default", "foreground"] as const, { description: "appops set: target mode" }),
+	),
+	permission: Type.Optional(Type.String({ description: "permission: Android permission name (e.g. android.permission.DUMP)" })),
+	service: Type.Optional(Type.String({ description: "services: specific binder service name to probe via ShizukuBinderWrapper (e.g. package, activity)" })),
 });
 
 const CookieEntrySpec = Type.Object({
@@ -966,10 +991,13 @@ export default async function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "android_shizuku",
 		label: "Shizuku Shell",
-		description: "Run privileged Android shell commands (ADB/root) via Shizuku, list installed packages, or read system properties.",
-		promptSnippet: "Run privileged Android shell commands, list packages, or read system properties via Shizuku",
+		description:
+			"Run privileged Android ADB/root commands via dual-engine Shizuku (UserService + automatic direct remote-process failover), manage settings/appops/permissions, probe system services via ShizukuBinderWrapper, list packages, or get/set system properties.",
+		promptSnippet:
+			"Run privileged Android ADB/root shell commands, manage settings/appops/permissions, probe system services, packages, and props via Shizuku",
 		promptGuidelines: [
-			"Use android_shizuku only for Android OS commands needing ADB/root privileges (pm, am, dumpsys, settings, input, logcat); prefer action=\"packages\" or \"prop\" for structured queries.",
+			'Use android_shizuku only for Android OS operations needing ADB/root privileges; prefer structured actions (packages, prop, settings, appops, permission, services, status) over raw exec when they cover the task.',
+			'Shizuku automatically fails over from UserService to direct server remote_process when OEM ROMs block UserService; use action="rebind" only to explicitly retry UserService binding.',
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -985,19 +1013,43 @@ export default async function (pi: ExtensionAPI) {
 		},
 		renderCall(args, theme) {
 			const act = typeof args?.action === "string" ? args.action : "exec";
-			const detail = act === "exec" ? String(args?.command ?? "").slice(0, 72) : act === "prop" ? String(args?.key ?? "") : String(args?.filter ?? "");
+			const detail =
+				act === "exec"
+					? String(args?.command ?? "").slice(0, 72)
+					: act === "prop"
+						? `${args?.key ?? ""}${args?.value !== undefined ? `=${args.value}` : ""}`
+						: act === "settings"
+							? [args?.op ?? "get", args?.namespace ?? "", args?.key ?? ""].filter(Boolean).join(" ")
+							: act === "appops"
+								? [args?.op ?? "get", args?.packageName ?? "", args?.appOp ?? "", args?.mode ?? ""].filter(Boolean).join(" ")
+								: act === "permission"
+									? [args?.op ?? "check", args?.packageName ?? "server", args?.permission ?? ""].filter(Boolean).join(" ")
+									: act === "services"
+										? String(args?.service ?? args?.filter ?? "")
+										: String(args?.filter ?? "");
 			return textComponent([`${theme.bold("android_shizuku")} ${theme.fg("accent", act)}${detail ? ` ${theme.fg("muted", detail)}` : ""}`]);
 		},
 		renderResult(result, opts, theme) {
 			const d = (result.details ?? {}) as Record<string, unknown>;
 			let summary = theme.fg("muted", d.status === "running" ? "running" : "ok");
+			const backendTag = d.backend === "remote_process" ? " [direct]" : "";
 			if (typeof d.exitCode === "number") {
 				const tone = d.exitCode === 0 ? "success" : "error";
 				const dur = typeof d.durationMs === "number" ? ` (${d.durationMs}ms)` : "";
-				const head = d.exitCode === 0 ? `uid=${d.uid ?? "?"}` : `exit=${d.exitCode} uid=${d.uid ?? "?"}`;
+				const head = d.exitCode === 0 ? `uid=${d.uid ?? "?"}${backendTag}` : `exit=${d.exitCode} uid=${d.uid ?? "?"}${backendTag}`;
 				summary = theme.fg(tone, `${head}${dur}`);
 			} else if (Array.isArray(d.packages)) {
-				summary = theme.fg("muted", `${d.packages.length} package(s)`);
+				summary = theme.fg("muted", `${d.packages.length} package(s)${backendTag}`);
+			} else if (Array.isArray(d.services)) {
+				summary = theme.fg("muted", `${d.services.length} service(s)${backendTag}`);
+			} else if (typeof d.service === "string") {
+				summary = theme.fg(d.binderAlive ? "success" : "warning", `${d.service}: ${d.binderAlive ? (d.interface ?? "alive") : "unavailable"}`);
+			} else if (Array.isArray(d.entries)) {
+				summary = theme.fg("muted", `${d.entries.length} setting(s)${backendTag}`);
+			} else if (typeof d.granted === "boolean" && typeof d.permission === "string") {
+				summary = theme.fg(d.granted ? "success" : "warning", `${d.permission}=${d.granted ? "granted" : "denied"}`);
+			} else if (typeof d.executionBackend === "string") {
+				summary = theme.fg(d.ready ? "success" : "warning", `ready=${Boolean(d.ready)} uid=${d.uid ?? -1} (${d.executionBackend})`);
 			} else if (typeof d.key === "string") {
 				summary = theme.fg("muted", `${d.key}=${d.value ?? ""}`);
 			}
@@ -1005,22 +1057,47 @@ export default async function (pi: ExtensionAPI) {
 		},
 		async execute(_toolCallId, params: Static<typeof ShizukuParams>, signal) {
 			const action = params.action ?? "exec";
+			const payload = params as unknown as Record<string, unknown>;
 			if (action === "status") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/status", {}, signal, 10_000);
 				return buildResultWithImages(res, []);
 			}
+			if (action === "rebind") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/rebind", {}, signal, 15_000);
+				return buildResultWithImages(res, []);
+			}
+			if (action === "unbind") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/unbind", {}, signal, 10_000);
+				return buildResultWithImages(res, []);
+			}
 			if (action === "packages") {
-				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/packages", params as unknown as Record<string, unknown>, signal, 20_000);
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/packages", payload, signal, 20_000);
 				return buildResultWithImages(res, []);
 			}
 			if (action === "prop") {
-				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/prop", params as unknown as Record<string, unknown>, signal, 10_000);
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/prop", payload, signal, 10_000);
+				return buildResultWithImages(res, []);
+			}
+			if (action === "settings") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/settings", payload, signal, 15_000);
+				return buildResultWithImages(res, []);
+			}
+			if (action === "appops") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/appops", payload, signal, 15_000);
+				return buildResultWithImages(res, []);
+			}
+			if (action === "permission") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/permission", payload, signal, 15_000);
+				return buildResultWithImages(res, []);
+			}
+			if (action === "services") {
+				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/services", payload, signal, 15_000);
 				return buildResultWithImages(res, []);
 			}
 			const reqTimeout = Math.max(35_000, Math.min((params.timeoutMs ?? 30_000) + 10_000, 120_000));
 			const res = await bridgeCall<Record<string, unknown>>(
 				"/app/shizuku/exec",
-				params as unknown as Record<string, unknown>,
+				payload,
 				signal,
 				params.async || (params.timeoutMs ?? 30_000) > 30_000 ? 30_000 : reqTimeout,
 			);
@@ -1029,8 +1106,8 @@ export default async function (pi: ExtensionAPI) {
 					signal,
 					maxWaitMs: Math.max(60_000, (params.timeoutMs ?? 300_000) + 30_000),
 				});
-				const payload = done.output ?? (done as unknown as Record<string, unknown>);
-				return buildResultWithImages(payload, []);
+				const jobPayload = done.output ?? (done as unknown as Record<string, unknown>);
+				return buildResultWithImages(jobPayload, []);
 			}
 			return buildResultWithImages(res, []);
 		},
@@ -1289,6 +1366,7 @@ export default async function (pi: ExtensionAPI) {
 				{ value: "cancel", label: "cancel <jobId>", description: "Cancel a running background job" },
 				{ value: "clear-cache", label: "clear-cache", description: "Clear Studio segment LRU cache" },
 				{ value: "close-browsers", label: "close-browsers", description: "Close all active headless WebView sessions" },
+				{ value: "rebind-shizuku", label: "rebind-shizuku", description: "Reset failover & rebind Shizuku UserService" },
 				{ value: "unbind-shizuku", label: "unbind-shizuku", description: "Unbind the Shizuku UserService" },
 			];
 			const p = prefix.trim().toLowerCase();
@@ -1314,6 +1392,9 @@ export default async function (pi: ExtensionAPI) {
 				} else if (sub === "close-browsers") {
 					const res = await bridgeCall<{ closed: number }>("/app/browser/close_all", {}, undefined, 5_000);
 					ctx.ui.notify(`Closed ${res.closed ?? 0} headless browser session(s).`, "info");
+				} else if (sub === "rebind-shizuku") {
+					const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/rebind", {}, undefined, 10_000);
+					ctx.ui.notify(`Shizuku backend: ${String(res.executionBackend ?? "unknown")} (bound=${Boolean(res.userServiceBound)})`, "info");
 				} else if (sub === "unbind-shizuku") {
 					await bridgeCall("/app/shizuku/unbind", {}, undefined, 5_000);
 					ctx.ui.notify("Shizuku UserService unbound.", "info");

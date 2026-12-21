@@ -66,6 +66,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiSkeletonBlock
 import app.pi.ui.components.PiSpinner
@@ -74,7 +75,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -450,10 +450,7 @@ internal fun WorkspaceViewer(
                     onMore = onMore,
                     embedded = embedded,
                 )
-                HorizontalDivider(
-                    thickness = PiSpacing.hairlineThin,
-                    color = PiTheme.palette.borderMuted.copy(alpha = 0.55f),
-                )
+                PiHairline()
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     val htmlEmpty = isHtml && richPreview && mode != ViewerMode.Edit && liveSizeBytes == 0L
                     when {

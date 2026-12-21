@@ -1,6 +1,5 @@
 package app.pi.bridge
 
-import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.os.Process as AndroidProcess
 import android.os.SystemClock
@@ -23,6 +22,8 @@ import kotlin.system.exitProcess
  * process (uid=2000 ADB or uid=0 root).
  *
  * Key guarantees:
+ * - Exposes only a clean zero-arg constructor so `UserService.create()` avoids unnecessary
+ *   `Context`-constructor instantiation paths.
  * - Spawns child shells in a dedicated session / process group (`setsid` when present)
  *   and terminates the entire process group + descendant tree on timeout/cancel so no
  *   orphan background processes (`logcat`, `screenrecord`, `sleep`, etc.) ever leak.
@@ -35,10 +36,6 @@ class DeviceShizukuUserService : IShizukuExecService.Stub {
 
     @Keep
     constructor() : super()
-
-    @Keep
-    @Suppress("UNUSED_PARAMETER")
-    constructor(context: Context) : super()
 
     private class TrackedProcess(
         val process: Process,

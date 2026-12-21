@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -72,10 +71,13 @@ import app.pi.i18n.tr
 import app.pi.packages.EngineRestartCoordinator
 import app.pi.ui.PiTopBar
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIconTile
 import app.pi.ui.components.PiIcons
+import app.pi.ui.components.PiInlineBanner
 import app.pi.ui.components.PiSecondaryButton
+import app.pi.ui.components.PiSwitch
 import app.pi.ui.components.PiType
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piSurface
@@ -85,14 +87,13 @@ import app.pi.ui.settings.PiSettingsCardShape
 import app.pi.ui.settings.PiSettingsMetrics
 import app.pi.ui.settings.settingsPageTopInset
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.piStagger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import app.pi.ui.components.PiSwitch
-import androidx.compose.material3.HorizontalDivider
 
 /**
  * 原生设备扩展与工具统一控制台：
@@ -137,6 +138,8 @@ fun DeviceCapabilityScreen(
                 shizukuPreV11 = false,
                 shizukuGranted = false,
                 shizukuUid = -1,
+                shizukuBackend = "none",
+                shizukuSeLinux = null,
                 mediaLibrary = DeviceCapabilityState(DeviceCapability.MediaLibrary, false, true, false, null),
                 videoEngine = DeviceCapabilityState(DeviceCapability.VideoEngine, false, true, false, null),
                 gpuRenderer = DeviceCapabilityState(DeviceCapability.GpuRenderer, false, true, false, null),
@@ -242,6 +245,8 @@ fun DeviceCapabilityScreen(
                 shizukuPreV11 = if (alive) DeviceShizuku.preV11() else false,
                 shizukuGranted = if (alive) DeviceShizuku.permissionGranted() else false,
                 shizukuUid = if (alive) DeviceShizuku.uid() else -1,
+                shizukuBackend = DeviceShizuku.executionBackend(),
+                shizukuSeLinux = if (alive && DeviceShizuku.permissionGranted()) DeviceShizuku.seLinuxContext() else null,
                 mediaLibrary = store.state(DeviceCapability.MediaLibrary),
                 videoEngine = store.state(DeviceCapability.VideoEngine),
                 gpuRenderer = store.state(DeviceCapability.GpuRenderer),
@@ -403,10 +408,10 @@ fun DeviceCapabilityScreen(
                         }
                         val noticeText = syncNotice?.takeIf { it.isNotBlank() }
                         if (noticeText != null) {
-                            Text(
+                            PiInlineBanner(
                                 text = noticeText,
-                                style = PiType.caption,
-                                color = if (pendingRestart) palette.warning else palette.muted,
+                                tone = if (pendingRestart) palette.warning else palette.accent,
+                                icon = if (pendingRestart) PiIcons.Warning else PiIcons.CheckCircle,
                             )
                         }
                         if (pendingRestart && restartEngine != null) {
@@ -557,7 +562,7 @@ fun DeviceCapabilityScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(PiShapes.control)
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f))
                                     .padding(3.dp),
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -568,7 +573,7 @@ fun DeviceCapabilityScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(34.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(PiShapes.controlInner)
                                             .background(
                                                 if (selected) MaterialTheme.colorScheme.surfaceContainerLowest
                                                 else Color.Transparent,
@@ -616,12 +621,16 @@ fun DeviceCapabilityScreen(
 
             item(key = "cap-shizuku-shell", contentType = "cap_card") {
                 val shizukuReady = snapshot.shizukuBinderAlive && !snapshot.shizukuPreV11 && snapshot.shizukuGranted
+                val backendSuffix = when (snapshot.shizukuBackend) {
+                    "remote_process" -> tr(" · 直连通道", " · Direct channel")
+                    else -> ""
+                }
                 val shizukuBadge = when {
                     !snapshot.extensionEnabled -> tr("内置扩展已关闭", "Extension off")
                     shizukuReady && snapshot.shizukuUid == 0 ->
-                        tr("已就绪 · Root (uid=0)", "Ready · Root (uid=0)")
+                        tr("已就绪 · Root (uid=0)$backendSuffix", "Ready · Root (uid=0)$backendSuffix")
                     shizukuReady ->
-                        tr("已就绪 · ADB (uid=${snapshot.shizukuUid})", "Ready · ADB (uid=${snapshot.shizukuUid})")
+                        tr("已就绪 · ADB (uid=${snapshot.shizukuUid})$backendSuffix", "Ready · ADB (uid=${snapshot.shizukuUid})$backendSuffix")
                     snapshot.shizukuBinderAlive && snapshot.shizukuPreV11 ->
                         tr("Shizuku 版本过旧（需 v11+）", "Shizuku too old (needs v11+)")
                     snapshot.shizukuBinderAlive ->
@@ -643,10 +652,19 @@ fun DeviceCapabilityScreen(
                     modifier = Modifier.piStagger(index = 4, key = "cap-shizuku-shell", played = played),
                     icon = PiIcons.Terminal,
                     title = tr("Shizuku 设备 Shell", "Shizuku Device Shell"),
-                    summary = tr(
-                        "通过官方 Shizuku UserService（自动兼容 Sui）以 ADB（uid=2000）或 Root 身份直接执行完整系统 Shell 命令。",
-                        "Run full Android shell commands via official Shizuku UserService (Sui-compatible) as ADB (uid=2000) or Root.",
-                    ),
+                    summary = buildString {
+                        append(
+                            tr(
+                                "双通道 Shizuku 引擎（官方 UserService + 自动直连容灾，兼容 HyperOS 与 Sui），支持 ADB/Root 命令、Settings、AppOps、权限与系统服务。",
+                                "Dual-engine Shizuku (UserService + automatic direct failover for HyperOS/Sui) for ADB/Root shell, Settings, AppOps, permissions & system services.",
+                            ),
+                        )
+                        val ctx = snapshot.shizukuSeLinux
+                        if (!ctx.isNullOrBlank()) {
+                            append("\nSELinux: ")
+                            append(ctx)
+                        }
+                    },
                     tools = listOf("android_shizuku"),
                     state = snapshot.shizukuShell,
                     badge = shizukuBadge,
@@ -733,11 +751,7 @@ fun DeviceCapabilityScreen(
                             ) + fadeOut(PiMotion.tweenFast()),
                         ) {
                             Column {
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = PiSettingsMetrics.dividerInset),
-                                    thickness = PiSpacing.hairlineThin,
-                                    color = PiTheme.palette.borderMuted.copy(alpha = 0.45f),
-                                )
+                                PiHairline(insetStart = PiSettingsMetrics.dividerInset)
                                 Column(
                                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -850,7 +864,7 @@ private fun CapabilityGroupCard(
                         modifier = Modifier
                             .piSurface(
                                 depth = PiDepth.Flat,
-                                shape = RoundedCornerShape(8.dp),
+                                shape = PiShapes.tag,
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
                                 borderColor = palette.borderMuted,
                                 borderWidth = 0.5.dp,
@@ -894,7 +908,7 @@ private fun CapabilityGroupCard(
                             style = PiType.label.copy(fontWeight = FontWeight.Medium),
                             color = palette.accent,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(PiShapes.tag)
                                 .piClickable(
                                     indication = null,
                                     pressedScale = PiMotion.pressScale,
@@ -905,10 +919,7 @@ private fun CapabilityGroupCard(
                         )
                     }
                     if (extraContent != null) {
-                        HorizontalDivider(
-                            thickness = PiSpacing.hairlineThin,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                        )
+                        PiHairline()
                         extraContent()
                     }
                 }
@@ -934,6 +945,8 @@ private data class CapabilitySnapshot(
     val shizukuPreV11: Boolean,
     val shizukuGranted: Boolean,
     val shizukuUid: Int,
+    val shizukuBackend: String = "none",
+    val shizukuSeLinux: String? = null,
     val mediaLibrary: DeviceCapabilityState,
     val videoEngine: DeviceCapabilityState,
     val gpuRenderer: DeviceCapabilityState,

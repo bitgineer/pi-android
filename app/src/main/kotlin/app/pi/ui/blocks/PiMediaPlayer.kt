@@ -376,7 +376,7 @@ internal fun PiInlineMediaCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (isAudio) {
-                val audioTileShape = RoundedCornerShape(14.dp)
+                val audioTileShape = PiShapes.field
                 Box(
                     modifier = Modifier
                         .size(56.dp)
@@ -693,8 +693,8 @@ internal fun PiMediaPlayerDialog(
                         statusBanner?.let { msg ->
                             Surface(
                                 color = if (darkCinema) CINEMA_DOCK_BG else MaterialTheme.colorScheme.inverseSurface,
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.border(0.75.dp, CINEMA_BORDER, RoundedCornerShape(999.dp)),
+                                shape = PiShapes.badge,
+                                modifier = Modifier.border(0.75.dp, CINEMA_BORDER, PiShapes.badge),
                             ) {
                                 Text(
                                     text = msg,
@@ -1050,10 +1050,10 @@ internal fun PiMediaPlayerSurface(
             if (errorMessage != null) {
                 Surface(
                     color = dockBg,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = PiShapes.card,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(PiSpacing.hairlineThin, dockBorder, RoundedCornerShape(16.dp)),
+                        .border(PiSpacing.hairlineThin, dockBorder, PiShapes.card),
                 ) {
                     Column(
                         modifier = Modifier.padding(20.dp),
@@ -1164,7 +1164,7 @@ internal fun PiMediaPlayerSurface(
                 Box(
                     modifier = Modifier
                         .aspectRatio(videoAspect)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(PiShapes.chip)
                         .background(Color.Black)
                         .clickable(interactionSource = tapInteraction, indication = null) {
                             togglePlayback()
@@ -1205,7 +1205,7 @@ internal fun PiMediaPlayerSurface(
                     if (showHud && hudSummary.isNotEmpty()) {
                         Surface(
                             color = Color.Black.copy(alpha = 0.68f),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = PiShapes.tag,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(10.dp),
@@ -1228,7 +1228,7 @@ internal fun PiMediaPlayerSurface(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(PiShapes.cardGroupInner)
                                 .background(Color.Black.copy(alpha = 0.72f))
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         )
@@ -1551,10 +1551,10 @@ private fun MediaSmallChip(
     val interaction = remember { MutableInteractionSource() }
     Surface(
         color = if (active) activeBg else bg,
-        shape = RoundedCornerShape(6.dp),
+        shape = PiShapes.cardGroupInner,
         modifier = Modifier
             .piPressScale(interaction, pressedScale = 0.92f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(PiShapes.cardGroupInner)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
         Text(

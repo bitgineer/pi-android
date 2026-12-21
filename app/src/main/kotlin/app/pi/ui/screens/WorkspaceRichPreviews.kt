@@ -66,9 +66,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiSpinner
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -346,7 +346,7 @@ internal fun PdfPreviewBody(
             WsErrAction(tr("分享", "Share"), tone = palette.muted, onClick = onShare)
             WsErrAction(tr("导出", "Export"), tone = palette.muted, onClick = onExport)
         }
-        HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.45f))
+        PiHairline()
 
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -627,7 +627,7 @@ internal fun ArchivePreviewBody(
                 WsErrAction(tr("外部打开", "Open Externally"), onClick = onOpenWithApp)
             }
         }
-        HorizontalDivider(thickness = PiSpacing.hairlineThin, color = palette.borderMuted.copy(alpha = 0.45f))
+        PiHairline()
 
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -866,10 +866,7 @@ internal fun HtmlPreview(
                 },
             )
         }
-        HorizontalDivider(
-            thickness = PiSpacing.hairlineThin,
-            color = PiTheme.palette.borderMuted.copy(alpha = 0.45f),
-        )
+        PiHairline()
         when (val current = state) {
             is HtmlState.Loading -> WsNotice(
                 text = tr("正在渲染 HTML 页面…", "Rendering HTML page…"),

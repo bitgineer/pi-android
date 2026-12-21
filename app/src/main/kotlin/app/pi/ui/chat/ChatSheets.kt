@@ -58,6 +58,7 @@ import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiSpacing
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.contrastOn
 
@@ -116,7 +117,7 @@ fun ModelPickerSheet(
                         .size(32.dp)
                         .piInteractiveSurface(
                             depth = PiDepth.Flat,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = PiShapes.tag,
                             containerColor = PiSheetChromeMetrics.sheetControlBg,
                             borderColor = palette.borderMuted.copy(alpha = 0.55f),
                             enabled = !busy,
@@ -157,7 +158,7 @@ fun ModelPickerSheet(
                     .height(42.dp)
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.chip,
                         containerColor = PiSheetChromeMetrics.sheetCardBg,
                         borderColor = if (filter.isNotEmpty()) palette.border else palette.borderMuted.copy(alpha = 0.55f),
                         borderWidth = if (filter.isNotEmpty()) 1.dp else 0.5.dp,
@@ -227,7 +228,7 @@ fun ModelPickerSheet(
                         .fillMaxWidth()
                         .piSurface(
                             depth = PiDepth.Card,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = PiShapes.control,
                             containerColor = PiSheetChromeMetrics.sheetCardBg,
                             borderColor = palette.borderMuted.copy(alpha = 0.55f),
                         )
@@ -288,9 +289,9 @@ fun ModelPickerSheet(
                                     Text(
                                         "${inGroup.size}",
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
+                                            .clip(PiShapes.cardGroupInner)
                                             .background(PiSheetChromeMetrics.sheetControlBg)
-                                            .border(0.5.dp, palette.borderMuted.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                            .border(0.5.dp, palette.borderMuted.copy(alpha = 0.5f), PiShapes.cardGroupInner)
                                             .padding(horizontal = 6.dp, vertical = 1.dp),
                                         style = PiTheme.text.monoSmall,
                                         color = palette.dim,
@@ -441,7 +442,7 @@ private fun ModelRow(model: PiResponses.ModelInfo, selected: Boolean, onClick: (
 @Composable
 private fun NeutralMetaBadge(text: String) {
     val palette = PiTheme.palette
-    val shape = RoundedCornerShape(6.dp)
+    val shape = PiShapes.cardGroupInner
     Text(
         text = text,
         modifier = Modifier
@@ -607,7 +608,7 @@ private fun PersistTogglePill(persistAsDefault: Boolean, onToggle: () -> Unit) {
         modifier = Modifier
             .piInteractiveSurface(
                 depth = PiDepth.Raised,
-                shape = RoundedCornerShape(8.dp),
+                shape = PiShapes.tag,
                 containerColor = if (persistAsDefault) lerp(baseBg, palette.accent, 0.10f) else baseBg,
                 borderColor = if (persistAsDefault) palette.accent.copy(alpha = 0.45f) else palette.borderMuted.copy(alpha = 0.55f),
                 borderWidth = if (persistAsDefault) 0.75.dp else 0.5.dp,
@@ -649,7 +650,7 @@ internal fun SheetCardSection(title: String, content: @Composable () -> Unit) {
         PiCard(
             modifier = Modifier.fillMaxWidth(),
             depth = PiDepth.Card,
-            shape = RoundedCornerShape(12.dp),
+            shape = PiShapes.control,
             containerColor = PiSheetChromeMetrics.sheetCardBg,
             borderColor = PiTheme.palette.borderMuted.copy(alpha = 0.55f),
         ) {
@@ -670,7 +671,7 @@ internal fun SheetActionPill(
         modifier = modifier
             .piInteractiveSurface(
                 depth = if (primary) PiDepth.Raised else PiDepth.Flat,
-                shape = RoundedCornerShape(9.dp),
+                shape = PiShapes.controlInner,
                 containerColor = if (primary) palette.accent else PiSheetChromeMetrics.sheetControlBg,
                 borderColor = if (primary) palette.accent else palette.borderMuted.copy(alpha = 0.55f),
                 borderWidth = if (primary) 0.dp else 0.5.dp,
@@ -698,7 +699,7 @@ internal fun MiniBadge(text: String, tone: Color) {
     Text(
         text = text,
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(PiShapes.cardGroupInner)
             .background(tone.copy(alpha = 0.13f))
             .padding(horizontal = 6.dp, vertical = 1.5.dp),
         style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),

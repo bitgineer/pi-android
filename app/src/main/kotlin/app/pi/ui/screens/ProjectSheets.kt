@@ -475,7 +475,7 @@ private fun MenuAction(
                 iconSize = 17.dp,
                 tone = if (destructive) PiTheme.palette.error else null,
                 containerColor = wellBg,
-                shape = RoundedCornerShape(8.dp),
+                shape = PiShapes.tag,
             )
         }
         Text(
@@ -565,7 +565,7 @@ private fun NewChoice(
         Box(
             modifier = Modifier
                 .size(32.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(PiShapes.controlInner)
                 .background(PiSheetChromeMetrics.sheetControlBg),
             contentAlignment = Alignment.Center,
         ) {
@@ -658,7 +658,7 @@ internal fun WorkspaceNameDialog(
                     .padding(top = 6.dp)
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = PiShapes.chip,
                         containerColor = trackBg,
                         borderColor = trackBorder,
                         borderWidth = PiSpacing.hairlineThin,
@@ -679,7 +679,7 @@ internal fun WorkspaceNameDialog(
                                 .weight(1f)
                                 .piInteractiveSurface(
                                     depth = if (selected) PiDepth.Raised else PiDepth.Flat,
-                                    shape = RoundedCornerShape(7.dp),
+                                    shape = PiShapes.tag,
                                     containerColor = if (selected) activeBg else Color.Transparent,
                                     borderColor = if (selected) activeBorder else null,
                                     borderWidth = if (selected) PiSpacing.hairlineThin else 0.dp,
@@ -1135,7 +1135,7 @@ internal fun WorkspaceLocationSheet(
         },
         maxBodyHeight = ROOT_SHEET_BODY_MAX,
     ) {
-        val cardShape = RoundedCornerShape(12.dp)
+        val cardShape = PiShapes.control
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1173,7 +1173,7 @@ internal fun WorkspaceLocationSheet(
                     .size(36.dp)
                     .piInteractiveSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(9.dp),
+                        shape = PiShapes.controlInner,
                         containerColor = PiSheetChromeMetrics.sheetControlBg,
                         pressedScale = PiMotion.pressScaleStrong,
                         haptic = PiHaptic.Tick,
@@ -1281,7 +1281,7 @@ private fun QuickLocationTile(
 ) {
     val palette = PiTheme.palette
     val isDark = PiTheme.isDark
-    val shape = RoundedCornerShape(12.dp)
+    val shape = PiShapes.control
     val bg = if (item.active) {
         if (isDark) MaterialTheme.colorScheme.surfaceContainerHighest else Color.White
     } else {
@@ -1315,7 +1315,7 @@ private fun QuickLocationTile(
             Box(
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(PiShapes.tag)
                     .background(
                         if (item.active) MaterialTheme.colorScheme.onSurface
                         else PiSheetChromeMetrics.sheetControlBg,
@@ -1375,7 +1375,7 @@ internal fun WorkspaceClipboardBar(
     onCancel: () -> Unit,
 ) {
     val isDark = PiTheme.isDark
-    val shape = RoundedCornerShape(16.dp)
+    val shape = PiShapes.card
     val surfaceBg = if (isDark) MaterialTheme.colorScheme.surfaceContainerHighest else Color.White
     val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.65f else 0.85f)
     val count = clipboard.files.size
@@ -1408,7 +1408,7 @@ internal fun WorkspaceClipboardBar(
                 icon = if (clipboard.mode == WorkspaceClipboardMode.Copy) PiIcons.Copy else PiIcons.Cut,
                 size = 34.dp,
                 iconSize = 17.dp,
-                shape = RoundedCornerShape(9.dp),
+                shape = PiShapes.controlInner,
             )
             Column(Modifier.weight(1f)) {
                 Text(
@@ -1430,7 +1430,7 @@ internal fun WorkspaceClipboardBar(
                 modifier = Modifier
                     .piInteractiveSurface(
                         depth = PiDepth.Raised,
-                        shape = RoundedCornerShape(999.dp),
+                        shape = PiShapes.badge,
                         containerColor = MaterialTheme.colorScheme.onSurface,
                         borderWidth = 0.dp,
                         pressedScale = PiMotion.pressScale,
@@ -1497,7 +1497,7 @@ internal fun WorkspaceBatchActionBar(
 ) {
     val isDark = PiTheme.isDark
     val enabled = selectedCount > 0
-    val shape = RoundedCornerShape(16.dp)
+    val shape = PiShapes.card
     val surfaceBg = if (isDark) MaterialTheme.colorScheme.surfaceContainerHighest else Color.White
     val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.65f else 0.85f)
     Box(
@@ -1577,7 +1577,7 @@ private fun BatchDockAction(
     Column(
         modifier = modifier
             .graphicsLayer { alpha = if (enabled) 1f else 0.36f }
-            .clip(RoundedCornerShape(10.dp))
+            .clip(PiShapes.chip)
             .piClickable(
                 enabled = enabled,
                 pressedScale = PiMotion.pressScale,
@@ -1782,7 +1782,7 @@ private fun PropertyPathRow(
         Box(
             modifier = Modifier
                 .size(32.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(PiShapes.tag)
                 .background(PiSheetChromeMetrics.sheetControlBg),
             contentAlignment = Alignment.Center,
         ) {
@@ -1885,7 +1885,7 @@ internal fun SessionChangesSheet(
                                         modifier = Modifier
                                             .piInteractiveSurface(
                                                 depth = if (diffOpen) PiDepth.Raised else PiDepth.Flat,
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = PiShapes.chip,
                                                 containerColor = if (diffOpen) palette.accent.copy(alpha = 0.14f) else PiSheetChromeMetrics.sheetControlBg,
                                                 borderColor = if (diffOpen) palette.accent.copy(alpha = 0.45f) else palette.borderMuted.copy(alpha = 0.5f),
                                                 borderWidth = PiSpacing.hairlineThin,

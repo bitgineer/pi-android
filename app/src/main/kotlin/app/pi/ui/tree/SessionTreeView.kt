@@ -30,9 +30,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -77,6 +75,7 @@ import app.pi.ui.chat.BranchSummaryChoice
 import app.pi.ui.components.PiCard
 import app.pi.ui.components.PiDepth
 import app.pi.ui.components.PiEmptyState
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiIllustrationScene
@@ -397,7 +396,7 @@ private fun localizedTypeTitle(raw: String): String = when (raw) {
 @Composable
 private fun TreeFilterPill(text: String, active: Boolean, onClick: () -> Unit) {
     val isDark = PiTheme.isDark
-    val shape = RoundedCornerShape(999.dp)
+    val shape = PiShapes.badge
     val bg by animateColorAsState(
         targetValue = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surfaceContainerLow,
         animationSpec = PiMotion.tweenQuick(),
@@ -483,7 +482,7 @@ private fun TreeSearchField(query: String, onQuery: (String) -> Unit) {
             .height(40.dp)
             .piSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(12.dp),
+                shape = PiShapes.control,
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.55f else 0.75f),
                 borderWidth = PiSpacing.hairlineThin,
@@ -543,7 +542,7 @@ private fun SummaryBanner(label: String, onAbort: () -> Unit) {
             .padding(horizontal = PiSpacing.pageHorizontal, vertical = 4.dp)
             .piSurface(
                 depth = PiDepth.Flat,
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.chip,
                 containerColor = p.warning.copy(alpha = 0.12f),
                 borderColor = p.warning.copy(alpha = 0.42f),
             )
@@ -607,7 +606,7 @@ private fun TreeRowView(row: TreeRow, showStamps: Boolean, onClick: () -> Unit, 
             .padding(horizontal = 8.dp)
             .piInteractiveBackground(
                 color = if (item.isLeaf) p.accent.copy(alpha = 0.10f) else Color.Transparent,
-                shape = RoundedCornerShape(10.dp),
+                shape = PiShapes.chip,
                 pressedScale = PiMotion.pressScaleSubtle,
                 haptic = PiHaptic.Click,
                 onClick = onClick,
@@ -680,7 +679,7 @@ private fun TreeRowView(row: TreeRow, showStamps: Boolean, onClick: () -> Unit, 
                         iconSize = 14.dp,
                         tone = if (item.folded) p.accent else null,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(6.dp),
+                        shape = PiShapes.cardGroupInner,
                     )
                 }
                 item.isLeaf -> {
@@ -785,7 +784,7 @@ private fun TreeRowView(row: TreeRow, showStamps: Boolean, onClick: () -> Unit, 
                 Text(
                     text = item.text.removeSurrounding("[", "]"),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(PiShapes.tag)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                     style = PiTheme.text.monoSmall,
@@ -874,7 +873,7 @@ private fun EntrySheet(
                     .fillMaxWidth()
                     .piSurface(
                         depth = PiDepth.Flat,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = PiShapes.control,
                         containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -898,7 +897,7 @@ private fun EntrySheet(
                             PiCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = PiShapes.field,
                                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                             ) {
                                 var hasRow = false
@@ -979,7 +978,7 @@ private fun EntrySheet(
                             PiCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = PiShapes.field,
                                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                             ) {
                                 ActionRow(tr("不摘要", "No summary"), tr("直接切换，不消耗 token", "Switch immediately without using tokens")) { onNavigate(BranchSummaryChoice.NoSummary, null) }
@@ -1032,11 +1031,7 @@ private fun EntrySheet(
 
 @Composable
 private fun SheetRowDivider(indent: Dp = 54.dp) {
-    HorizontalDivider(
-        modifier = Modifier.padding(start = indent),
-        thickness = PiSpacing.hairlineThin,
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-    )
+    PiHairline(insetStart = indent)
 }
 
 @Composable
@@ -1089,7 +1084,7 @@ private fun ActionRow(
                 iconSize = 16.dp,
                 tone = if (isWarningOrError) tint else null,
                 containerColor = iconWellBg,
-                shape = RoundedCornerShape(8.dp),
+                shape = PiShapes.tag,
             )
         }
         Column(Modifier.weight(1f)) {

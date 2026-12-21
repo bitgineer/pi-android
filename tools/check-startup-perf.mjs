@@ -473,16 +473,84 @@ check(
   "RuntimeEngineScreen.kt must use PiCardGroup, PiPrimaryButton, PiInlineBanner, and have no private ActionButton",
 );
 
-for (const [label, src] of [
-  ["RuntimeEngineScreen.kt", runtimeEngineKt],
-  ["SettingsHome.kt", settingsHomeKt],
-  ["AgentBrowserOverlay.kt", browserOverlayKt],
-  ["AppearanceScreen.kt", appearanceKt],
+function walkKtFiles(dir, acc = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walkKtFiles(full, acc);
+    else if (entry.name.endsWith(".kt")) acc.push(full);
+  }
+  return acc;
+}
+
+const allowedRawHrFiles = new Set([
+  "PiMarkdownComponents.kt",
+  "PiHtmlRenderer.kt",
+]);
+const uiRoot = join(repo, "app/src/main/kotlin/app/pi/ui");
+const offendingDividerFiles = walkKtFiles(uiRoot)
+  .filter((f) => {
+    const name = f.split("/").pop();
+    if (allowedRawHrFiles.has(name)) return false;
+    return readFileSync(f, "utf8").includes("HorizontalDivider(");
+  })
+  .map((f) => f.slice(repo.length + 1));
+
+check(
+  "Whole-UI-tree Design System 3.0 hairline compliance (zero raw HorizontalDivider in app/pi/ui screens & sheets)",
+  offendingDividerFiles.length === 0,
+  `Replace raw HorizontalDivider(...) with PiHairline() in: ${offendingDividerFiles.join(", ")}`,
+);
+
+// 15: Shizuku dual-engine self-healing (UserService + instant IShizukuService.newProcess failover) & official API parity
+const shizukuUserServiceKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/bridge/DeviceShizukuUserService.kt"), "utf8");
+const shizukuKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/bridge/DeviceShizuku.kt"), "utf8");
+const shizukuPolicyKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/bridge/DeviceShizukuPolicy.kt"), "utf8");
+const bgProtectionKt = readFileSync(join(repo, "app/src/main/kotlin/app/pi/service/BackgroundProtection.kt"), "utf8");
+const proguardPro = readFileSync(join(repo, "app/proguard-rules.pro"), "utf8");
+
+check(
+  "DeviceShizukuUserService exposes only zero-arg constructor (no unused Context constructor path)",
+  shizukuUserServiceKt.includes("constructor() : super()") &&
+    !shizukuUserServiceKt.includes("constructor(context: Context)"),
+  "DeviceShizukuUserService.kt must expose only zero-arg constructor()",
+);
+check(
+  "DeviceShizuku implements dual-engine failover + official ShizukuBinderWrapper/SystemServiceHelper/SELinux/remotePermission",
+  shizukuKt.includes("IShizukuService.Stub.asInterface") &&
+    shizukuKt.includes("newProcess(") &&
+    shizukuKt.includes("ShizukuBinderWrapper(") &&
+    shizukuKt.includes("SystemServiceHelper.getSystemService(") &&
+    shizukuKt.includes("Shizuku.getSELinuxContext()") &&
+    shizukuKt.includes("Shizuku.checkRemotePermission(") &&
+    shizukuPolicyKt.includes("class FallbackCoordinator"),
+  "DeviceShizuku.kt must integrate dual-engine UserService + IShizukuService.newProcess failover and official Shizuku-API capabilities",
+);
+check(
+  "BackgroundProtection surfaces real Shizuku failure diagnostics (no silent -1 swallowing)",
+  bgProtectionKt.includes("DeviceShizukuPolicy.formatHardeningFailureDetail("),
+  "BackgroundProtection.kt must propagate real Shizuku error reasons via DeviceShizukuPolicy.formatHardeningFailureDetail()",
+);
+check(
+  "ProGuard keeps DeviceShizukuUserService <init>() and android.os.IInterface",
+  proguardPro.includes("DeviceShizukuUserService") &&
+    proguardPro.includes("public <init>();") &&
+    proguardPro.includes("implements android.os.IInterface"),
+  "app/proguard-rules.pro must preserve DeviceShizukuUserService.<init>() and android.os.IInterface",
+);
+
+for (const ep of [
+  "/app/shizuku/settings",
+  "/app/shizuku/appops",
+  "/app/shizuku/permission",
+  "/app/shizuku/services",
+  "/app/shizuku/rebind",
 ]) {
   check(
-    `Zero raw HorizontalDivider(...) in ${label} (use PiHairline)`,
-    !src.includes("HorizontalDivider("),
-    `${label} must use PiHairline() instead of raw Material3 HorizontalDivider(...)`,
+    `Shizuku endpoint wired in Router, Extension & host.bundle.mjs: ${ep}`,
+    browserRouterKt.includes(`"${ep}"`) &&
+      piBridgeExtTs.includes(`"${ep}"`) &&
+      hostBundleMjs.includes(ep),
+    `Endpoint ${ep} must be present in DeviceBridgeRouter.kt, pi-android-bridge/index.ts, and rebuilt host.bundle.mjs`,
   );
 }
 
@@ -491,7 +559,7 @@ if (failures.length > 0) {
   for (const f of failures) console.error("  - " + f);
   process.exit(1);
 }
-console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival, browser-parity & Design System 3.0 invariants verified)");
+console.log("startup-perf: OK (all cold-startup, scroll-stability, background-survival, browser-parity, Shizuku dual-engine & Design System 3.0 invariants verified)");
 
 
 

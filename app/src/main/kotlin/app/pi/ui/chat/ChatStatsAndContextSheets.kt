@@ -15,9 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +35,7 @@ import app.pi.protocol.TokenUsage
 import app.pi.ui.PiSessionViewModel
 import app.pi.ui.components.PiContextRing
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -48,6 +47,7 @@ import app.pi.ui.components.piFormatTokens
 import app.pi.ui.components.piInteractiveSurface
 import app.pi.ui.components.piSurface
 import app.pi.ui.theme.PiMotion
+import app.pi.ui.theme.PiShapes
 import app.pi.ui.theme.PiSpacing
 import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.contrastOn
@@ -93,7 +93,7 @@ fun ContextSheet(
                             modifier = Modifier
                                 .piInteractiveSurface(
                                     depth = PiDepth.Raised,
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = PiShapes.badge,
                                     containerColor = palette.accent,
                                     borderColor = palette.accent,
                                     borderWidth = 0.dp,
@@ -151,7 +151,7 @@ fun ContextSheet(
                                     .fillMaxWidth()
                                     .piSurface(
                                         depth = PiDepth.Card,
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = PiShapes.field,
                                         containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                                         borderColor = palette.borderMuted.copy(alpha = 0.52f),
                                     )
@@ -175,7 +175,7 @@ fun ContextSheet(
                                             modifier = Modifier
                                                 .piInteractiveSurface(
                                                     depth = PiDepth.Flat,
-                                                    shape = RoundedCornerShape(8.dp),
+                                                    shape = PiShapes.tag,
                                                     containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetControlBg,
                                                     borderColor = palette.borderMuted.copy(alpha = 0.5f),
                                                     role = Role.Button,
@@ -198,7 +198,7 @@ fun ContextSheet(
                                             .fillMaxWidth()
                                             .piSurface(
                                                 depth = PiDepth.Flat,
-                                                shape = RoundedCornerShape(9.dp),
+                                                shape = PiShapes.controlInner,
                                                 containerColor = palette.pageBg.copy(alpha = 0.65f),
                                                 borderColor = palette.borderMuted.copy(alpha = 0.65f),
                                             )
@@ -242,7 +242,7 @@ fun ContextSheet(
                                     .fillMaxWidth()
                                     .piInteractiveSurface(
                                         depth = PiDepth.Card,
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = PiShapes.control,
                                         containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                                         borderColor = palette.borderMuted.copy(alpha = 0.52f),
                                         role = Role.Button,
@@ -336,31 +336,31 @@ fun SessionStatsSheet(
                             .fillMaxWidth()
                             .piSurface(
                                 depth = PiDepth.Card,
-                                shape = RoundedCornerShape(16.dp),
+                                shape = PiShapes.card,
                                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                                 borderColor = PiTheme.palette.borderMuted.copy(alpha = 0.50f),
                             )
                             .padding(horizontal = 14.dp, vertical = 6.dp),
                     ) {
                             StatLine(tr("会话名称", "Name"), state.meta.sessionName ?: tr("未命名", "Untitled"))
-                            HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                            PiHairline()
                             StatLine(tr("会话 ID", "Session ID"), stats.sessionId ?: state.meta.sessionId ?: "—", mono = true)
-                            HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                            PiHairline()
                             StatLine(tr("会话文件", "Session File"), stats.sessionFile ?: state.meta.sessionFile ?: tr("（尚未落盘）", "(not saved yet)"), mono = true)
                             val primaryModel = state.meta.model?.let { "${it.provider}/${it.id}" }
                             val routed = state.meta.routedModel?.takeIf { it.isNotBlank() && it != primaryModel }
                             if (routed != null) {
-                                HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                                PiHairline()
                                 StatLine(tr("路由模型", "Routed Model"), routed, mono = true)
                             }
                             if (state.meta.scopedModelCount > 0) {
-                                HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                                PiHairline()
                                 StatLine(
                                     tr("模型范围", "Scoped Models"),
                                     tr("${state.meta.scopedModelCount} 个已选模型", "${state.meta.scopedModelCount} scoped models"),
                                 )
                             }
-                            HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                            PiHairline()
                             StatLine(
                                 tr("消息统计", "Messages"),
                                 tr(
@@ -368,7 +368,7 @@ fun SessionStatsSheet(
                                     "${stats.userMessages} user · ${stats.assistantMessages} assistant · ${stats.totalMessages} total",
                                 ),
                             )
-                            HorizontalDivider(thickness = 0.5.dp, color = PiTheme.palette.borderMuted.copy(alpha = 0.45f))
+                            PiHairline()
                             StatLine(
                                 tr("工具调用", "Tool Calls"),
                                 tr(
@@ -408,7 +408,7 @@ private fun ContextBlock(
             .fillMaxWidth()
             .piSurface(
                 depth = if (elevatedTone != null) PiDepth.Raised else PiDepth.Card,
-                shape = RoundedCornerShape(16.dp),
+                shape = PiShapes.card,
                 containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                 borderColor = borderColor,
                 borderWidth = if (elevatedTone != null) 0.75.dp else 0.5.dp,
@@ -480,7 +480,7 @@ private fun UsageBlock(turn: TokenUsage?, session: TokenUsage?, lastMessage: Tok
                 .fillMaxWidth()
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = PiShapes.cardInner,
                     containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                     borderColor = palette.borderMuted.copy(alpha = 0.50f),
                 )
@@ -503,7 +503,7 @@ private fun UsageBlock(turn: TokenUsage?, session: TokenUsage?, lastMessage: Tok
                 .fillMaxWidth()
                 .piSurface(
                     depth = PiDepth.Flat,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = PiShapes.cardInner,
                     containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
                     borderColor = palette.borderMuted.copy(alpha = 0.50f),
                 )
@@ -511,7 +511,7 @@ private fun UsageBlock(turn: TokenUsage?, session: TokenUsage?, lastMessage: Tok
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             HitRateRow(tr("缓存命中率（最后一条回复）", "Cache Hit Rate (Last Reply)"), lastMessageHitRate(lastMessage))
-            HorizontalDivider(thickness = 0.5.dp, color = palette.borderMuted.copy(alpha = 0.45f))
+            PiHairline()
             HitRateRow(tr("缓存命中率（本会话累计）", "Cache Hit Rate (Session Total)"), cumulativeHitRate(session))
         }
     }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,6 +16,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.pi.protocol.PiResponses
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.piClickable
 import app.pi.ui.components.piSurface
@@ -61,10 +61,7 @@ fun ArgumentPalette(
             )
         }
         if (hint != null && completions.isNotEmpty()) {
-            HorizontalDivider(
-                thickness = PiSpacing.hairlineThin,
-                color = PiTheme.palette.borderMuted.copy(alpha = 0.45f),
-            )
+            PiHairline()
         }
         if (completions.isNotEmpty()) {
             LazyColumn(Modifier.heightIn(max = 260.dp).padding(vertical = 4.dp)) {
