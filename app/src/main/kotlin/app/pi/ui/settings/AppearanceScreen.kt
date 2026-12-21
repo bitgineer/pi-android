@@ -361,7 +361,7 @@ fun AppearanceScreen(
 
                     if (!themeError.isNullOrBlank()) {
                         PiInlineBanner(
-                            message = themeError,
+                            text = themeError,
                             tone = PiTheme.palette.error,
                             icon = PiIcons.Error,
                             modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal),
