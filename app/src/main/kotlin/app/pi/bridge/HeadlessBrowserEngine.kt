@@ -183,7 +183,7 @@ object HeadlessBrowserEngine {
 
     fun download(context: Context, spec: JSONObject): JSONObject = downloadImpl(context, spec)
 
-    fun downloads(spec: JSONObject): JSONObject = downloadsImpl(spec)
+    fun downloads(context: Context, spec: JSONObject): JSONObject = downloadsImpl(context, spec)
 
     fun upload(context: Context, spec: JSONObject): JSONObject = uploadImpl(context, spec)
 
@@ -203,10 +203,19 @@ object HeadlessBrowserEngine {
 
     fun offline(spec: JSONObject): JSONObject = offlineImpl(spec)
 
+    fun batch(context: Context, spec: JSONObject): JSONObject = batchImpl(context, spec)
+
+    fun tab(context: Context, spec: JSONObject): JSONObject = tabImpl(context, spec)
+
     fun dismissDownloadNotice() {
         latestDownloadNotice = null
         publishUiState()
     }
+
+    fun cancelDownload(downloadId: String): Boolean = cancelDownloadImpl(downloadId)
+
+    fun exportDownloadToPublic(context: Context, downloadId: String): Boolean =
+        exportDownloadToPublicImpl(context, downloadId)
 
     fun openLatestDownload(context: Context): Boolean {
         val notice = latestDownloadNotice ?: return false

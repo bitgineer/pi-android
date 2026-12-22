@@ -274,18 +274,22 @@ internal fun computeBrowserSnapshotDiff(
 }
 
 /**
- * Minimal UI notification emitted when a browser download starts, completes, or fails.
+ * Minimal UI notification emitted when a browser download starts, progresses, completes, cancels, or fails.
  */
 @Immutable
 data class BrowserDownloadNotice(
     val id: String,
     val filename: String,
-    val status: String, // "downloading" | "completed" | "failed"
+    val status: String, // "downloading" | "completed" | "failed" | "cancelled"
     val bytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val progressPercent: Int = -1,
+    val speedBytesPerSec: Long = 0L,
     val mimeType: String = "application/octet-stream",
     val targetLabel: String = "",
     val contentUri: String? = null,
     val hostPath: String? = null,
+    val exportedToPublic: Boolean = false,
     val error: String? = null,
     val ts: Long = System.currentTimeMillis(),
 )

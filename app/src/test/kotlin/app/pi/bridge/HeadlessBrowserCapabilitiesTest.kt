@@ -33,17 +33,26 @@ class HeadlessBrowserCapabilitiesTest {
     }
 
     @Test
-    fun shouldSaveDownloadToPublicDir_enforcesDualDirectoryRoutingPolicy() {
-        // Manual user in headed mode -> public Download/ by default
-        assertTrue(shouldSaveDownloadToPublicDir(fromUser = true, explicitSaveToPublic = null, explicitOutputPath = null))
-        // AI-triggered download -> workspace/downloads/ by default
-        assertFalse(shouldSaveDownloadToPublicDir(fromUser = false, explicitSaveToPublic = null, explicitOutputPath = null))
-        // Explicit outputPath overrides default to workspace path unless explicitSaveToPublic is set
-        assertFalse(shouldSaveDownloadToPublicDir(fromUser = true, explicitSaveToPublic = null, explicitOutputPath = "/tmp/out.pdf"))
-        assertFalse(shouldSaveDownloadToPublicDir(fromUser = false, explicitSaveToPublic = null, explicitOutputPath = "/tmp/out.pdf"))
-        // Explicit saveToPublicDownload flag always takes precedence
-        assertTrue(shouldSaveDownloadToPublicDir(fromUser = false, explicitSaveToPublic = true, explicitOutputPath = "/tmp/out.pdf"))
-        assertFalse(shouldSaveDownloadToPublicDir(fromUser = true, explicitSaveToPublic = false, explicitOutputPath = null))
+    fun shouldSaveDownloadToPublicDir_enforcesUnifiedAiFirstPolicy() {
+        // Unified AI-first policy: primary copy always goes to workspace/downloads unless explicitly requested
+        assertFalse(shouldSaveDownloadToPublicDir(explicitSaveToPublic = null, explicitOutputPath = null))
+        assertFalse(shouldSaveDownloadToPublicDir(explicitSaveToPublic = false, explicitOutputPath = null))
+        assertFalse(shouldSaveDownloadToPublicDir(explicitSaveToPublic = null, explicitOutputPath = "/tmp/out.pdf"))
+        // Explicit saveToPublicDownload=true mirrors to public Download
+        assertTrue(shouldSaveDownloadToPublicDir(explicitSaveToPublic = true, explicitOutputPath = null))
+        assertTrue(shouldSaveDownloadToPublicDir(explicitSaveToPublic = true, explicitOutputPath = "/tmp/out.pdf"))
+    }
+
+    @Test
+    fun computeSafeMaxDownloadBytesFromAvailable_scalesWithFreeSpaceWithinBounds() {
+        val mib = 1024L * 1024L
+        val gib = 1024L * mib
+        // Low free space floors at 100 MiB minimum
+        assertEquals(100L * mib, computeSafeMaxDownloadBytesFromAvailable(200L * mib))
+        // Normal space reserves 256 MiB headroom
+        assertEquals(768L * mib, computeSafeMaxDownloadBytesFromAvailable(1024L * mib))
+        // Very large storage caps at 4 GiB
+        assertEquals(4L * gib, computeSafeMaxDownloadBytesFromAvailable(20L * gib))
     }
 
     @Test
@@ -281,19 +290,56 @@ class HeadlessBrowserCapabilitiesTest {
     }
 
     @Test
-    fun buildBrowserRuntimeInitScript_wiresBridgeSecretStealthAndTelemetryHooks() {
+    fun mapBrowserKeyToAndroidKeyCode_andBuildAndroidMetaState_mapStandardKeysAndModifiers() {
+        assertEquals(android.view.KeyEvent.KEYCODE_ENTER, mapBrowserKeyToAndroidKeyCode("Enter"))
+        assertEquals(android.view.KeyEvent.KEYCODE_ESCAPE, mapBrowserKeyToAndroidKeyCode("Escape"))
+        assertEquals(android.view.KeyEvent.KEYCODE_TAB, mapBrowserKeyToAndroidKeyCode("Tab"))
+        assertEquals(android.view.KeyEvent.KEYCODE_DPAD_DOWN, mapBrowserKeyToAndroidKeyCode("ArrowDown"))
+        assertEquals(android.view.KeyEvent.KEYCODE_A, mapBrowserKeyToAndroidKeyCode("a"))
+        assertEquals(android.view.KeyEvent.KEYCODE_Z, mapBrowserKeyToAndroidKeyCode("Z"))
+        assertEquals(android.view.KeyEvent.KEYCODE_5, mapBrowserKeyToAndroidKeyCode("5"))
+        assertEquals(android.view.KeyEvent.KEYCODE_SLASH, mapBrowserKeyToAndroidKeyCode("/"))
+        assertNull(mapBrowserKeyToAndroidKeyCode("NonExistentKey"))
+
+        val combo = parseBrowserKeyCombo("Control+Shift+k")
+        val meta = buildAndroidMetaState(combo)
+        assertTrue((meta and android.view.KeyEvent.META_CTRL_ON) != 0)
+        assertTrue((meta and android.view.KeyEvent.META_SHIFT_ON) != 0)
+        assertTrue((meta and android.view.KeyEvent.META_ALT_ON) == 0)
+        assertTrue((meta and android.view.KeyEvent.META_META_ON) == 0)
+    }
+
+    @Test
+    fun buildBrowserRuntimeInitScript_wiresBridgeSecretStealthAndStreamingDownloadHooks() {
         val stealthScript = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
             secret = "sec-123",
             stealth = true,
+            desktop = true,
         )
         assertTrue(stealthScript.contains("window.__piRuntimeInstalled"))
         assertTrue(stealthScript.contains("\"sec-123\""))
         assertTrue(stealthScript.contains("window.__piBridge"))
         assertTrue(stealthScript.contains("navigator, 'webdriver'"))
-        assertTrue(stealthScript.contains("window.__piFetchBlobDownload"))
+        assertTrue(stealthScript.contains("Linux x86_64"))
+        assertTrue(stealthScript.contains("__piFetchBlobDownload"))
+        assertTrue(stealthScript.contains("__piStreamFetchDownload"))
+        assertTrue(stealthScript.contains("__piCancelBlobTransfer"))
         assertTrue(stealthScript.contains("net_resp"))
-        assertTrue(stealthScript.contains("blob_download"))
+        assertTrue(stealthScript.contains("blob_start"))
+        assertTrue(stealthScript.contains("blob_chunk"))
+        assertTrue(stealthScript.contains("blob_end"))
+        assertTrue(stealthScript.contains("http_download_intent"))
+        assertTrue(stealthScript.contains("data_download"))
+        assertTrue(stealthScript.contains("HTMLAnchorElement.prototype.click"))
+
+        val mobileStealth = buildBrowserRuntimeInitScript(
+            bridgeName = "__piBridge",
+            secret = "sec-mob",
+            stealth = true,
+            desktop = false,
+        )
+        assertTrue(mobileStealth.contains("Linux armv8l"))
 
         val plainScript = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
@@ -301,7 +347,7 @@ class HeadlessBrowserCapabilitiesTest {
             stealth = false,
         )
         assertFalse(plainScript.contains("navigator, 'webdriver'"))
-        assertTrue(plainScript.contains("window.__piFetchBlobDownload"))
+        assertTrue(plainScript.contains("__piFetchBlobDownload"))
         assertTrue(plainScript.contains("net_resp"))
     }
 }

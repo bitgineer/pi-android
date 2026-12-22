@@ -347,6 +347,33 @@ class BrowserUiModelsTest {
         assertTrue(delta.diffText.contains("+ e4 checkbox \"Remember me\" [checked]"))
         assertFalse(delta.diffText.contains("Submit"))
     }
+
+    @Test
+    fun browserDownloadRecord_computesProgressPercentAndUiNoticeFields() {
+        val unknownTotal = BrowserDownloadRecord(
+            id = "dl_1",
+            sessionId = "br_1",
+            url = "https://example.com/a.zip",
+            filename = "a.zip",
+            mimeType = "application/zip",
+            bytes = 512L,
+            totalBytes = -1L,
+            status = "downloading",
+        )
+        assertEquals(-1, unknownTotal.progressPercent())
+
+        val halfDone = unknownTotal.copy(bytes = 500L, totalBytes = 1000L, speedBytesPerSec = 250_000L)
+        assertEquals(50, halfDone.progressPercent())
+        val notice = halfDone.toUiNotice()
+        assertEquals(50, notice.progressPercent)
+        assertEquals(1000L, notice.totalBytes)
+        assertEquals(250_000L, notice.speedBytesPerSec)
+        assertFalse(notice.exportedToPublic)
+
+        val finished = halfDone.copy(status = "completed", publicDownloadUri = "content://downloads/1")
+        assertEquals(100, finished.progressPercent())
+        assertTrue(finished.toUiNotice().exportedToPublic)
+    }
 }
 
 

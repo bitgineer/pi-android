@@ -64,6 +64,8 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URI
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -101,6 +103,35 @@ internal class NavWaiter(
     val latch: CountDownLatch,
 )
 
+/**
+ * Carries caller-specified target overrides (`outputPath`, `saveToPublicDownload`, `requestCwd`)
+ * from a `web_browser(action="download")` call into the next intercepted download on the session
+ * (including downloads fired in a blank `target="_blank"` popup tab spawned by that click).
+ */
+internal data class PendingDownloadTarget(
+    val outputPath: String? = null,
+    val saveToPublicDownload: Boolean = false,
+    val requestCwd: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+/**
+ * Active chunked WebMessage streaming transfer for `blob:` / in-page `fetch()` downloads.
+ * Writes directly into `<targetFile>.part` with bounded ~1 MB peak RAM regardless of file size.
+ */
+internal class ActiveBlobStream(
+    val transferId: String,
+    val sessionId: String,
+    val record: BrowserDownloadRecord,
+    val targetFile: File,
+    val partFile: File,
+    val out: BufferedOutputStream,
+    val saveToPublicDownload: Boolean,
+    val maxBytes: Long,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    @Volatile var lastUiPublishMs: Long = 0L,
+)
+
 internal data class BrowserDownloadRecord(
     val id: String,
     val sessionId: String,
@@ -108,17 +139,27 @@ internal data class BrowserDownloadRecord(
     @Volatile var filename: String,
     @Volatile var mimeType: String,
     @Volatile var bytes: Long = 0L,
-    @Volatile var status: String = "downloading", // "downloading" | "completed" | "failed"
-    val target: String, // "workspace" | "public_download"
+    @Volatile var totalBytes: Long = -1L,
+    @Volatile var speedBytesPerSec: Long = 0L,
+    @Volatile var status: String = "downloading", // "downloading" | "completed" | "failed" | "cancelled"
+    val target: String = "workspace", // AI-first unified primary storage: always "workspace" (optional public mirror via publicDownloadUri)
     @Volatile var guestPath: String? = null,
     @Volatile var hostPath: String? = null,
     @Volatile var contentUri: String? = null,
     @Volatile var publicDownloadUri: String? = null,
     @Volatile var error: String? = null,
-    val fromUser: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val doneLatch: CountDownLatch = CountDownLatch(1),
+    val cancelled: AtomicBoolean = AtomicBoolean(false),
+    @Volatile var activeConnection: HttpURLConnection? = null,
+    @Volatile var activeTransferId: String? = null,
 ) {
+    fun progressPercent(): Int {
+        val total = totalBytes
+        if (total <= 0L) return if (status == "completed") 100 else -1
+        return ((bytes.coerceAtLeast(0L) * 100L) / total).toInt().coerceIn(0, 100)
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("sessionId", sessionId)
@@ -126,6 +167,10 @@ internal data class BrowserDownloadRecord(
         put("filename", filename)
         put("mimeType", mimeType)
         put("bytes", bytes)
+        if (totalBytes >= 0L) put("totalBytes", totalBytes)
+        val pct = progressPercent()
+        if (pct >= 0) put("progressPercent", pct)
+        if (speedBytesPerSec > 0L && status == "downloading") put("speedBytesPerSec", speedBytesPerSec)
         put("status", status)
         put("target", target)
         guestPath?.let { put("path", it) }
@@ -133,7 +178,6 @@ internal data class BrowserDownloadRecord(
         contentUri?.let { put("contentUri", it) }
         publicDownloadUri?.let { put("publicDownloadUri", it) }
         error?.let { put("error", it) }
-        put("fromUser", fromUser)
         put("ts", createdAtMs)
     }
 
@@ -142,10 +186,14 @@ internal data class BrowserDownloadRecord(
         filename = filename,
         status = status,
         bytes = bytes,
+        totalBytes = totalBytes,
+        progressPercent = progressPercent(),
+        speedBytesPerSec = if (status == "downloading") speedBytesPerSec else 0L,
         mimeType = mimeType,
-        targetLabel = if (target == "public_download" || publicDownloadUri != null) "Download" else "workspace/downloads",
-        contentUri = contentUri ?: publicDownloadUri,
+        targetLabel = if (publicDownloadUri != null) "Download" else "workspace/downloads",
+        contentUri = publicDownloadUri ?: contentUri,
         hostPath = hostPath,
+        exportedToPublic = publicDownloadUri != null,
         error = error,
         ts = createdAtMs,
     )
@@ -262,11 +310,16 @@ internal class BrowserSession(
     val downloads: ArrayDeque<BrowserDownloadRecord> = ArrayDeque(HeadlessBrowserEngine.MAX_DOWNLOAD_LOG),
     val routeRules: MutableList<BrowserRouteRule> = ArrayList(),
     val openedChildSessionIds: ArrayDeque<String> = ArrayDeque(16),
+    val visitedOrigins: LinkedHashSet<String> = LinkedHashSet(),
+    val extraHeaders: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+    val activeBlobStreams: ConcurrentHashMap<String, ActiveBlobStream> = ConcurrentHashMap(),
+    val networkReqSeq: AtomicLong = AtomicLong(0L),
     val opLock: ReentrantLock = ReentrantLock(),
     val readerLock: Any = Any(),
     val navGeneration: AtomicLong = AtomicLong(0L),
     val activeNav: AtomicReference<NavWaiter?> = AtomicReference(null),
     val pendingDownloadLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
+    val pendingDownloadTarget: AtomicReference<PendingDownloadTarget?> = AtomicReference(null),
     val latestTriggeredDownload: AtomicReference<BrowserDownloadRecord?> = AtomicReference(null),
     val pendingUploadUris: AtomicReference<Array<Uri>?> = AtomicReference(null),
     val pendingUploadConsumedLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
@@ -312,6 +365,27 @@ internal class BrowserSession(
         lastUsedMs = System.currentTimeMillis()
     }
 
+    fun recordVisitedOrigin(rawUrl: String?) {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) return
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return
+        val scheme = uri.scheme?.lowercase() ?: return
+        val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return
+        val port = if (uri.port > 0 && !((scheme == "http" && uri.port == 80) || (scheme == "https" && uri.port == 443))) {
+            ":${uri.port}"
+        } else {
+            ""
+        }
+        val origin = "$scheme://$host$port"
+        synchronized(visitedOrigins) {
+            if (visitedOrigins.size < 32) {
+                visitedOrigins.add(origin)
+            }
+        }
+    }
+
     fun cookieManager(): CookieManager = profile?.cookieManager ?: CookieManager.getInstance()
 
     fun cancelPendingNavigation() {
@@ -319,6 +393,7 @@ internal class BrowserSession(
         msgBridge.cancelAll()
         frameWaitLatch.getAndSet(null)?.countDown()
         pendingDownloadLatch.getAndSet(null)?.countDown()
+        pendingDownloadTarget.set(null)
         pendingUploadConsumedLatch.getAndSet(null)?.countDown()
     }
 }

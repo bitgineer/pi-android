@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.StatFs
 import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -27,27 +28,43 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Full download & file-upload subsystem for [HeadlessBrowserEngine]:
- *  - Dual-directory download routing:
- *      * Manual user downloads in headed mode -> public `/storage/emulated/0/Download/`
- *        via `MediaStore.Downloads` ([AppFileExport.export]), returning a `content://` URI
- *        with instant open/share support.
- *      * AI-triggered downloads -> `<workspace>/downloads/` (or explicit `outputPath`),
- *        with optional `saveToPublicDownload=true` mirror to public `Download/`.
- *  - Supports `http://`, `https://` (reusing session cookies, User-Agent, and Referer across
- *    redirects), `data:` URIs, and WebView-internal `blob:` downloads via JS `fetch()` bridge.
- *  - Supports silent AI file upload (`action="upload"`) and interactive Android system file
- *    picker (`BrowserFileChooserBridge`) via `WebChromeClient.onShowFileChooser`.
+ * Unified AI-first streaming download & file-upload subsystem for [HeadlessBrowserEngine]:
+ *  - Single unified primary storage policy: EVERY download (AI `download`, AI `click`, or manual
+ *    tap in headed mode) streams directly into `<workspace>/downloads/` (or caller's `outputPath`)
+ *    via an atomic `.part` file so the AI always gets a readable `hostPath` / `guestPath`.
+ *  - Optional public `Download/` export via `saveToPublicDownload=true` or one-tap "Save to Download"
+ *    action on the UI banner ([exportDownloadToPublic]), using `MediaStore.Downloads` ([AppFileExport.export]).
+ *  - Dynamic storage safety limit based on available disk space (up to 4 GiB, preserving >= 256 MiB free),
+ *    eliminating artificial 100 MiB / 32 MiB hard ceilings.
+ *  - Supports `http://`, `https://` (inheriting session cookies, extra headers, UA, Referer, persisting
+ *    `Set-Cookie` across up to 10 redirects, with automatic in-page `fetch()` streaming fallback on 401/403/405),
+ *    `data:` URIs, `<a download>` links, and CSP-proof chunked `WebMessage` streaming for `blob:` URLs
+ *    (~1 MB peak RAM regardless of file size).
+ *  - Live progress %, transfer speed, and user/AI cancellation ([cancelDownload]).
+ *  - Supports silent AI file upload (`action="upload"`) and interactive Android system file picker
+ *    ([BrowserFileChooserBridge]) via `WebChromeClient.onShowFileChooser`.
  */
 
-internal const val MAX_HTTP_DOWNLOAD_BYTES: Long = 100L * 1024L * 1024L // 100 MiB safety cap
-internal const val MAX_INLINE_DOWNLOAD_BYTES: Int = 32 * 1024 * 1024 // 32 MiB cap for blob:/data:
-private const val MAX_DOWNLOAD_REDIRECTS = 8
+internal const val MIN_DOWNLOAD_CAP_BYTES: Long = 100L * 1024L * 1024L // 100 MiB floor
+internal const val DEFAULT_MAX_DOWNLOAD_BYTES: Long = 4L * 1024L * 1024L * 1024L // 4 GiB cap
+internal const val MIN_FREE_DISK_RESERVE_BYTES: Long = 256L * 1024L * 1024L // 256 MiB headroom
+internal const val MAX_INLINE_DATA_URI_BYTES: Int = 64 * 1024 * 1024 // 64 MiB for single-string data: URIs
+private const val MAX_DOWNLOAD_REDIRECTS = 10
 private const val DOWNLOAD_CONNECT_TIMEOUT_MS = 15_000
 private const val DOWNLOAD_READ_TIMEOUT_MS = 30_000
+private const val PROGRESS_UI_THROTTLE_MS = 200L
+private const val PENDING_TARGET_TTL_MS = 60_000L
 
-private val browserDownloadExecutor = Executors.newFixedThreadPool(2) { r ->
+private val browserDownloadExecutor = Executors.newFixedThreadPool(3) { r ->
     Thread(r, "pi-browser-dl").apply { isDaemon = true }
+}
+
+/**
+ * Single-threaded ordered I/O executor for chunked WebMessage blob/fetch streams so chunks are
+ * strictly written in arrival order off the UI thread with zero race conditions.
+ */
+private val blobStreamIoExecutor = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "pi-browser-blob-io").apply { isDaemon = true }
 }
 
 /**
@@ -149,14 +166,40 @@ internal fun isAllowedDownloadScheme(rawUrl: String?): Boolean {
     return scheme == "http" || scheme == "https" || scheme == "blob" || scheme == "data"
 }
 
+/**
+ * Unified AI-first download storage policy:
+ * Primary copy ALWAYS lands in workspace (`<workspace>/downloads/` or explicit `outputPath`).
+ * Public `Download/` export is strictly opt-in via `explicitSaveToPublic == true` (or manual
+ * user click on the banner's "Save to Download" button after completion).
+ */
 internal fun shouldSaveDownloadToPublicDir(
-    fromUser: Boolean,
-    explicitSaveToPublic: Boolean?,
-    explicitOutputPath: String?,
-): Boolean {
-    if (explicitSaveToPublic != null) return explicitSaveToPublic
-    if (!explicitOutputPath.isNullOrBlank()) return false
-    return fromUser
+    fromUser: Boolean = false,
+    explicitSaveToPublic: Boolean? = null,
+    explicitOutputPath: String? = null,
+): Boolean = explicitSaveToPublic == true
+
+/**
+ * Pure storage-budget computation: leaves at least [MIN_FREE_DISK_RESERVE_BYTES] (256 MiB) free,
+ * clamped between [MIN_DOWNLOAD_CAP_BYTES] (100 MiB) and [DEFAULT_MAX_DOWNLOAD_BYTES] (4 GiB).
+ */
+internal fun computeSafeMaxDownloadBytesFromAvailable(availableBytes: Long): Long {
+    if (availableBytes <= 0L) return MIN_DOWNLOAD_CAP_BYTES
+    val usable = (availableBytes - MIN_FREE_DISK_RESERVE_BYTES).coerceAtLeast(MIN_DOWNLOAD_CAP_BYTES)
+    return usable.coerceAtMost(DEFAULT_MAX_DOWNLOAD_BYTES)
+}
+
+internal fun computeSafeMaxDownloadBytes(targetDir: File?): Long {
+    val probe = targetDir?.let { dir ->
+        var cur: File? = dir
+        while (cur != null && !cur.exists()) {
+            cur = cur.parentFile
+        }
+        cur
+    } ?: return 2L * 1024L * 1024L * 1024L
+    return runCatching {
+        val avail = StatFs(probe.absolutePath).availableBytes
+        computeSafeMaxDownloadBytesFromAvailable(avail)
+    }.getOrDefault(2L * 1024L * 1024L * 1024L)
 }
 
 internal fun inferDownloadFilename(
@@ -247,6 +290,9 @@ internal fun extensionForMime(rawMime: String?): String? {
         "application/zip", "application/x-zip-compressed" -> "zip"
         "application/gzip" -> "gz"
         "application/vnd.android.package-archive" -> "apk"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
         "text/plain" -> "txt"
         "text/html" -> "html"
         "text/csv" -> "csv"
@@ -272,7 +318,7 @@ internal data class ParsedDataUri(
     val bytes: ByteArray,
 )
 
-internal fun parseDataUriPayload(dataUri: String, maxBytes: Int = MAX_INLINE_DOWNLOAD_BYTES): ParsedDataUri? {
+internal fun parseDataUriPayload(dataUri: String, maxBytes: Int = MAX_INLINE_DATA_URI_BYTES): ParsedDataUri? {
     if (!dataUri.startsWith("data:", ignoreCase = true)) return null
     val commaIdx = dataUri.indexOf(',')
     if (commaIdx < 5) return null
@@ -314,6 +360,16 @@ internal fun resolveUniqueDownloadFile(dir: File, safeName: String): File {
 
 // ------------------------------------------------ Engine Download Integration ----
 
+private fun HeadlessBrowserEngine.consumePendingDownloadTarget(session: BrowserSession): PendingDownloadTarget? {
+    val now = System.currentTimeMillis()
+    val own = session.pendingDownloadTarget.getAndSet(null)
+    if (own != null && now - own.createdAtMs <= PENDING_TARGET_TTL_MS) return own
+    val parent = session.parentSessionId?.let { sessions[it] } ?: return null
+    val parentTarget = parent.pendingDownloadTarget.getAndSet(null)
+    if (parentTarget != null && now - parentTarget.createdAtMs <= PENDING_TARGET_TTL_MS) return parentTarget
+    return null
+}
+
 internal fun HeadlessBrowserEngine.recordDownload(session: BrowserSession, record: BrowserDownloadRecord) {
     synchronized(session.downloads) {
         if (session.downloads.size >= MAX_DOWNLOAD_LOG) session.downloads.removeFirst()
@@ -325,13 +381,139 @@ internal fun HeadlessBrowserEngine.recordDownload(session: BrowserSession, recor
     }
     session.latestTriggeredDownload.set(record)
     session.pendingDownloadLatch.getAndSet(null)?.countDown()
+
+    // Forward download trigger to parent session so `download(ref=...)` catches target="_blank" downloads.
+    val parent = session.parentSessionId?.let { sessions[it] }
+    if (parent != null && !parent.destroyed) {
+        synchronized(parent.downloads) {
+            if (parent.downloads.size >= MAX_DOWNLOAD_LOG) parent.downloads.removeFirst()
+            parent.downloads.addLast(record)
+        }
+        parent.latestTriggeredDownload.set(record)
+        parent.pendingDownloadLatch.getAndSet(null)?.countDown()
+    }
+
     latestDownloadNotice = record.toUiNotice()
     publishUiState()
 }
 
 internal fun HeadlessBrowserEngine.updateDownloadNotice(record: BrowserDownloadRecord) {
-    latestDownloadNotice = record.toUiNotice()
-    publishUiState()
+    val current = latestDownloadNotice
+    if (current == null || current.id == record.id || record.status != "downloading") {
+        latestDownloadNotice = record.toUiNotice()
+        publishUiState()
+    }
+}
+
+private fun HeadlessBrowserEngine.findDownloadRecordById(downloadId: String): BrowserDownloadRecord? {
+    val id = downloadId.trim()
+    if (id.isEmpty()) return null
+    synchronized(recentDownloads) {
+        recentDownloads.lastOrNull { it.id == id }?.let { return it }
+    }
+    for (s in sessions.values) {
+        synchronized(s.downloads) {
+            s.downloads.lastOrNull { it.id == id }?.let { return it }
+        }
+    }
+    return null
+}
+
+/**
+ * Cancels an in-flight download by [downloadId], disconnecting HTTP sockets or aborting JS
+ * chunked blob transfers, cleaning up any `.part` temporary file, and updating UI state.
+ */
+internal fun HeadlessBrowserEngine.cancelDownloadImpl(downloadId: String): Boolean {
+    val record = findDownloadRecordById(downloadId) ?: return false
+    if (record.status != "downloading") return false
+    record.cancelled.set(true)
+    record.status = "cancelled"
+    record.speedBytesPerSec = 0L
+    record.error = "已取消下载。"
+    runCatching { record.activeConnection?.disconnect() }
+    record.activeConnection = null
+
+    val transferId = record.activeTransferId
+    if (!transferId.isNullOrBlank()) {
+        val session = sessions[record.sessionId]
+        if (session != null) {
+            blobStreamIoExecutor.execute {
+                val stream = session.activeBlobStreams.remove(transferId)
+                if (stream != null) {
+                    runCatching { stream.out.close() }
+                    runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+                }
+            }
+            if (!session.destroyed && !session.renderProcessGone) {
+                val qId = JSONObject.quote(transferId)
+                mainHandler.post {
+                    runCatching {
+                        session.webView.evaluateJavascript(
+                            "if(typeof window.__piCancelBlobTransfer==='function'){window.__piCancelBlobTransfer($qId);}",
+                            null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    record.doneLatch.countDown()
+    updateDownloadNotice(record)
+    return true
+}
+
+/**
+ * Exports a completed workspace download to Android's public `Download/` directory via MediaStore
+ * so the user can see/open it in the system Files app with one tap.
+ */
+internal fun HeadlessBrowserEngine.exportDownloadToPublicImpl(context: Context, downloadId: String): Boolean {
+    val record = findDownloadRecordById(downloadId) ?: return false
+    if (record.publicDownloadUri != null) {
+        updateDownloadNotice(record)
+        return true
+    }
+    val hostPath = record.hostPath?.takeIf { it.isNotBlank() } ?: return false
+    val srcFile = File(hostPath)
+    if (!srcFile.isFile) return false
+    return runCatching {
+        val exported = AppFileExport.export(
+            context = context.applicationContext,
+            name = record.filename,
+            text = null,
+            base64 = null,
+            mimeType = record.mimeType,
+            sourceFile = srcFile,
+        )
+        val uri = exported.optString("uri").takeIf { it.isNotBlank() } ?: return false
+        record.publicDownloadUri = uri
+        record.contentUri = uri
+        updateDownloadNotice(record)
+        true
+    }.getOrDefault(false)
+}
+
+private fun HeadlessBrowserEngine.maybeCloseBlankPopupDownloadTab(session: BrowserSession, downloadUrl: String) {
+    val parentId = session.parentSessionId ?: return
+    if (session.destroyed || session.renderProcessGone) return
+    val curUrl = session.currentUrl.trim()
+    val isBlankOrDownloadOnly = curUrl.isEmpty() ||
+        curUrl.equals("about:blank", ignoreCase = true) ||
+        curUrl == downloadUrl
+    if (!isBlankOrDownloadOnly) return
+    mainHandler.postDelayed({
+        if (session.destroyed) return@postDelayed
+        val stillBlank = session.currentUrl.isBlank() ||
+            session.currentUrl.equals("about:blank", ignoreCase = true) ||
+            session.currentUrl == downloadUrl
+        if (!stillBlank) return@postDelayed
+        if (session.activeBlobStreams.isNotEmpty()) return@postDelayed
+        if (activeOverlaySessionId == session.id && sessions.containsKey(parentId)) {
+            activeOverlaySessionId = parentId
+            lastActiveSessionId = parentId
+        }
+        destroySession(session.id)
+        publishUiState()
+    }, 350L)
 }
 
 internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
@@ -343,8 +525,6 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
     mimeType: String?,
 ) {
     if (!isAllowedDownloadScheme(url)) return
-    val fromUser = session.isHeaded && (userTakeover || pendingUserRequestHolder != null || session.userOpened)
-    val saveToPublic = shouldSaveDownloadToPublicDir(fromUser = fromUser, explicitSaveToPublic = null, explicitOutputPath = null)
 
     if (url.startsWith("blob:", ignoreCase = true)) {
         val suggested = inferDownloadFilename(url, contentDisposition, mimeType, fallbackPrefix = "blob")
@@ -354,7 +534,7 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
         val triggerJs = """
             (() => {
               if (typeof window.__piFetchBlobDownload === 'function') {
-                window.__piFetchBlobDownload($qUrl, $qName, $qMime, ${if (fromUser) "true" else "false"});
+                window.__piFetchBlobDownload($qUrl, $qName, $qMime);
               }
             })()
         """.trimIndent()
@@ -365,6 +545,14 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
         }
         return
     }
+
+    val pendingTarget = consumePendingDownloadTarget(session)
+    val explicitOutputPath = pendingTarget?.outputPath
+    val saveToPublic = shouldSaveDownloadToPublicDir(
+        explicitSaveToPublic = pendingTarget?.saveToPublicDownload,
+        explicitOutputPath = explicitOutputPath,
+    )
+    val requestCwd = pendingTarget?.requestCwd ?: session.requestCwd
 
     val suggestedName = inferDownloadFilename(url, contentDisposition, mimeType)
     val effectiveMime = mimeType?.substringBefore(';')?.trim()
@@ -377,15 +565,18 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
         url = url,
         filename = suggestedName,
         mimeType = effectiveMime,
-        target = if (saveToPublic) "public_download" else "workspace",
-        fromUser = fromUser,
+        target = "workspace",
     )
     recordDownload(session, record)
 
-    val referer = session.currentUrl.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+    val referer = session.currentUrl
+        .takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        ?: session.parentSessionId?.let { sessions[it]?.currentUrl }
+            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
     val ua = userAgent?.takeIf { it.isNotBlank() }
         ?: runCatching { session.webView.settings.userAgentString }.getOrNull()
-    val requestCwd = session.requestCwd
+
+    maybeCloseBlankPopupDownloadTab(session, url)
 
     browserDownloadExecutor.execute {
         executeDownloadToRecord(
@@ -395,13 +586,337 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
             userAgent = ua,
             referer = referer,
             requestCwd = requestCwd,
-            explicitOutputPath = null,
+            explicitOutputPath = explicitOutputPath,
             alsoExportToPublic = saveToPublic,
-            publicOnly = saveToPublic,
+            allowInPageFallback = true,
         )
     }
 }
 
+/**
+ * Triggered when JS intercepts `<a download="custom.ext" href="https://...">` so the HTML
+ * `download` attribute filename is preserved instead of being stripped by WebView.
+ */
+internal fun HeadlessBrowserEngine.onHttpDownloadIntent(
+    appContext: Context,
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val url = msg.optString("url").trim()
+    if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return
+    val rawFilename = msg.optString("filename").trim()
+    val disposition = if (rawFilename.isNotEmpty()) "attachment; filename=\"$rawFilename\"" else null
+    val ua = runCatching { session.webView.settings.userAgentString }.getOrNull()
+    onWebViewDownloadTriggered(
+        appContext = appContext,
+        session = session,
+        url = url,
+        userAgent = ua,
+        contentDisposition = disposition,
+        mimeType = null,
+    )
+}
+
+/**
+ * Triggered when JS intercepts `<a download="file.png" href="data:...">`.
+ */
+internal fun HeadlessBrowserEngine.onDataDownloadPayload(
+    appContext: Context,
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val dataUrl = msg.optString("url").trim()
+    if (!dataUrl.startsWith("data:", ignoreCase = true)) return
+    val rawName = msg.optString("filename").trim()
+    val disposition = if (rawName.isNotEmpty()) "attachment; filename=\"$rawName\"" else null
+    onWebViewDownloadTriggered(
+        appContext = appContext,
+        session = session,
+        url = dataUrl,
+        userAgent = null,
+        contentDisposition = disposition,
+        mimeType = null,
+    )
+}
+
+// ------------------------------------------------ Chunked WebMessage Streaming (blob: / fetch) ----
+
+internal fun HeadlessBrowserEngine.onBlobStreamStart(
+    appContext: Context,
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val transferId = msg.optString("transferId").trim().ifEmpty {
+        "tr_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    }
+    val url = msg.optString("url", "blob:").trim()
+    val rawName = msg.optString("filename").trim()
+    val rawMime = msg.optString("mimeType").trim()
+        .takeIf { it.isNotEmpty() && it != "*/*" }
+        ?: "application/octet-stream"
+    val totalBytes = msg.optLong("totalBytes", -1L)
+    val existingRecordId = msg.optString("recordId").trim().takeIf { it.isNotEmpty() }
+
+    val pendingTarget = consumePendingDownloadTarget(session)
+    val explicitOutputPath = pendingTarget?.outputPath
+    val saveToPublic = shouldSaveDownloadToPublicDir(
+        explicitSaveToPublic = pendingTarget?.saveToPublicDownload,
+        explicitOutputPath = explicitOutputPath,
+    )
+    val requestCwd = pendingTarget?.requestCwd ?: session.requestCwd
+
+    val safeName = inferDownloadFilename(
+        url = url,
+        contentDisposition = if (rawName.isNotEmpty()) "attachment; filename=\"$rawName\"" else null,
+        mimeType = rawMime,
+        fallbackPrefix = "blob",
+    )
+    val effectiveMime = if (rawMime == "application/octet-stream") {
+        AppFileExport.mimeTypeForFileName(safeName)
+    } else {
+        rawMime
+    }
+
+    val record = existingRecordId?.let { findDownloadRecordById(it) } ?: BrowserDownloadRecord(
+        id = "dl_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+        sessionId = session.id,
+        url = url,
+        filename = safeName,
+        mimeType = effectiveMime,
+        totalBytes = totalBytes,
+        target = "workspace",
+    ).also { rec ->
+        rec.activeTransferId = transferId
+        recordDownload(session, rec)
+    }
+
+    if (existingRecordId != null) {
+        record.activeTransferId = transferId
+        if (totalBytes > 0L) record.totalBytes = totalBytes
+        if (rawName.isNotEmpty()) record.filename = safeName
+        if (effectiveMime != "application/octet-stream") record.mimeType = effectiveMime
+        record.bytes = 0L
+        record.status = "downloading"
+        updateDownloadNotice(record)
+    }
+
+    blobStreamIoExecutor.execute {
+        try {
+            if (record.cancelled.get()) return@execute
+            val (outFile, maxBytes) = MediaPathResolver.withRequestCwd(appContext, requestCwd) {
+                val target = if (!explicitOutputPath.isNullOrBlank()) {
+                    MediaPathResolver.resolveOutputFile(appContext, explicitOutputPath, record.filename)
+                } else {
+                    val dlDir = MediaPathResolver.resolveOutputDir(appContext, null, "downloads")
+                    resolveUniqueDownloadFile(dlDir, record.filename)
+                }
+                target.parentFile?.mkdirs()
+                target to computeSafeMaxDownloadBytes(target.parentFile)
+            }
+            if (totalBytes > 0L && totalBytes > maxBytes) {
+                throw IOException("文件大小（${totalBytes / (1024 * 1024)} MB）超过当前可用空间安全上限（${maxBytes / (1024 * 1024)} MB）。")
+            }
+            val partFile = File(outFile.parentFile, ".${outFile.name}.part")
+            val out = BufferedOutputStream(FileOutputStream(partFile), FILE_BUFFER_BYTES)
+            val stream = ActiveBlobStream(
+                transferId = transferId,
+                sessionId = session.id,
+                record = record,
+                targetFile = outFile,
+                partFile = partFile,
+                out = out,
+                saveToPublicDownload = saveToPublic,
+                maxBytes = maxBytes,
+            )
+            session.activeBlobStreams[transferId] = stream
+        } catch (t: Throwable) {
+            record.status = "failed"
+            record.error = t.message ?: t::class.java.simpleName
+            record.doneLatch.countDown()
+            updateDownloadNotice(record)
+            val qId = JSONObject.quote(transferId)
+            mainHandler.post {
+                if (!session.destroyed && !session.renderProcessGone) {
+                    runCatching {
+                        session.webView.evaluateJavascript(
+                            "if(typeof window.__piCancelBlobTransfer==='function'){window.__piCancelBlobTransfer($qId);}",
+                            null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun HeadlessBrowserEngine.onBlobStreamChunk(
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val transferId = msg.optString("transferId").trim()
+    val base64 = msg.optString("base64", "")
+    if (transferId.isEmpty() || base64.isEmpty()) return
+
+    blobStreamIoExecutor.execute {
+        val stream = session.activeBlobStreams[transferId] ?: return@execute
+        val record = stream.record
+        if (record.cancelled.get()) {
+            session.activeBlobStreams.remove(transferId)
+            runCatching { stream.out.close() }
+            runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+            return@execute
+        }
+        try {
+            val bytes = Base64.getDecoder().decode(base64)
+            val nextBytes = record.bytes + bytes.size.toLong()
+            if (nextBytes > stream.maxBytes) {
+                throw IOException("下载体积超过可用空间安全上限（${stream.maxBytes / (1024 * 1024)} MB）。")
+            }
+            stream.out.write(bytes)
+            record.bytes = nextBytes
+            val now = System.currentTimeMillis()
+            val elapsedMs = (now - stream.startedAtMs).coerceAtLeast(1L)
+            record.speedBytesPerSec = (nextBytes * 1000L) / elapsedMs
+            if (now - stream.lastUiPublishMs >= PROGRESS_UI_THROTTLE_MS) {
+                stream.lastUiPublishMs = now
+                updateDownloadNotice(record)
+            }
+        } catch (t: Throwable) {
+            session.activeBlobStreams.remove(transferId)
+            runCatching { stream.out.close() }
+            runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+            if (!record.cancelled.get()) {
+                record.status = "failed"
+                record.error = t.message ?: t::class.java.simpleName
+                record.doneLatch.countDown()
+                updateDownloadNotice(record)
+            }
+        }
+    }
+}
+
+internal fun HeadlessBrowserEngine.onBlobStreamEnd(
+    appContext: Context,
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val transferId = msg.optString("transferId").trim()
+    if (transferId.isEmpty()) return
+
+    blobStreamIoExecutor.execute {
+        val stream = session.activeBlobStreams.remove(transferId) ?: return@execute
+        val record = stream.record
+        try {
+            stream.out.flush()
+            stream.out.close()
+            if (record.cancelled.get()) {
+                runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+                return@execute
+            }
+            val finalFile = stream.targetFile
+            if (!stream.partFile.renameTo(finalFile)) {
+                stream.partFile.inputStream().use { inp ->
+                    BufferedOutputStream(FileOutputStream(finalFile), FILE_BUFFER_BYTES).use { out ->
+                        inp.copyTo(out, FILE_BUFFER_BYTES)
+                    }
+                }
+                runCatching { stream.partFile.delete() }
+            }
+            val finalSize = finalFile.length()
+            record.bytes = finalSize
+            if (record.totalBytes <= 0L) record.totalBytes = finalSize
+            record.speedBytesPerSec = 0L
+            record.filename = finalFile.name
+            record.hostPath = finalFile.absolutePath
+            record.guestPath = MediaPathResolver.toGuestPath(appContext, finalFile)
+            record.activeTransferId = null
+            if (stream.saveToPublicDownload) {
+                runCatching {
+                    val exported = AppFileExport.export(
+                        context = appContext,
+                        name = finalFile.name,
+                        text = null,
+                        base64 = null,
+                        mimeType = record.mimeType,
+                        sourceFile = finalFile,
+                    )
+                    record.publicDownloadUri = exported.optString("uri").takeIf { it.isNotBlank() }
+                    record.contentUri = record.publicDownloadUri
+                }
+            }
+            record.status = "completed"
+        } catch (t: Throwable) {
+            runCatching { stream.out.close() }
+            runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+            if (!record.cancelled.get()) {
+                record.status = "failed"
+                record.error = t.message ?: t::class.java.simpleName
+            }
+        } finally {
+            record.activeTransferId = null
+            record.doneLatch.countDown()
+            updateDownloadNotice(record)
+        }
+    }
+}
+
+internal fun HeadlessBrowserEngine.onBlobStreamError(
+    session: BrowserSession,
+    msg: JSONObject,
+) {
+    val transferId = msg.optString("transferId").trim()
+    val error = msg.optString("error").trim().ifEmpty { "无法读取下载流内容。" }
+    val url = msg.optString("url", "blob:").trim()
+    val filename = msg.optString("filename").trim().ifEmpty { "blob_download" }
+    val existingRecordId = msg.optString("recordId").trim().takeIf { it.isNotEmpty() }
+
+    blobStreamIoExecutor.execute {
+        val stream = if (transferId.isNotEmpty()) session.activeBlobStreams.remove(transferId) else null
+        if (stream != null) {
+            runCatching { stream.out.close() }
+            runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+            val record = stream.record
+            record.activeTransferId = null
+            if (!record.cancelled.get()) {
+                record.status = "failed"
+                record.error = error
+                record.speedBytesPerSec = 0L
+                record.doneLatch.countDown()
+                updateDownloadNotice(record)
+            }
+            return@execute
+        }
+        val existing = existingRecordId?.let { findDownloadRecordById(it) }
+        if (existing != null) {
+            existing.activeTransferId = null
+            if (!existing.cancelled.get()) {
+                existing.status = "failed"
+                existing.error = error
+                existing.speedBytesPerSec = 0L
+                existing.doneLatch.countDown()
+                updateDownloadNotice(existing)
+            }
+            return@execute
+        }
+        // Stream failed before blob_start (e.g., revoked blob URL); emit a single failed record.
+        val record = BrowserDownloadRecord(
+            id = "dl_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+            sessionId = session.id,
+            url = url,
+            filename = sanitizeDownloadFilenameSegment(filename).ifEmpty { "blob_download" },
+            mimeType = "application/octet-stream",
+            status = "failed",
+            target = "workspace",
+            error = error,
+        )
+        record.doneLatch.countDown()
+        recordDownload(session, record)
+    }
+}
+
+/**
+ * Legacy single-message blob fallback kept for compatibility with small inline payloads.
+ */
 internal fun HeadlessBrowserEngine.onBlobDownloadPayload(
     appContext: Context,
     session: BrowserSession,
@@ -410,11 +925,15 @@ internal fun HeadlessBrowserEngine.onBlobDownloadPayload(
     val url = msg.optString("url", "blob:")
     val rawName = msg.optString("filename").trim()
     val rawMime = msg.optString("mimeType").trim().ifEmpty { "application/octet-stream" }
-    val fromUser = msg.optBoolean("fromUser", false) ||
-        (session.isHeaded && (userTakeover || pendingUserRequestHolder != null || session.userOpened))
     val error = msg.optString("error").trim()
     val base64 = msg.optString("base64", "")
-    val saveToPublic = shouldSaveDownloadToPublicDir(fromUser = fromUser, explicitSaveToPublic = null, explicitOutputPath = null)
+    val pendingTarget = consumePendingDownloadTarget(session)
+    val explicitOutputPath = pendingTarget?.outputPath
+    val saveToPublic = shouldSaveDownloadToPublicDir(
+        explicitSaveToPublic = pendingTarget?.saveToPublicDownload,
+        explicitOutputPath = explicitOutputPath,
+    )
+    val requestCwd = pendingTarget?.requestCwd ?: session.requestCwd
     val safeName = inferDownloadFilename(
         url = url,
         contentDisposition = if (rawName.isNotEmpty()) "attachment; filename=\"$rawName\"" else null,
@@ -427,8 +946,7 @@ internal fun HeadlessBrowserEngine.onBlobDownloadPayload(
         url = url,
         filename = safeName,
         mimeType = rawMime,
-        target = if (saveToPublic) "public_download" else "workspace",
-        fromUser = fromUser,
+        target = "workspace",
     )
     recordDownload(session, record)
     if (error.isNotEmpty() || base64.isEmpty()) {
@@ -438,21 +956,16 @@ internal fun HeadlessBrowserEngine.onBlobDownloadPayload(
         updateDownloadNotice(record)
         return
     }
-    val requestCwd = session.requestCwd
     browserDownloadExecutor.execute {
         try {
             val decoded = Base64.getDecoder().decode(base64)
-            if (decoded.size > MAX_INLINE_DOWNLOAD_BYTES) {
-                throw IOException("blob 文件超过 ${MAX_INLINE_DOWNLOAD_BYTES / (1024 * 1024)} MB 限制。")
-            }
             commitBytesToRecord(
                 appContext = appContext,
                 record = record,
                 bytes = decoded,
                 requestCwd = requestCwd,
-                explicitOutputPath = null,
+                explicitOutputPath = explicitOutputPath,
                 alsoExportToPublic = saveToPublic,
-                publicOnly = saveToPublic,
             )
         } catch (t: Throwable) {
             record.status = "failed"
@@ -470,38 +983,266 @@ private fun HeadlessBrowserEngine.commitBytesToRecord(
     requestCwd: String?,
     explicitOutputPath: String?,
     alsoExportToPublic: Boolean,
-    publicOnly: Boolean,
 ) {
     MediaPathResolver.withRequestCwd(appContext, requestCwd) {
-        if (publicOnly) {
-            val tmpFile = File.createTempFile("pi_br_dl_", ".tmp", appContext.cacheDir)
-            try {
-                BufferedOutputStream(FileOutputStream(tmpFile), FILE_BUFFER_BYTES).use { it.write(bytes) }
+        val outFile = if (!explicitOutputPath.isNullOrBlank()) {
+            MediaPathResolver.resolveOutputFile(appContext, explicitOutputPath, record.filename)
+        } else {
+            val dlDir = MediaPathResolver.resolveOutputDir(appContext, null, "downloads")
+            resolveUniqueDownloadFile(dlDir, record.filename)
+        }
+        outFile.parentFile?.mkdirs()
+        val partFile = File(outFile.parentFile, ".${outFile.name}.part")
+        try {
+            BufferedOutputStream(FileOutputStream(partFile), FILE_BUFFER_BYTES).use { it.write(bytes) }
+            if (!partFile.renameTo(outFile)) {
+                partFile.inputStream().use { inp ->
+                    BufferedOutputStream(FileOutputStream(outFile), FILE_BUFFER_BYTES).use { out ->
+                        inp.copyTo(out, FILE_BUFFER_BYTES)
+                    }
+                }
+                runCatching { partFile.delete() }
+            }
+        } catch (t: Throwable) {
+            runCatching { if (partFile.exists()) partFile.delete() }
+            throw t
+        }
+        val size = outFile.length()
+        record.bytes = size
+        record.totalBytes = size
+        record.speedBytesPerSec = 0L
+        record.filename = outFile.name
+        record.hostPath = outFile.absolutePath
+        record.guestPath = MediaPathResolver.toGuestPath(appContext, outFile)
+        if (alsoExportToPublic) {
+            runCatching {
                 val exported = AppFileExport.export(
                     context = appContext,
-                    name = record.filename,
+                    name = outFile.name,
                     text = null,
                     base64 = null,
                     mimeType = record.mimeType,
-                    sourceFile = tmpFile,
+                    sourceFile = outFile,
                 )
-                record.bytes = exported.optLong("bytes", bytes.size.toLong())
-                record.filename = exported.optString("displayName", record.filename)
-                record.contentUri = exported.optString("uri").takeIf { it.isNotBlank() }
-                record.publicDownloadUri = record.contentUri
-                record.status = "completed"
-            } finally {
-                runCatching { tmpFile.delete() }
+                record.publicDownloadUri = exported.optString("uri").takeIf { it.isNotBlank() }
+                record.contentUri = record.publicDownloadUri
             }
-        } else {
-            val outFile = if (!explicitOutputPath.isNullOrBlank()) {
-                MediaPathResolver.resolveOutputFile(appContext, explicitOutputPath, record.filename)
-            } else {
-                val dlDir = MediaPathResolver.resolveOutputDir(appContext, null, "downloads")
-                resolveUniqueDownloadFile(dlDir, record.filename)
+        }
+        record.status = "completed"
+    }
+    record.doneLatch.countDown()
+    updateDownloadNotice(record)
+}
+
+private fun persistResponseCookies(cm: android.webkit.CookieManager, url: String, conn: HttpURLConnection) {
+    runCatching {
+        val headers = conn.headerFields ?: return
+        for ((key, values) in headers) {
+            if (key != null && key.equals("Set-Cookie", ignoreCase = true) && values != null) {
+                for (cookie in values) {
+                    if (!cookie.isNullOrBlank()) {
+                        cm.setCookie(url, cookie)
+                    }
+                }
             }
-            BufferedOutputStream(FileOutputStream(outFile), FILE_BUFFER_BYTES).use { it.write(bytes) }
-            record.bytes = outFile.length()
+        }
+        cm.flush()
+    }
+}
+
+private fun HeadlessBrowserEngine.triggerInPageFetchFallback(
+    session: BrowserSession,
+    record: BrowserDownloadRecord,
+    url: String,
+): Boolean {
+    if (session.destroyed || session.renderProcessGone || !session.supportsWebMessageListener) return false
+    val transferId = "ft_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    record.activeTransferId = transferId
+    val qUrl = JSONObject.quote(url)
+    val qName = JSONObject.quote(record.filename)
+    val qId = JSONObject.quote(transferId)
+    val qRecId = JSONObject.quote(record.id)
+    val js = """
+        (() => {
+          if (typeof window.__piStreamFetchDownload === 'function') {
+            window.__piStreamFetchDownload($qUrl, $qName, $qId, $qRecId);
+          }
+        })()
+    """.trimIndent()
+    mainHandler.post {
+        if (!session.destroyed && !session.renderProcessGone) {
+            runCatching { session.webView.evaluateJavascript(js, null) }
+        }
+    }
+    return true
+}
+
+private fun HeadlessBrowserEngine.executeDownloadToRecord(
+    appContext: Context,
+    session: BrowserSession,
+    record: BrowserDownloadRecord,
+    userAgent: String?,
+    referer: String?,
+    requestCwd: String?,
+    explicitOutputPath: String?,
+    alsoExportToPublic: Boolean,
+    allowInPageFallback: Boolean,
+) {
+    var handedOffToInPageFetch = false
+    var partFile: File? = null
+    try {
+        if (record.cancelled.get()) return
+        if (record.url.startsWith("data:", ignoreCase = true)) {
+            val parsed = parseDataUriPayload(record.url)
+                ?: throw IOException("无法解码 data: 下载链接或体积超过限制。")
+            if (record.mimeType == "application/octet-stream" && parsed.mimeType.isNotBlank()) {
+                record.mimeType = parsed.mimeType
+            }
+            commitBytesToRecord(
+                appContext = appContext,
+                record = record,
+                bytes = parsed.bytes,
+                requestCwd = requestCwd,
+                explicitOutputPath = explicitOutputPath,
+                alsoExportToPublic = alsoExportToPublic,
+            )
+            return
+        }
+
+        var currentUrl = record.url
+        var conn: HttpURLConnection? = null
+        val cm = session.cookieManager()
+        val extraHeadersSnapshot = HashMap(session.extraHeaders)
+        var hops = 0
+        while (hops <= MAX_DOWNLOAD_REDIRECTS) {
+            if (record.cancelled.get()) return
+            if (!isAllowedDownloadScheme(currentUrl) ||
+                !(currentUrl.startsWith("http://", true) || currentUrl.startsWith("https://", true))
+            ) {
+                throw IOException("拒绝重定向到非 HTTP(S) 协议：$currentUrl")
+            }
+            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = DOWNLOAD_CONNECT_TIMEOUT_MS
+                readTimeout = DOWNLOAD_READ_TIMEOUT_MS
+                requestMethod = "GET"
+                if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                for ((hk, hv) in extraHeadersSnapshot) {
+                    if (hk.isNotBlank() && !hk.equals("Cookie", ignoreCase = true)) {
+                        setRequestProperty(hk, hv)
+                    }
+                }
+                val cookieHeader = runCatching { cm.getCookie(currentUrl) }.getOrNull()
+                if (!cookieHeader.isNullOrBlank()) setRequestProperty("Cookie", cookieHeader)
+            }
+            record.activeConnection = c
+            val code = c.responseCode
+            persistResponseCookies(cm, currentUrl, c)
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val loc = c.getHeaderField("Location")?.trim().orEmpty()
+                c.disconnect()
+                record.activeConnection = null
+                if (loc.isEmpty()) throw IOException("重定向缺少 Location 头（HTTP $code）。")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                hops++
+                continue
+            }
+            conn = c
+            break
+        }
+        val activeConn = conn ?: throw IOException("下载重定向次数过多。")
+        try {
+            val status = activeConn.responseCode
+            if (status in setOf(401, 403, 405) && allowInPageFallback) {
+                activeConn.disconnect()
+                record.activeConnection = null
+                if (triggerInPageFetchFallback(session, record, currentUrl)) {
+                    handedOffToInPageFetch = true
+                    return
+                }
+            }
+            if (status !in 200..299) {
+                throw IOException("HTTP $status ${activeConn.responseMessage.orEmpty()}".trim())
+            }
+            val serverDisposition = activeConn.getHeaderField("Content-Disposition")
+            val serverMime = activeConn.contentType?.substringBefore(';')?.trim()
+            if (!serverMime.isNullOrBlank() && serverMime != "*/*") {
+                record.mimeType = serverMime
+            }
+            if (!serverDisposition.isNullOrBlank() || currentUrl != record.url) {
+                record.filename = inferDownloadFilename(currentUrl, serverDisposition, record.mimeType)
+            }
+            val expectedLen = activeConn.contentLengthLong
+            if (expectedLen > 0L) {
+                record.totalBytes = expectedLen
+            }
+
+            // Resolve final destination upfront so we stream directly to `.part` on the target filesystem
+            // with zero temp-cache double-copy!
+            val (outFile, maxBytes) = MediaPathResolver.withRequestCwd(appContext, requestCwd) {
+                val dest = if (!explicitOutputPath.isNullOrBlank()) {
+                    MediaPathResolver.resolveOutputFile(appContext, explicitOutputPath, record.filename)
+                } else {
+                    val dlDir = MediaPathResolver.resolveOutputDir(appContext, null, "downloads")
+                    resolveUniqueDownloadFile(dlDir, record.filename)
+                }
+                dest.parentFile?.mkdirs()
+                dest to computeSafeMaxDownloadBytes(dest.parentFile)
+            }
+            if (expectedLen > 0L && expectedLen > maxBytes) {
+                throw IOException("文件大小（${expectedLen / (1024 * 1024)} MB）超过当前可用空间安全上限（${maxBytes / (1024 * 1024)} MB）。")
+            }
+
+            val localPart = File(outFile.parentFile, ".${outFile.name}.part")
+            partFile = localPart
+            val startedAt = System.currentTimeMillis()
+            var lastUiMs = 0L
+            var total = 0L
+            updateDownloadNotice(record)
+
+            activeConn.inputStream.use { input ->
+                BufferedOutputStream(FileOutputStream(localPart), FILE_BUFFER_BYTES).use { out ->
+                    val buf = ByteArray(FILE_BUFFER_BYTES)
+                    while (true) {
+                        if (record.cancelled.get()) {
+                            return
+                        }
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        total += read.toLong()
+                        if (total > maxBytes) {
+                            throw IOException("下载体积超过当前可用空间安全上限（${maxBytes / (1024 * 1024)} MB）。")
+                        }
+                        out.write(buf, 0, read)
+                        record.bytes = total
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = (now - startedAt).coerceAtLeast(1L)
+                        record.speedBytesPerSec = (total * 1000L) / elapsedMs
+                        if (now - lastUiMs >= PROGRESS_UI_THROTTLE_MS) {
+                            lastUiMs = now
+                            updateDownloadNotice(record)
+                        }
+                    }
+                }
+            }
+            if (record.cancelled.get()) return
+            if (total <= 0L) throw IOException("服务器返回空文件（0 bytes）。")
+
+            if (!localPart.renameTo(outFile)) {
+                localPart.inputStream().use { inp ->
+                    BufferedOutputStream(FileOutputStream(outFile), FILE_BUFFER_BYTES).use { out ->
+                        inp.copyTo(out, FILE_BUFFER_BYTES)
+                    }
+                }
+                runCatching { localPart.delete() }
+            }
+            partFile = null
+
+            val finalSize = outFile.length()
+            record.bytes = finalSize
+            if (record.totalBytes <= 0L) record.totalBytes = finalSize
+            record.speedBytesPerSec = 0L
             record.filename = outFile.name
             record.hostPath = outFile.absolutePath
             record.guestPath = MediaPathResolver.toGuestPath(appContext, outFile)
@@ -520,172 +1261,26 @@ private fun HeadlessBrowserEngine.commitBytesToRecord(
                 }
             }
             record.status = "completed"
-        }
-    }
-    record.doneLatch.countDown()
-    updateDownloadNotice(record)
-}
-
-private fun HeadlessBrowserEngine.executeDownloadToRecord(
-    appContext: Context,
-    session: BrowserSession,
-    record: BrowserDownloadRecord,
-    userAgent: String?,
-    referer: String?,
-    requestCwd: String?,
-    explicitOutputPath: String?,
-    alsoExportToPublic: Boolean,
-    publicOnly: Boolean,
-) {
-    try {
-        if (record.url.startsWith("data:", ignoreCase = true)) {
-            val parsed = parseDataUriPayload(record.url)
-                ?: throw IOException("无法解码 data: 下载链接或体积超过限制。")
-            if (record.mimeType == "application/octet-stream" && parsed.mimeType.isNotBlank()) {
-                record.mimeType = parsed.mimeType
-            }
-            commitBytesToRecord(
-                appContext = appContext,
-                record = record,
-                bytes = parsed.bytes,
-                requestCwd = requestCwd,
-                explicitOutputPath = explicitOutputPath,
-                alsoExportToPublic = alsoExportToPublic,
-                publicOnly = publicOnly,
-            )
-            return
-        }
-
-        val tmpFile = File.createTempFile("pi_br_dl_", ".part", appContext.cacheDir)
-        try {
-            var currentUrl = record.url
-            var conn: HttpURLConnection? = null
-            val cm = session.cookieManager()
-            var hops = 0
-            while (hops <= MAX_DOWNLOAD_REDIRECTS) {
-                if (!isAllowedDownloadScheme(currentUrl) ||
-                    !(currentUrl.startsWith("http://", true) || currentUrl.startsWith("https://", true))
-                ) {
-                    throw IOException("拒绝重定向到非 HTTP(S) 协议：$currentUrl")
-                }
-                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = DOWNLOAD_CONNECT_TIMEOUT_MS
-                    readTimeout = DOWNLOAD_READ_TIMEOUT_MS
-                    requestMethod = "GET"
-                    if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
-                    if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-                    val cookieHeader = runCatching { cm.getCookie(currentUrl) }.getOrNull()
-                    if (!cookieHeader.isNullOrBlank()) setRequestProperty("Cookie", cookieHeader)
-                }
-                val code = c.responseCode
-                if (code in setOf(301, 302, 303, 307, 308)) {
-                    val loc = c.getHeaderField("Location")?.trim().orEmpty()
-                    c.disconnect()
-                    if (loc.isEmpty()) throw IOException("重定向缺少 Location 头（HTTP $code）。")
-                    currentUrl = URL(URL(currentUrl), loc).toString()
-                    hops++
-                    continue
-                }
-                conn = c
-                break
-            }
-            val activeConn = conn ?: throw IOException("下载重定向次数过多。")
-            try {
-                val status = activeConn.responseCode
-                if (status !in 200..299) {
-                    throw IOException("HTTP $status ${activeConn.responseMessage.orEmpty()}".trim())
-                }
-                val serverDisposition = activeConn.getHeaderField("Content-Disposition")
-                val serverMime = activeConn.contentType?.substringBefore(';')?.trim()
-                if (!serverMime.isNullOrBlank() && serverMime != "*/*") {
-                    record.mimeType = serverMime
-                }
-                if (!serverDisposition.isNullOrBlank() || currentUrl != record.url) {
-                    record.filename = inferDownloadFilename(currentUrl, serverDisposition, record.mimeType)
-                }
-                val expectedLen = activeConn.contentLengthLong
-                if (expectedLen > MAX_HTTP_DOWNLOAD_BYTES) {
-                    throw IOException("文件大小（${expectedLen / (1024 * 1024)} MB）超过单次下载上限（${MAX_HTTP_DOWNLOAD_BYTES / (1024 * 1024)} MB）。")
-                }
-                var total = 0L
-                activeConn.inputStream.use { input ->
-                    BufferedOutputStream(FileOutputStream(tmpFile), FILE_BUFFER_BYTES).use { out ->
-                        val buf = ByteArray(FILE_BUFFER_BYTES)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            total += read.toLong()
-                            if (total > MAX_HTTP_DOWNLOAD_BYTES) {
-                                throw IOException("下载体积超过 ${MAX_HTTP_DOWNLOAD_BYTES / (1024 * 1024)} MB 上限。")
-                            }
-                            out.write(buf, 0, read)
-                        }
-                    }
-                }
-                if (total <= 0L) throw IOException("服务器返回空文件（0 bytes）。")
-                MediaPathResolver.withRequestCwd(appContext, requestCwd) {
-                    if (publicOnly) {
-                        val exported = AppFileExport.export(
-                            context = appContext,
-                            name = record.filename,
-                            text = null,
-                            base64 = null,
-                            mimeType = record.mimeType,
-                            sourceFile = tmpFile,
-                        )
-                        record.bytes = exported.optLong("bytes", total)
-                        record.filename = exported.optString("displayName", record.filename)
-                        record.contentUri = exported.optString("uri").takeIf { it.isNotBlank() }
-                        record.publicDownloadUri = record.contentUri
-                        record.status = "completed"
-                    } else {
-                        val outFile = if (!explicitOutputPath.isNullOrBlank()) {
-                            MediaPathResolver.resolveOutputFile(appContext, explicitOutputPath, record.filename)
-                        } else {
-                            val dlDir = MediaPathResolver.resolveOutputDir(appContext, null, "downloads")
-                            resolveUniqueDownloadFile(dlDir, record.filename)
-                        }
-                        if (!tmpFile.renameTo(outFile)) {
-                            tmpFile.inputStream().use { inp ->
-                                BufferedOutputStream(FileOutputStream(outFile), FILE_BUFFER_BYTES).use { out ->
-                                    inp.copyTo(out, FILE_BUFFER_BYTES)
-                                }
-                            }
-                        }
-                        record.bytes = outFile.length()
-                        record.filename = outFile.name
-                        record.hostPath = outFile.absolutePath
-                        record.guestPath = MediaPathResolver.toGuestPath(appContext, outFile)
-                        if (alsoExportToPublic) {
-                            runCatching {
-                                val exported = AppFileExport.export(
-                                    context = appContext,
-                                    name = outFile.name,
-                                    text = null,
-                                    base64 = null,
-                                    mimeType = record.mimeType,
-                                    sourceFile = outFile,
-                                )
-                                record.publicDownloadUri = exported.optString("uri").takeIf { it.isNotBlank() }
-                                record.contentUri = record.publicDownloadUri
-                            }
-                        }
-                        record.status = "completed"
-                    }
-                }
-            } finally {
-                activeConn.disconnect()
-            }
         } finally {
-            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            record.activeConnection = null
+            runCatching { activeConn.disconnect() }
         }
     } catch (t: Throwable) {
-        record.status = "failed"
-        record.error = t.message ?: t::class.java.simpleName
+        if (!record.cancelled.get()) {
+            record.status = "failed"
+            record.speedBytesPerSec = 0L
+            record.error = t.message ?: t::class.java.simpleName
+        }
     } finally {
-        record.doneLatch.countDown()
-        updateDownloadNotice(record)
+        partFile?.let { pf ->
+            if (record.status != "completed" && pf.exists()) {
+                runCatching { pf.delete() }
+            }
+        }
+        if (!handedOffToInPageFetch) {
+            record.doneLatch.countDown()
+            updateDownloadNotice(record)
+        }
     }
 }
 
@@ -699,7 +1294,8 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
     val outputPath = spec.optString("outputPath").trim().takeIf { it.isNotEmpty() }
     val saveToPublic = spec.optBoolean("saveToPublicDownload", false)
-    val timeoutMs = spec.optLong("timeoutMs", 30_000L).coerceIn(2_000L, 120_000L)
+    val timeoutMs = spec.optLong("timeoutMs", 45_000L).coerceIn(2_000L, 300_000L)
+    val requestCwd = MediaPathResolver.currentRequestCwd() ?: session.requestCwd
 
     if (rawUrl.isEmpty() && ref == null && selector == null) {
         throw DeviceActionException(
@@ -707,7 +1303,7 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
         )
     }
 
-    // Mode A: Direct authenticated download using the session's cookies, UA, and Referer.
+    // Mode A: Direct authenticated download using the session's cookies, extra headers, UA, and Referer.
     if (rawUrl.isNotEmpty()) {
         if (!isAllowedDownloadScheme(rawUrl)) {
             throw DeviceActionException(
@@ -715,6 +1311,56 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             )
         }
         val suggestedName = inferDownloadFilename(rawUrl, null, null)
+
+        // Sub-mode A1: blob: URLs — register PendingDownloadTarget and let onBlobStreamStart create
+        // the single authoritative BrowserDownloadRecord (no duplicate zombie record!).
+        if (rawUrl.startsWith("blob:", ignoreCase = true)) {
+            val triggerLatch = CountDownLatch(1)
+            val prevRec = session.latestTriggeredDownload.get()
+            session.pendingDownloadLatch.set(triggerLatch)
+            session.pendingDownloadTarget.set(
+                PendingDownloadTarget(
+                    outputPath = outputPath,
+                    saveToPublicDownload = saveToPublic,
+                    requestCwd = requestCwd,
+                ),
+            )
+            val qUrl = JSONObject.quote(rawUrl)
+            val qName = JSONObject.quote(suggestedName)
+            mainHandler.post {
+                if (!session.destroyed && !session.renderProcessGone) {
+                    runCatching {
+                        session.webView.evaluateJavascript(
+                            "if(typeof window.__piFetchBlobDownload==='function'){window.__piFetchBlobDownload($qUrl,$qName,'');}",
+                            null,
+                        )
+                    }
+                }
+            }
+            val startDeadline = System.currentTimeMillis() + timeoutMs
+            val triggered = triggerLatch.await(timeoutMs.coerceAtMost(20_000L), TimeUnit.MILLISECONDS)
+            session.pendingDownloadLatch.compareAndSet(triggerLatch, null)
+            val blobRec = session.latestTriggeredDownload.get()?.takeIf { it !== prevRec }
+            if (!triggered || blobRec == null) {
+                session.pendingDownloadTarget.set(null)
+                return JSONObject().apply {
+                    put("sessionId", session.id)
+                    put("url", rawUrl)
+                    put("ok", false)
+                    put("downloaded", false)
+                    put("error", "等待 blob 下载超时（可能 blob URL 已被页面释放，建议改用 download(ref=...) 直接点击下载按钮）。")
+                }
+            }
+            val remaining = (startDeadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
+            val completed = blobRec.doneLatch.await(remaining, TimeUnit.MILLISECONDS)
+            return blobRec.toJson().apply {
+                put("downloaded", blobRec.status == "completed")
+                if (!completed) put("timedOut", true)
+                if (blobRec.status == "failed" || blobRec.status == "cancelled") put("ok", false)
+            }
+        }
+
+        // Sub-mode A2: http(s): / data: direct streaming download
         val record = BrowserDownloadRecord(
             id = "dl_${UUID.randomUUID().toString().replace("-", "").take(8)}",
             sessionId = session.id,
@@ -722,7 +1368,6 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             filename = suggestedName,
             mimeType = AppFileExport.mimeTypeForFileName(suggestedName),
             target = "workspace",
-            fromUser = false,
         )
         recordDownload(session, record)
         val referer = session.currentUrl.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
@@ -736,30 +1381,6 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             latch.await(1_500L, TimeUnit.MILLISECONDS)
             uaVal
         }
-        val requestCwd = MediaPathResolver.currentRequestCwd() ?: session.requestCwd
-        if (rawUrl.startsWith("blob:", ignoreCase = true)) {
-            val triggerLatch = CountDownLatch(1)
-            session.pendingDownloadLatch.set(triggerLatch)
-            val qUrl = JSONObject.quote(rawUrl)
-            val qName = JSONObject.quote(suggestedName)
-            mainHandler.post {
-                if (!session.destroyed && !session.renderProcessGone) {
-                    runCatching {
-                        session.webView.evaluateJavascript(
-                            "if(typeof window.__piFetchBlobDownload==='function'){window.__piFetchBlobDownload($qUrl,$qName,'',false);}",
-                            null,
-                        )
-                    }
-                }
-            }
-            triggerLatch.await(timeoutMs.coerceAtMost(15_000L), TimeUnit.MILLISECONDS)
-            val blobRec = session.latestTriggeredDownload.get()
-            if (blobRec != null && blobRec !== record) {
-                blobRec.doneLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
-                return blobRec.toJson()
-            }
-            return record.toJson().put("ok", false).put("error", "等待 blob 下载超时。")
-        }
 
         browserDownloadExecutor.execute {
             executeDownloadToRecord(
@@ -771,22 +1392,31 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
                 requestCwd = requestCwd,
                 explicitOutputPath = outputPath,
                 alsoExportToPublic = saveToPublic,
-                publicOnly = false,
+                allowInPageFallback = true,
             )
         }
         val completed = record.doneLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
         val out = record.toJson()
+        out.put("downloaded", record.status == "completed")
         if (!completed) {
             out.put("timedOut", true)
         }
-        if (record.status == "failed") out.put("ok", false)
+        if (record.status == "failed" || record.status == "cancelled") out.put("ok", false)
         return out
     }
 
-    // Mode B: Click ref/selector and wait for WebView's DownloadListener / blob bridge to fire.
+    // Mode B: Click ref/selector and wait for DownloadListener / <a download> / blob stream to fire.
     val triggerLatch = CountDownLatch(1)
     val prevRec = session.latestTriggeredDownload.get()
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
     session.pendingDownloadLatch.set(triggerLatch)
+    session.pendingDownloadTarget.set(
+        PendingDownloadTarget(
+            outputPath = outputPath,
+            saveToPublicDownload = saveToPublic,
+            requestCwd = requestCwd,
+        ),
+    )
     val clickRes = try {
         val clickSpec = JSONObject().apply {
             put("sessionId", session.id)
@@ -797,16 +1427,20 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
         clickImpl(clickSpec)
     } catch (t: Throwable) {
         session.pendingDownloadLatch.compareAndSet(triggerLatch, null)
+        session.pendingDownloadTarget.set(null)
         throw t
     }
     if (!clickRes.optBoolean("clicked", false)) {
         session.pendingDownloadLatch.compareAndSet(triggerLatch, null)
+        session.pendingDownloadTarget.set(null)
         return clickRes.put("downloaded", false)
     }
-    val triggered = triggerLatch.await(timeoutMs.coerceAtMost(15_000L), TimeUnit.MILLISECONDS)
+    val triggerWaitMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+    val triggered = triggerLatch.await(triggerWaitMs, TimeUnit.MILLISECONDS)
     session.pendingDownloadLatch.compareAndSet(triggerLatch, null)
     val dlRec = session.latestTriggeredDownload.get()?.takeIf { it !== prevRec }
     if (!triggered || dlRec == null) {
+        session.pendingDownloadTarget.set(null)
         return JSONObject().apply {
             put("sessionId", session.id)
             put("ok", false)
@@ -815,52 +1449,50 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             put("hint", "点击目标元素后未触发浏览器下载；如果是直接链接可读取 href 后调用 web_browser(action=\"download\", url=...)。")
         }
     }
-    val finished = dlRec.doneLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
-    // Optional post-move if caller provided explicit outputPath or saveToPublicDownload=true.
-    if (finished && dlRec.status == "completed" && dlRec.hostPath != null) {
-        val src = File(dlRec.hostPath!!)
-        if (src.isFile) {
-            if (outputPath != null) {
-                runCatching {
-                    val dest = MediaPathResolver.resolveOutputFile(context, outputPath, dlRec.filename)
-                    if (dest.canonicalPath != src.canonicalPath) {
-                        src.copyTo(dest, overwrite = true)
-                        src.delete()
-                        dlRec.hostPath = dest.absolutePath
-                        dlRec.guestPath = MediaPathResolver.toGuestPath(context, dest)
-                        dlRec.filename = dest.name
-                    }
-                }
-            }
-            if (saveToPublic && dlRec.publicDownloadUri == null) {
-                runCatching {
-                    val exported = AppFileExport.export(
-                        context = context,
-                        name = dlRec.filename,
-                        text = null,
-                        base64 = null,
-                        mimeType = dlRec.mimeType,
-                        sourceFile = File(dlRec.hostPath!!),
-                    )
-                    dlRec.publicDownloadUri = exported.optString("uri").takeIf { it.isNotBlank() }
-                    dlRec.contentUri = dlRec.publicDownloadUri
-                }
-            }
-        }
-    }
+    val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+    val finished = dlRec.doneLatch.await(remainingMs, TimeUnit.MILLISECONDS)
     return dlRec.toJson().apply {
         put("downloaded", dlRec.status == "completed")
         if (!finished) put("timedOut", true)
-        if (dlRec.status == "failed") put("ok", false)
+        if (dlRec.status == "failed" || dlRec.status == "cancelled") put("ok", false)
     }
 }
 
-internal fun HeadlessBrowserEngine.downloadsImpl(spec: JSONObject): JSONObject {
+internal fun HeadlessBrowserEngine.downloadsImpl(context: Context, spec: JSONObject): JSONObject {
+    val downloadAction = spec.optString("downloadAction").trim().lowercase(Locale.US)
+    val downloadId = spec.optString("downloadId").trim()
+
+    if (downloadAction == "cancel") {
+        if (downloadId.isEmpty()) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "downloadAction=\"cancel\" 需要提供 downloadId。"))
+        }
+        val cancelled = cancelDownloadImpl(downloadId)
+        val rec = findDownloadRecordById(downloadId)
+        return JSONObject().apply {
+            put("cancelled", cancelled)
+            put("downloadId", downloadId)
+            if (rec != null) put("download", rec.toJson())
+        }
+    }
+
+    if (downloadAction == "export") {
+        if (downloadId.isEmpty()) {
+            throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "downloadAction=\"export\" 需要提供 downloadId。"))
+        }
+        val exported = exportDownloadToPublicImpl(context, downloadId)
+        val rec = findDownloadRecordById(downloadId)
+        return JSONObject().apply {
+            put("exported", exported)
+            put("downloadId", downloadId)
+            if (rec != null) put("download", rec.toJson())
+        }
+    }
+
     val sessionId = spec.optString("sessionId").trim()
     val session = if (sessionId.isNotEmpty()) requireSession(sessionId) else resolveActiveSessionOrNull()
-    val clear = spec.optBoolean("clear", false)
+    val clear = spec.optBoolean("clear", false) || downloadAction == "clear"
     val waitForLatest = spec.optBoolean("waitForLatest", false)
-    val timeoutMs = spec.optLong("timeoutMs", 20_000L).coerceIn(1_000L, 60_000L)
+    val timeoutMs = spec.optLong("timeoutMs", 20_000L).coerceIn(1_000L, 120_000L)
     val limit = spec.optInt("limit", 50).coerceIn(1, 100)
 
     if (waitForLatest) {

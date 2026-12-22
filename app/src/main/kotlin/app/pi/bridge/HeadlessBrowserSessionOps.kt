@@ -330,6 +330,11 @@ internal fun HeadlessBrowserEngine.freezeSessionOnMain(session: BrowserSession) 
     if (session.destroyed || session.renderProcessGone || session.isHeaded || session.frozen) return
     if (pendingUserRequestHolder?.info?.sessionId == session.id) return
     runCatching { session.webView.onPause() }
+    synchronized(session.readerLock) {
+        session.lastHardwareFrame.getAndSet(null)?.let { old ->
+            runCatching { if (!old.isRecycled) old.recycle() }
+        }
+    }
     session.frozen = true
     publishUiState()
 }
@@ -649,7 +654,10 @@ internal fun HeadlessBrowserEngine.createSession(
         val msgBridge = MsgBridge(UUID.randomUUID().toString().replace("-", ""))
         val supportsWebMsg = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         val supportsDocStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        val runtimeInitJs = buildBrowserRuntimeInitScript(WEB_MSG_BRIDGE_NAME, msgBridge.secret, stealth)
+        val isDesktop = userAgent.isNullOrBlank() ||
+            userAgent.equals("desktop", ignoreCase = true) ||
+            (!userAgent.equals("mobile", ignoreCase = true) && !userAgent.equals("default", ignoreCase = true))
+        val runtimeInitJs = buildBrowserRuntimeInitScript(WEB_MSG_BRIDGE_NAME, msgBridge.secret, stealth, desktop = isDesktop)
         val activeActivity = PiActivityTracker.currentActivity()
         var hostContext: Context = appContext
 
@@ -737,6 +745,7 @@ internal fun HeadlessBrowserEngine.createSession(
                                     }
                                 }
                                 val targetObj = matched ?: JSONObject().also { fresh ->
+                                    fresh.put("id", "req_${s.networkReqSeq.incrementAndGet()}")
                                     fresh.put("url", respUrl)
                                     fresh.put("method", respMethod.ifEmpty { "GET" })
                                     fresh.put("isMainFrame", false)
@@ -753,6 +762,15 @@ internal fun HeadlessBrowserEngine.createSession(
                                 msg.optJSONObject("responseHeaders")?.takeIf { it.length() > 0 }?.let {
                                     targetObj.put("responseHeaders", it)
                                 }
+                                msg.optString("requestBody").takeIf { it.isNotEmpty() }?.let {
+                                    targetObj.put("requestBody", it.take(4096))
+                                }
+                                msg.optString("body").takeIf { it.isNotEmpty() }?.let {
+                                    targetObj.put("body", it.take(65536))
+                                    if (msg.optBoolean("bodyTruncated", false)) {
+                                        targetObj.put("bodyTruncated", true)
+                                    }
+                                }
                                 msg.optString("bodyPreview").takeIf { it.isNotEmpty() }?.let {
                                     targetObj.put("bodyPreview", it.take(4096))
                                 }
@@ -761,6 +779,12 @@ internal fun HeadlessBrowserEngine.createSession(
                                 }
                             }
                         }
+                        "blob_start" -> onBlobStreamStart(appContext, s, msg)
+                        "blob_chunk" -> onBlobStreamChunk(s, msg)
+                        "blob_end" -> onBlobStreamEnd(appContext, s, msg)
+                        "blob_error" -> onBlobStreamError(s, msg)
+                        "http_download_intent" -> onHttpDownloadIntent(appContext, s, msg)
+                        "data_download" -> onDataDownloadPayload(appContext, s, msg)
                         "blob_download" -> onBlobDownloadPayload(appContext, s, msg)
                     }
                 }
@@ -1120,11 +1144,13 @@ internal fun HeadlessBrowserEngine.createSession(
                         } else {
                             null
                         }
+                        val reqId = sess?.let { "req_${it.networkReqSeq.incrementAndGet()}" } ?: "req_0"
                         if (matchedRule != null) {
                             synchronized(netLog) {
                                 if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
                                 netLog.addLast(
                                     JSONObject().apply {
+                                        put("id", reqId)
                                         put("url", reqUrl)
                                         put("method", reqMethod)
                                         put("isMainFrame", request.isForMainFrame)
@@ -1167,6 +1193,7 @@ internal fun HeadlessBrowserEngine.createSession(
                                 if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
                                 netLog.addLast(
                                     JSONObject().apply {
+                                        put("id", reqId)
                                         put("url", reqUrl)
                                         put("method", reqMethod)
                                         put("isMainFrame", request.isForMainFrame)
@@ -1195,6 +1222,7 @@ internal fun HeadlessBrowserEngine.createSession(
                             if (netLog.size >= MAX_NETWORK_LOG) netLog.removeFirst()
                             netLog.addLast(
                                 JSONObject().apply {
+                                    put("id", reqId)
                                     put("url", reqUrl)
                                     put("method", reqMethod)
                                     put("isMainFrame", request.isForMainFrame)
@@ -1212,7 +1240,10 @@ internal fun HeadlessBrowserEngine.createSession(
 
                     override fun onPageStarted(view: WebView, startedUrl: String?, favicon: Bitmap?) {
                         val s = sessionHolder.get() ?: return
-                        if (!startedUrl.isNullOrEmpty()) s.currentUrl = startedUrl
+                        if (!startedUrl.isNullOrEmpty()) {
+                            s.currentUrl = startedUrl
+                            s.recordVisitedOrigin(startedUrl)
+                        }
                         s.lastError = null
                         s.lastSnapshotTree = null
                         s.lastNetworkEventMs = System.currentTimeMillis()
@@ -1249,7 +1280,10 @@ internal fun HeadlessBrowserEngine.createSession(
 
                     override fun onPageFinished(view: WebView, finishedUrl: String?) {
                         sessionHolder.get()?.let { s ->
-                            if (!finishedUrl.isNullOrEmpty()) s.currentUrl = finishedUrl
+                            if (!finishedUrl.isNullOrEmpty()) {
+                                s.currentUrl = finishedUrl
+                                s.recordVisitedOrigin(finishedUrl)
+                            }
                             val t = runCatching { view.title }.getOrNull()
                             if (!t.isNullOrBlank()) s.title = t
                             if (s.isHeaded && s.desktopMode) {
@@ -1404,10 +1438,6 @@ internal fun HeadlessBrowserEngine.createSession(
             } else {
                 layoutOffscreenWebView(webView, width, height)
             }
-
-            val isDesktop = userAgent.isNullOrBlank() ||
-                userAgent.equals("desktop", ignoreCase = true) ||
-                (!userAgent.equals("mobile", ignoreCase = true) && !userAgent.equals("default", ignoreCase = true))
 
             val s = BrowserSession(
                 id = id,

@@ -87,6 +87,9 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
     vpY: Double,
     viewportWidth: Double,
     viewportHeight: Double,
+    vpOffsetX: Double = 0.0,
+    vpOffsetY: Double = 0.0,
+    vpScale: Double = 1.0,
 ) {
     if (session.destroyed || session.renderProcessGone) return
     val latch = CountDownLatch(1)
@@ -96,8 +99,11 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
             val wv = session.webView
             val viewW = (if (session.isHeaded) wv.width.takeIf { it > 0 } else null) ?: session.width
             val viewH = (if (session.isHeaded) wv.height.takeIf { it > 0 } else null) ?: session.height
-            val px = (vpX * viewW.toDouble() / viewportWidth.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewW - 1).coerceAtLeast(0).toFloat())
-            val py = (vpY * viewH.toDouble() / viewportHeight.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewH - 1).coerceAtLeast(0).toFloat())
+            val scale = vpScale.takeIf { it.isFinite() && it > 0.05 } ?: 1.0
+            val adjX = (vpX - vpOffsetX) * scale
+            val adjY = (vpY - vpOffsetY) * scale
+            val px = (adjX * viewW.toDouble() / viewportWidth.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewW - 1).coerceAtLeast(0).toFloat())
+            val py = (adjY * viewH.toDouble() / viewportHeight.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewH - 1).coerceAtLeast(0).toFloat())
             val downTime = SystemClock.uptimeMillis()
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
             val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, px, py, 0)
@@ -115,63 +121,92 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
     latch.await(2_000L, TimeUnit.MILLISECONDS)
 }
 
-internal fun HeadlessBrowserEngine.buildTargetResolveJs(ref: String?, selector: String?): String {
+internal fun HeadlessBrowserEngine.buildTargetResolveJs(
+    ref: String?,
+    selector: String?,
+    varPrefix: String = "",
+): String {
+    val elVar = if (varPrefix.isEmpty()) "el" else "${varPrefix}El"
+    val oxVar = if (varPrefix.isEmpty()) "__ox" else "__${varPrefix}_ox"
+    val oyVar = if (varPrefix.isEmpty()) "__oy" else "__${varPrefix}_oy"
+    val frameVar = if (varPrefix.isEmpty()) "__frame" else "__${varPrefix}_frame"
+    val reboundVar = if (varPrefix.isEmpty()) "__rebound" else "__${varPrefix}_rebound"
+    val reasonVar = if (varPrefix.isEmpty()) "__resolveReason" else "__${varPrefix}_resolveReason"
+    val hintVar = if (varPrefix.isEmpty()) "__resolveHint" else "__${varPrefix}_resolveHint"
+    val ns = if (varPrefix.isEmpty()) "" else "${varPrefix}_"
+
     val defaultReason = JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")
     val defaultHint = JSONObject.quote(
         if (ref != null) "Unknown ref. Call snapshot() first to get active element refs."
-        else "No element matched selector across main document or same-origin iframes.",
+        else "No element matched selector across main document, open Shadow DOM, or same-origin iframes.",
     )
     val refJs = if (ref != null) {
         val qRef = JSONObject.quote(ref)
         """
-            const __refMap = window.__piBrowserRefs;
-            if (__refMap && typeof __refMap.get === 'function') {
-              const __entry = __refMap.get($qRef);
-              const __cand = __entry && __entry.el ? __entry.el : __entry;
-              if (__cand && __cand.isConnected) {
-                el = __cand;
-                __ox = (__entry && typeof __entry.ox === 'number') ? __entry.ox : 0;
-                __oy = (__entry && typeof __entry.oy === 'number') ? __entry.oy : 0;
-                __frame = (__entry && __entry.frame) ? __entry.frame : '';
-              } else if (__entry) {
-                __resolveReason = 'stale_ref';
-                __resolveHint = 'Element ref detached after DOM re-render. Call snapshot() to refresh refs.';
-                // Unique (role, name) auto-heal inside the same document (agent-browser pattern).
+            const __${ns}refMap = window.__piBrowserRefs;
+            if (__${ns}refMap && typeof __${ns}refMap.get === 'function') {
+              const __${ns}entry = __${ns}refMap.get($qRef);
+              const __${ns}cand = __${ns}entry && __${ns}entry.el ? __${ns}entry.el : __${ns}entry;
+              if (__${ns}cand && __${ns}cand.isConnected) {
+                $elVar = __${ns}cand;
+                $oxVar = (__${ns}entry && typeof __${ns}entry.ox === 'number') ? __${ns}entry.ox : 0;
+                $oyVar = (__${ns}entry && typeof __${ns}entry.oy === 'number') ? __${ns}entry.oy : 0;
+                $frameVar = (__${ns}entry && __${ns}entry.frame) ? __${ns}entry.frame : '';
+              } else if (__${ns}entry) {
+                $reasonVar = 'stale_ref';
+                $hintVar = 'Element ref detached after DOM re-render. Call snapshot() to refresh refs.';
+                // Shadow-DOM-piercing unique (role, name) auto-heal inside the same document.
                 try {
-                  const __wantRole = __entry.role || '';
-                  const __wantName = (__entry.name || '').trim();
-                  const __doc = __entry.doc || document;
-                  const __win = __entry.win || __doc.defaultView || window;
-                  if (__wantName && __doc && __doc.querySelectorAll) {
-                    const __pool = __doc.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex],[contenteditable="true"],[onclick]');
-                    const __matches = [];
-                    for (let i = 0; i < __pool.length && __matches.length < 2; i++) {
-                      const __n = __pool[i];
-                      const __r = __n.getBoundingClientRect();
-                      if (!__r || __r.width < 2 || __r.height < 2) continue;
-                      const __cs = __win.getComputedStyle(__n);
-                      if (__cs.display === 'none' || __cs.visibility === 'hidden') continue;
-                      const __tag = __n.tagName || '';
-                      const __nRole = (__n.getAttribute('role') || '').toLowerCase()
-                        || (__tag === 'A' ? 'link' : __tag === 'BUTTON' ? 'button' : __tag === 'SELECT' ? 'combobox' : __tag === 'TEXTAREA' ? 'textbox' : __tag === 'INPUT' ? ((__n.type || 'text').toLowerCase()) : '');
-                      if (__wantRole && __nRole && __nRole !== __wantRole) continue;
-                      const __nName = (
-                        __n.getAttribute('aria-label') ||
-                        __n.getAttribute('placeholder') ||
-                        __n.getAttribute('title') ||
-                        __n.innerText ||
-                        __n.textContent ||
-                        ''
-                      ).replace(/\s+/g, ' ').trim();
-                      if (__nName === __wantName) __matches.push(__n);
-                    }
-                    if (__matches.length === 1) {
-                      el = __matches[0];
-                      __entry.el = el;
-                      __ox = typeof __entry.ox === 'number' ? __entry.ox : 0;
-                      __oy = typeof __entry.oy === 'number' ? __entry.oy : 0;
-                      __frame = __entry.frame || '';
-                      __rebound = true;
+                  const __${ns}wantRole = __${ns}entry.role || '';
+                  const __${ns}wantName = (__${ns}entry.name || '').trim();
+                  const __${ns}wantLower = __${ns}wantName.toLowerCase();
+                  const __${ns}doc = __${ns}entry.doc || document;
+                  const __${ns}win = __${ns}entry.win || __${ns}doc.defaultView || window;
+                  if (__${ns}wantName && __${ns}doc) {
+                    const __${ns}exact = [];
+                    const __${ns}fuzzy = [];
+                    const __${ns}sel = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable="true"],[onclick]';
+                    const __${ns}scanRoot = (rootNode, depth) => {
+                      if (!rootNode || depth > 6 || __${ns}exact.length >= 2) return;
+                      const list = rootNode.querySelectorAll ? rootNode.querySelectorAll(__${ns}sel) : [];
+                      for (let i = 0; i < list.length && __${ns}exact.length < 2; i++) {
+                        const __n = list[i];
+                        const __r = __n.getBoundingClientRect();
+                        if (!__r || __r.width < 2 || __r.height < 2) continue;
+                        const __cs = __${ns}win.getComputedStyle(__n);
+                        if (__cs.display === 'none' || __cs.visibility === 'hidden') continue;
+                        const __tag = __n.tagName || '';
+                        const __nRole = (__n.getAttribute('role') || '').toLowerCase()
+                          || (__tag === 'A' ? 'link' : __tag === 'BUTTON' ? 'button' : __tag === 'SELECT' ? 'combobox' : __tag === 'TEXTAREA' ? 'textbox' : __tag === 'INPUT' ? ((__n.type || 'text').toLowerCase()) : '');
+                        if (__${ns}wantRole && __nRole && __nRole !== __${ns}wantRole) continue;
+                        const __nName = (
+                          __n.getAttribute('aria-label') ||
+                          __n.getAttribute('placeholder') ||
+                          __n.getAttribute('title') ||
+                          __n.innerText ||
+                          __n.textContent ||
+                          ''
+                        ).replace(/\s+/g, ' ').trim();
+                        if (__nName === __${ns}wantName) {
+                          __${ns}exact.push(__n);
+                        } else if (__${ns}wantLower.length >= 3 && __${ns}fuzzy.length < 2 && __nName.toLowerCase().includes(__${ns}wantLower)) {
+                          __${ns}fuzzy.push(__n);
+                        }
+                      }
+                      const allEls = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
+                      for (let j = 0; j < allEls.length && __${ns}exact.length < 2; j++) {
+                        if (allEls[j].shadowRoot) __${ns}scanRoot(allEls[j].shadowRoot, depth + 1);
+                      }
+                    };
+                    __${ns}scanRoot(__${ns}doc, 0);
+                    const __${ns}winner = __${ns}exact.length === 1 ? __${ns}exact[0] : (__${ns}exact.length === 0 && __${ns}fuzzy.length === 1 ? __${ns}fuzzy[0] : null);
+                    if (__${ns}winner) {
+                      $elVar = __${ns}winner;
+                      __${ns}entry.el = $elVar;
+                      $oxVar = typeof __${ns}entry.ox === 'number' ? __${ns}entry.ox : 0;
+                      $oyVar = typeof __${ns}entry.oy === 'number' ? __${ns}entry.oy : 0;
+                      $frameVar = __${ns}entry.frame || '';
+                      $reboundVar = true;
                     }
                   }
                 } catch (_) {}
@@ -184,9 +219,9 @@ internal fun HeadlessBrowserEngine.buildTargetResolveJs(ref: String?, selector: 
     val selJs = if (selector != null) {
         val qSel = JSONObject.quote(selector)
         """
-            if (!el) {
-              const __q = $qSel;
-              const __pierce = (rootDoc, query) => {
+            if (!$elVar) {
+              const __${ns}q = $qSel;
+              const __${ns}pierce = (rootDoc, query) => {
                 const __parts = query.split('>>>').map(p => p.trim()).filter(Boolean);
                 let __cur = rootDoc;
                 let __accX = 0;
@@ -216,10 +251,23 @@ internal fun HeadlessBrowserEngine.buildTargetResolveJs(ref: String?, selector: 
                 }
                 return null;
               };
-              const __findInFrames = (doc, query, ox, oy, depth) => {
-                if (!doc || depth > 3) return null;
+              const __${ns}findInShadow = (rootNode, query, depth) => {
+                if (!rootNode || depth > 5) return null;
                 let hit = null;
-                try { hit = doc.querySelector(query); } catch (_) {}
+                try { hit = rootNode.querySelector ? rootNode.querySelector(query) : null; } catch (_) {}
+                if (hit) return hit;
+                const nodes = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
+                for (let i = 0; i < nodes.length; i++) {
+                  if (nodes[i].shadowRoot) {
+                    const sub = __${ns}findInShadow(nodes[i].shadowRoot, query, depth + 1);
+                    if (sub) return sub;
+                  }
+                }
+                return null;
+              };
+              const __${ns}findInFrames = (doc, query, ox, oy, depth) => {
+                if (!doc || depth > 3) return null;
+                const hit = __${ns}findInShadow(doc, query, 0);
                 if (hit) return { el: hit, ox, oy, frame: depth > 0 ? (doc.defaultView?.frameElement?.id ? ('#' + doc.defaultView.frameElement.id) : 'iframe') : '' };
                 const iframes = doc.querySelectorAll ? doc.querySelectorAll('iframe, frame') : [];
                 for (let i = 0; i < iframes.length; i++) {
@@ -228,24 +276,24 @@ internal fun HeadlessBrowserEngine.buildTargetResolveJs(ref: String?, selector: 
                   try { cd = f.contentDocument; } catch (_) {}
                   if (!cd) continue;
                   const fr = f.getBoundingClientRect();
-                  const res = __findInFrames(cd, query, ox + fr.left + (f.clientLeft || 0), oy + fr.top + (f.clientTop || 0), depth + 1);
+                  const res = __${ns}findInFrames(cd, query, ox + fr.left + (f.clientLeft || 0), oy + fr.top + (f.clientTop || 0), depth + 1);
                   if (res) return res;
                 }
                 return null;
               };
-              const __hit = __q.includes('>>>') ? __pierce(document, __q) : __findInFrames(document, __q, 0, 0, 0);
-              if (__hit && __hit.el) {
-                el = __hit.el;
-                __ox = __hit.ox || 0;
-                __oy = __hit.oy || 0;
-                __frame = __hit.frame || '';
+              const __${ns}hit = __${ns}q.includes('>>>') ? __${ns}pierce(document, __${ns}q) : __${ns}findInFrames(document, __${ns}q, 0, 0, 0);
+              if (__${ns}hit && __${ns}hit.el) {
+                $elVar = __${ns}hit.el;
+                $oxVar = __${ns}hit.ox || 0;
+                $oyVar = __${ns}hit.oy || 0;
+                $frameVar = __${ns}hit.frame || '';
               }
             }
         """.trimIndent()
     } else {
         ""
     }
-    return "let el = null; let __ox = 0; let __oy = 0; let __frame = ''; let __rebound = false; let __resolveReason = $defaultReason; let __resolveHint = $defaultHint;\n$refJs\n$selJs"
+    return "let $elVar = null; let $oxVar = 0; let $oyVar = 0; let $frameVar = ''; let $reboundVar = false; let $reasonVar = $defaultReason; let $hintVar = $defaultHint;\n$refJs\n$selJs"
 }
 
 internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
@@ -257,15 +305,20 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
     query: String?,
     drawSomBadges: Boolean,
     includeElementsJson: Boolean,
+    roleFilter: String? = null,
+    includeOccluded: Boolean = false,
 ): JSONObject {
     val qRoot = if (selector != null) JSONObject.quote(selector) else "null"
     val qScope = JSONObject.quote(scope)
     val qQuery = if (query != null) JSONObject.quote(query.lowercase()) else "null"
+    val qRole = if (!roleFilter.isNullOrBlank()) JSONObject.quote(roleFilter.trim().lowercase()) else "null"
     val script = """
         (() => {
           const rootSel = $qRoot;
           const scopeMode = $qScope;
           const queryFilter = $qQuery;
+          const roleFilter = $qRole;
+          const includeOccluded = ${if (includeOccluded) "true" else "false"};
           const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
           const vh = window.innerHeight || document.documentElement.clientHeight || 800;
           const maxEl = $maxElements;
@@ -332,7 +385,46 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
             return '';
           };
 
-          // Detect topmost visible modal/dialog (agent-browser + pinchtab modal scoping pattern).
+          // Shadow-DOM-piercing paint-order hit test (browser-use / Playwright occlusion pattern).
+          const deepElementFromPoint = (doc, x, y) => {
+            if (!doc || typeof doc.elementFromPoint !== 'function') return null;
+            let hit = null;
+            try { hit = doc.elementFromPoint(x, y); } catch (_) { return null; }
+            let depth = 0;
+            while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && depth < 6) {
+              let inner = null;
+              try { inner = hit.shadowRoot.elementFromPoint(x, y); } catch (_) {}
+              if (!inner || inner === hit) break;
+              hit = inner;
+              depth++;
+            }
+            return hit;
+          };
+
+          const isOccludedInViewport = (el, doc, rawRect, ox, oy) => {
+            try {
+              const localW = doc.defaultView ? (doc.defaultView.innerWidth || vw) : vw;
+              const localH = doc.defaultView ? (doc.defaultView.innerHeight || vh) : vh;
+              const cx = Math.max(1, Math.min(localW - 2, rawRect.left + rawRect.width * 0.5));
+              const cy = Math.max(1, Math.min(localH - 2, rawRect.top + rawRect.height * 0.5));
+              if (cx < 0 || cy < 0 || cx >= localW || cy >= localH) return false;
+              const hit = deepElementFromPoint(doc, cx, cy);
+              if (!hit) return false;
+              if (hit === el) return false;
+              if (el.contains && el.contains(hit)) return false;
+              if (hit.contains && hit.contains(el)) return false;
+              // Allow <label for="id"> covering a styled hidden/custom checkbox or radio input.
+              if (el.id && hit.closest && hit.closest('label[for="' + CSS.escape(el.id) + '"]')) return false;
+              // Allow shadow host covering/delegating to its own shadow child or vice-versa.
+              const elRoot = el.getRootNode ? el.getRootNode() : null;
+              if (elRoot && elRoot.host && (elRoot.host === hit || (hit.contains && hit.contains(elRoot.host)))) return false;
+              return true;
+            } catch (_) {
+              return false;
+            }
+          };
+
+          // Detect topmost visible modal/dialog (semantic ARIA modals + modern fixed high-z-index cards).
           const findTopModal = (doc, win) => {
             const modalSel = 'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
             let best = null;
@@ -345,7 +437,6 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               const cs = win.getComputedStyle(m);
               if (!isVisible(m, r, cs)) continue;
               if (r.width < 120 || r.height < 60) continue;
-              // Skip tiny empty toast containers without interactive controls.
               const hasCtrl = m.querySelector('a[href],button,input,textarea,select,[role="button"],[role="tab"],[role="menuitem"],[tabindex]');
               if (!hasCtrl) continue;
               const z = parseInt(cs.zIndex, 10);
@@ -355,7 +446,75 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
                 best = m;
               }
             }
+            if (best) return best;
+            // Fallback heuristic: fixed high-z-index centered modal/popup card without ARIA role.
+            try {
+              const bodyKids = doc.body ? Array.from(doc.body.children) : [];
+              const dw = win.innerWidth || vw;
+              const dh = win.innerHeight || vh;
+              for (let i = 0; i < bodyKids.length && i < 40; i++) {
+                const el = bodyKids[i];
+                if (!el || el.id === '__pi_som_overlay') continue;
+                const cs = win.getComputedStyle(el);
+                if (cs.position !== 'fixed') continue;
+                const z = parseInt(cs.zIndex, 10);
+                if (!Number.isFinite(z) || z < 100) continue;
+                const r = el.getBoundingClientRect();
+                if (!isVisible(el, r, cs)) continue;
+                if (r.width < 220 || r.height < 120) continue;
+                // Ignore sticky top navbars / bottom bars
+                if (r.width > dw * 0.85 && r.height < dh * 0.22 && (r.top <= 12 || r.bottom >= dh - 12)) continue;
+                // Ignore full-screen invisible wrappers unless they contain a clear centered dialog card
+                const isBackdrop = r.width >= dw * 0.92 && r.height >= dh * 0.92;
+                const hasCtrl = el.querySelector('a[href],button,input,textarea,select,[role="button"]');
+                if (!hasCtrl) continue;
+                if (isBackdrop) {
+                  const bg = cs.backgroundColor || '';
+                  const hasDim = bg.includes('rgba') && !bg.endsWith(', 0)');
+                  if (!hasDim) continue;
+                }
+                if (z >= bestZ) {
+                  bestZ = z;
+                  best = el;
+                }
+              }
+            } catch (_) {}
             return best;
+          };
+
+          // Compute compact semantic group label for hierarchical indentation (Playwright ARIA pattern).
+          const getGroupContext = (el, stopAt, ownerDoc) => {
+            let p = el.parentElement;
+            let hops = 0;
+            while (p && p !== stopAt && p !== ownerDoc.body && hops < 8) {
+              const pt = p.tagName || '';
+              const pr = (p.getAttribute('role') || '').toLowerCase();
+              if (pt === 'NAV' || pr === 'navigation') {
+                const nm = cleanText(p.getAttribute('aria-label') || '', 32);
+                return nm ? ('[nav "' + nm + '"]') : '[nav]';
+              }
+              if (pt === 'FORM' || pr === 'form') {
+                const nm = cleanText(p.getAttribute('aria-label') || p.getAttribute('name') || '', 32);
+                return nm ? ('[form "' + nm + '"]') : '[form]';
+              }
+              if (pr === 'tablist') return '[tablist]';
+              if (pr === 'menu' || pr === 'menubar') return '[menu]';
+              if (pt === 'HEADER' || pr === 'banner') return '[header]';
+              if (pt === 'FOOTER' || pr === 'contentinfo') return '[footer]';
+              if (pt === 'TR' || pr === 'row') {
+                const firstCell = p.querySelector('th,td,[role="cell"],[role="rowheader"]');
+                const cellTxt = cleanText(firstCell ? (firstCell.innerText || firstCell.textContent || '') : '', 28);
+                return cellTxt ? ('[row "' + cellTxt + '"]') : '[row]';
+              }
+              if (pt === 'LI' && p.querySelectorAll && p.querySelectorAll('a[href],button,input,select').length >= 2) {
+                const h = p.querySelector('h1,h2,h3,h4,strong,[class*="title"]');
+                const hTxt = cleanText(h ? (h.innerText || h.textContent || '') : '', 32);
+                if (hTxt) return '[item "' + hTxt + '"]';
+              }
+              p = p.parentElement;
+              hops++;
+            }
+            return '';
           };
 
           let activeModal = null;
@@ -381,12 +540,13 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
           const interactiveSet = new Set();
           const candidates = [];
           const headings = [];
+          const scrollableContainers = [];
           const frameTexts = [];
           const framesSeen = [];
           let hasPasswordField = false;
           let hasCaptcha = false;
           let visitedNodes = 0;
-          const MAX_VISITED = 8000;
+          const MAX_VISITED = 25000;
 
           const hasInteractiveAncestor = (el, stopAt) => {
             let p = el.parentElement;
@@ -400,7 +560,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
           };
 
           const walk = (node, depth, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary) => {
-            if (!node || depth > 64 || frameDepth > 3 || visitedNodes > MAX_VISITED || candidates.length > maxEl * 4) return;
+            if (!node || depth > 64 || frameDepth > 3 || visitedNodes > MAX_VISITED || candidates.length > maxEl * 5) return;
             let list = null;
             if (node.tagName === 'SLOT' && typeof node.assignedElements === 'function') {
               const assigned = node.assignedElements({ flatten: true });
@@ -415,16 +575,33 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               seen.add(el);
               visitedNodes++;
               const tag = el.tagName || '';
-              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK') continue;
+              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK' || tag === 'SVG') continue;
+              if (el.hidden || el.hasAttribute('inert')) continue;
+              const csPre = ownerWin.getComputedStyle(el);
+              if (csPre && csPre.display === 'none') continue;
+
               const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
               if (idCls.length > 2 && captchaRegex.test(idCls)) hasCaptcha = true;
+
+              // Detect inner scrollable containers (tables, sidebars, drawers) so AI knows it can scroll them.
+              if (scrollableContainers.length < 6 && el !== ownerDoc.body && el !== ownerDoc.documentElement && csPre) {
+                const oyCss = csPre.overflowY || '';
+                if ((oyCss === 'auto' || oyCss === 'scroll') && el.clientHeight >= 80 && el.scrollHeight > el.clientHeight + 48) {
+                  const scLabel = cleanText(el.getAttribute('aria-label') || el.id || '', 40) || tag.toLowerCase();
+                  scrollableContainers.push({
+                    label: scLabel,
+                    scrollTop: Math.round(el.scrollTop || 0),
+                    maxScroll: Math.round(el.scrollHeight - el.clientHeight),
+                    height: Math.round(el.clientHeight)
+                  });
+                }
+              }
 
               if (tag === 'IFRAME' || tag === 'FRAME') {
                 const src = el.getAttribute('src') || '';
                 if (captchaRegex.test(src)) hasCaptcha = true;
                 const fr = el.getBoundingClientRect();
-                const fcs = ownerWin.getComputedStyle(el);
-                if (isVisible(el, fr, fcs)) {
+                if (isVisible(el, fr, csPre)) {
                   const fLabel = el.id ? ('#' + el.id) : (el.name ? ('iframe[name="' + el.name + '"]') : ('iframe#' + framesSeen.length));
                   let childDoc = null;
                   let childWin = null;
@@ -468,8 +645,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
 
               if ((tag === 'H1' || tag === 'H2' || tag === 'H3') && headings.length < 16) {
                 const hr = el.getBoundingClientRect();
-                const hcs = ownerWin.getComputedStyle(el);
-                if (isVisible(el, hr, hcs)) {
+                if (isVisible(el, hr, csPre)) {
                   const ht = cleanText(el.innerText || el.textContent || '', 90);
                   if (ht) headings.push({ level: tag.toLowerCase(), text: ht, frame: frameLabel });
                 }
@@ -485,8 +661,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               let interactive = isNativeInteractive || interactiveRoles.has(role) || isEditable || hasClick || hasTab;
               let inferredPointer = false;
               if (!interactive && el.childElementCount <= 3 && !hasInteractiveAncestor(el, rootBoundary)) {
-                const cs0 = ownerWin.getComputedStyle(el);
-                if (cs0 && cs0.cursor === 'pointer') {
+                if (csPre && csPre.cursor === 'pointer') {
                   const shortTxt = cleanText(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '', 90);
                   if (shortTxt.length > 0 && shortTxt.length <= 80) {
                     interactive = true;
@@ -495,12 +670,10 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
                 }
               }
               if (interactive) {
-                // Avoid emitting noisy duplicate refs for inner clickable spans inside an already-captured button/link.
                 const dupNested = !nativeControlTags.has(tag) && !isEditable && (inferredPointer || hasTab || hasClick) && hasInteractiveAncestor(el, rootBoundary);
                 if (!dupNested) {
                   const r = el.getBoundingClientRect();
-                  const cs = ownerWin.getComputedStyle(el);
-                  if (isVisible(el, r, cs)) {
+                  if (isVisible(el, r, csPre)) {
                     const topLeft = ox + r.left;
                     const topTop = oy + r.top;
                     const inVp = (topTop + r.height) > 0 && topTop < vh && (topLeft + r.width) > 0 && topLeft < vw;
@@ -516,8 +689,10 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
                         tag,
                         role,
                         isEditable,
+                        rawRect: r,
                         r: { left: topLeft, top: topTop, width: r.width, height: r.height },
-                        inVp
+                        inVp,
+                        rootBoundary
                       });
                     }
                   }
@@ -530,8 +705,9 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
 
           if (root) walk(root, 0, document, window, 0, 0, '', 0, root);
 
-          // Compute metadata + optional query filtering before assigning sequential refs.
+          // Compute metadata, occlusion filtering, role/query filtering before assigning sequential refs.
           const prepared = [];
+          let occludedCount = 0;
           for (let i = 0; i < candidates.length; i++) {
             const c = candidates[i];
             const { el, doc, tag, role, isEditable } = c;
@@ -545,6 +721,12 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               : tag === 'SUMMARY' ? 'button'
               : 'button'
             );
+            if (roleFilter && normRole !== roleFilter) continue;
+            const occluded = c.inVp ? isOccludedInViewport(el, doc, c.rawRect, c.ox, c.oy) : false;
+            if (occluded) {
+              occludedCount++;
+              if (!includeOccluded) continue;
+            }
             const name = labelOf(el, doc);
             const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
             let val = '';
@@ -562,13 +744,12 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               const hay = (normRole + ' ' + name + ' ' + val + ' ' + placeholder + ' ' + href + ' ' + c.frame).toLowerCase();
               if (!hay.includes(queryFilter)) continue;
             }
-            // Skip nameless generic wrappers with no value/placeholder/href to avoid junk refs.
             if (!name && !val && !placeholder && !href && !nativeControlTags.has(tag) && !isEditable) continue;
-            prepared.push({ ...c, normRole, name, inputType, val, placeholder, href });
+            const group = getGroupContext(el, c.rootBoundary, doc);
+            prepared.push({ ...c, normRole, name, inputType, val, placeholder, href, occluded, group });
           }
 
           const totalInteractive = prepared.length;
-          // Preserve document order inside viewport first, then offscreen elements.
           const inVpList = prepared.filter(p => p.inVp);
           const outVpList = prepared.filter(p => !p.inVp);
           const selected = inVpList.concat(outVpList).slice(0, maxEl);
@@ -586,6 +767,10 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
               treeLines.push('# ' + headings[h].text);
             }
           }
+          if (!queryFilter && scrollableContainers.length > 0) {
+            const scSummary = scrollableContainers.slice(0, 3).map(s => s.label + '(y:' + s.scrollTop + '/' + s.maxScroll + 'px)').join(', ');
+            treeLines.push('[scrollable ' + scSummary + ']');
+          }
 
           let overlay = null;
           if (drawBadges) {
@@ -596,15 +781,21 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
           }
 
           let lastFrameHeader = '';
+          let lastGroupHeader = '';
           for (let i = 0; i < selected.length; i++) {
             const p = selected[i];
-            const { el, doc, win, ox, oy, frame, tag, normRole, name, inputType, val, placeholder, href, r, inVp } = p;
+            const { el, doc, win, ox, oy, frame, tag, normRole, name, inputType, val, placeholder, href, r, inVp, occluded, group } = p;
             const ref = 'e' + (i + 1);
             refMap.set(ref, { el, doc, win, ox, oy, frame, role: normRole, name, tag });
 
             if (frame !== lastFrameHeader) {
               lastFrameHeader = frame;
+              lastGroupHeader = '';
               if (frame) treeLines.push('[frame ' + frame + ']');
+            }
+            if (group !== lastGroupHeader) {
+              lastGroupHeader = group;
+              if (group) treeLines.push(group);
             }
 
             const flags = [];
@@ -626,9 +817,10 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
             if (Boolean(el.required) || el.getAttribute('aria-required') === 'true') flags.push('required');
             if (el.getAttribute('aria-invalid') === 'true') flags.push('invalid');
             if (el.getAttribute('aria-haspopup')) flags.push('popup');
+            if (occluded) flags.push('occluded');
             if (!inVp) flags.push('offscreen');
 
-            let line = ref + ' ' + normRole;
+            let line = (group ? '  ' : '') + ref + ' ' + normRole;
             if (name) line += ' "' + name.replace(/"/g, "'") + '"';
             if (val && val !== name) line += ' val="' + val.replace(/"/g, "'") + '"';
             if (placeholder && placeholder !== name && !val) line += ' ph="' + placeholder.replace(/"/g, "'") + '"';
@@ -649,6 +841,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
                 rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
               };
               if (frame) item.frame = frame;
+              if (group) item.group = group;
               if (href) item.href = href;
               if (val) item.value = val;
               if (flags.length > 0) item.states = flags;
@@ -687,6 +880,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
             modalActive: Boolean(activeModal),
             elementCount: selected.length,
             totalInteractive,
+            occludedCount,
             tree: treeLines.join('\n'),
             hints: {
               hasPasswordField,
@@ -695,6 +889,7 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
             }
           };
           if (modalLabel) out.modalLabel = modalLabel;
+          if (scrollableContainers.length > 0) out.scrollableContainers = scrollableContainers;
           if (framesSeen.length > 0) out.frames = framesSeen.slice(0, 10);
           if (elements) out.elements = elements;
           if (maxChars > 0) {
@@ -1202,7 +1397,11 @@ internal fun HeadlessBrowserEngine.captureSessionBitmap(
                     session.webView.invalidate()
                 }
             }
-            frameLatch.await(700L, TimeUnit.MILLISECONDS)
+            val hasCachedFrame = synchronized(session.readerLock) {
+                val c = session.lastHardwareFrame.get()
+                c != null && !c.isRecycled
+            }
+            frameLatch.await(if (hasCachedFrame) 220L else 700L, TimeUnit.MILLISECONDS)
         } finally {
             session.frameWaitLatch.set(null)
             session.captureRequested.set(false)

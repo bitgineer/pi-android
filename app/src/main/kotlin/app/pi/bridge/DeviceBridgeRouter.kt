@@ -670,7 +670,7 @@ class DeviceBridgeRouter(
                     HeadlessBrowserEngine.download(context, params)
                 }
                 "/app/browser/downloads" -> withCapability(DeviceCapability.GpuRenderer) {
-                    HeadlessBrowserEngine.downloads(params)
+                    HeadlessBrowserEngine.downloads(context, params)
                 }
                 "/app/browser/upload" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.upload(context, params)
@@ -698,6 +698,12 @@ class DeviceBridgeRouter(
                 }
                 "/app/browser/offline" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.offline(params)
+                }
+                "/app/browser/batch" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.batch(context, params)
+                }
+                "/app/browser/tab" -> withCapability(DeviceCapability.GpuRenderer) {
+                    HeadlessBrowserEngine.tab(context, params)
                 }
                 "/app/browser/close" -> withCapability(DeviceCapability.GpuRenderer) {
                     HeadlessBrowserEngine.close(params)
@@ -953,6 +959,8 @@ class DeviceBridgeRouter(
             "/app/browser/route",
             "/app/browser/console",
             "/app/browser/offline",
+            "/app/browser/batch",
+            "/app/browser/tab",
             "/app/browser/request_user",
             "/app/browser/close",
             "/app/browser/sessions",
