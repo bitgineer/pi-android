@@ -1159,8 +1159,9 @@ internal fun HeadlessBrowserEngine.fillFormImpl(spec: JSONObject): JSONObject {
             )
         }
 
-        if (submit && lastFilledScriptTarget != null) {
-            val (sRef, sSel) = lastFilledScriptTarget!!
+        val submitTarget = if (submit) lastFilledScriptTarget else null
+        if (submitTarget != null) {
+            val (sRef, sSel) = submitTarget
             val submitJs = """
                 (() => {
                   ${buildTargetResolveJs(sRef, sSel)}

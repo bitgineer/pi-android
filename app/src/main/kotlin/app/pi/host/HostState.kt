@@ -77,6 +77,8 @@ class HostState(val raw: JsonObject) {
     val contextUsage: JsonObject? get() = raw["contextUsage"] as? JsonObject
     val tokens: JsonObject? get() = raw["tokens"] as? JsonObject
     val cost: JsonElement? get() = raw["cost"]
+    /** Pi 1.11.0 当前模型的计费池标识：`"(sub)"` | `"(payg)"` | `null`。 */
+    val billingLabel: String? get() = raw.str("billingLabel")
     val messageCounts: JsonObject? get() = raw["messageCounts"] as? JsonObject
 
     /**
@@ -114,6 +116,7 @@ class HostState(val raw: JsonObject) {
             tokens = tok,
             cost = costNum,
             contextUsage = usage,
+            billingLabel = billingLabel,
         )
     }
 

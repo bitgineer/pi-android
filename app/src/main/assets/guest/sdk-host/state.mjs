@@ -194,6 +194,7 @@ export function snapshotOf(controller, { messages = false } = {}) {
   } catch {
     activeTools = [];
   }
+  const billingLabel = computeBillingLabel(controller, s);
   return {
     epoch: controller.hub.epoch,
     seq: controller.hub.seq,
@@ -223,6 +224,7 @@ export function snapshotOf(controller, { messages = false } = {}) {
     contextUsage: safeContextUsage(s),
     tokens: stats.tokens,
     cost: stats.cost,
+    billingLabel,
     messageCounts: {
       user: stats.userMessages,
       assistant: stats.assistantMessages,
@@ -236,6 +238,26 @@ export function snapshotOf(controller, { messages = false } = {}) {
     },
     ...(messages ? { messages: s.messages } : {}),
   };
+}
+
+/** 对齐 Pi 1.11.0 `core/billing.ts#getBillingLabel(session)`：返回当前所选模型的 `(sub)` / `(payg)` / null。 */
+function computeBillingLabel(controller, s) {
+  const model = s.model;
+  if (!model) return null;
+  if (model.api === "pi-messages") {
+    const r = controller.radiusCreditPool;
+    if (r && r.sessionId === s.sessionId && r.provider === model.provider && r.modelId === model.id) {
+      if (r.pool === "plan") return "(sub)";
+      if (r.pool === "payg") return "(payg)";
+    }
+  }
+  if (model.provider === "kimi-coding") return "(sub)";
+  try {
+    if (s.modelRuntime?.isUsingSubscription?.(model.provider)) return "(sub)";
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 /** 变更类命令的应答：原有返回值 + 最新状态，App 不必再追问一次。 */

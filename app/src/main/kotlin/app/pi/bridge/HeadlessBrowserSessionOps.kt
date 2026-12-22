@@ -1359,7 +1359,7 @@ internal fun HeadlessBrowserEngine.createSession(
                             )
                         }
                         val waiter = s?.activeNav?.get()
-                        if (waiter != null && s != null && waiter.generation == s.navGeneration.get()) {
+                        if (waiter != null && waiter.generation == s.navGeneration.get()) {
                             waiter.latch.countDown()
                         }
                     }

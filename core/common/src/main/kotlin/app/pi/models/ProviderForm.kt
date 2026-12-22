@@ -161,9 +161,11 @@ data class ProviderForm(
                 extra.isEmpty()
     }
 
-    /** 若该 provider 在 `models.json` 里配置了 `modelOverrides`（用于覆盖内置模型参数），返回覆盖条数。 */
+    /** 若该 provider 在 `models.json` 里配置了 `modelOverrides` / `imageModelOverrides` / `classifierModelOverrides`，返回总覆盖条数。 */
     val modelOverridesCount: Int
-        get() = (extra["modelOverrides"] as? JsonObject)?.size ?: 0
+        get() = ((extra["modelOverrides"] as? JsonObject)?.size ?: 0) +
+            ((extra["imageModelOverrides"] as? JsonObject)?.size ?: 0) +
+            ((extra["classifierModelOverrides"] as? JsonObject)?.size ?: 0)
 
     sealed interface Result {
         data class Ok(val json: JsonObject) : Result
@@ -452,11 +454,15 @@ data class ProviderForm(
         fun hasEffectiveOverride(json: JsonObject): Boolean {
             val models = json["models"] as? JsonArray
             val overrides = json["modelOverrides"] as? JsonObject
+            val imageOverrides = json["imageModelOverrides"] as? JsonObject
+            val classifierOverrides = json["classifierModelOverrides"] as? JsonObject
             return !models.isNullOrEmpty() ||
                 json.containsKey("baseUrl") ||
                 json.containsKey("headers") ||
                 json.containsKey("compat") ||
                 !overrides.isNullOrEmpty() ||
+                !imageOverrides.isNullOrEmpty() ||
+                !classifierOverrides.isNullOrEmpty() ||
                 json.containsKey("apiKey") ||
                 json.containsKey("oauth") ||
                 json.containsKey("authHeader")

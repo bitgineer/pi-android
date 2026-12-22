@@ -166,6 +166,7 @@ fun AppearanceScreen(
         )
     }
     val mermaidMode = remember(store, freshness) { readStr("markdown.mermaid", "streaming") }
+    val showLinkUrls = remember(store, freshness) { readBool("markdown.showLinkUrls", false) }
     val language = remember(store, freshness) { readStr("app.appearance.language", "system") }
 
     val themeEntries = remember(knownThemes) {
@@ -771,6 +772,14 @@ fun AppearanceScreen(
                                 ),
                                 selected = mermaidMode,
                                 onSelect = { writeStr("markdown.mermaid", it) },
+                            )
+                        }
+                        item(key = "disp:linkUrls", contentPadding = PaddingValues(0.dp)) {
+                            AppearanceSwitchRow(
+                                title = tr("显示链接地址", "Show Link URLs"),
+                                subtitle = tr("在可点击的 Markdown 链接文字后附加显示目标 URL", "Show target URLs after clickable Markdown link text"),
+                                checked = showLinkUrls,
+                                onCheckedChange = { writeBool("markdown.showLinkUrls", it) },
                             )
                         }
                     }

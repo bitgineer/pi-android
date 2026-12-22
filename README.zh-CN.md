@@ -3,8 +3,8 @@
 <div align="center">
 <img src="brand/pi-readme-icon.png" alt="Pi for Android" width="84" />
 <h1>Pi for Android</h1>
-<p><strong>基于官方 Pi SDK 的原生 Android AI 编程与全能 Agent 客户端</strong> —— Ubuntu 24.04 + 原生 Termux 双系统 Linux、零模糊 120Hz Compose 界面、100% 互通上游 Pi 1.10 生态。</p>
-<p><sub>致敬并直调始祖项目 <a href="https://github.com/earendil-works/pi"><strong>Pi Coding Agent</strong></a>（源自 <a href="https://github.com/badlogic/pi-mono"><code>badlogic/pi-mono</code></a>，核心包 <code>@earendil-works/pi-coding-agent</code> 1.10.0）的第三方 Android 客户端，非官方出品。</sub></p>
+<p><strong>基于官方 Pi SDK 的原生 Android AI 编程与全能 Agent 客户端</strong> —— Ubuntu 24.04 + 原生 Termux 双系统 Linux、零模糊 120Hz Compose 界面、100% 互通上游 Pi 1.11 生态。</p>
+<p><sub>致敬并直调始祖项目 <a href="https://github.com/earendil-works/pi"><strong>Pi Coding Agent</strong></a>（源自 <a href="https://github.com/badlogic/pi-mono"><code>badlogic/pi-mono</code></a>，核心包 <code>@earendil-works/pi-coding-agent</code> 1.11.0）的第三方 Android 客户端，非官方出品。</sub></p>
 <p>
 <a href="https://github.com/heikeyangle-code/pi-android/releases/latest"><img src="https://img.shields.io/github/v/release/heikeyangle-code/pi-android?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&style=flat-square" alt="最新版本" /></a>
 <a href="https://github.com/heikeyangle-code/pi-android/releases"><img src="https://img.shields.io/github/downloads/heikeyangle-code/pi-android/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&style=flat-square" alt="总下载量" /></a>
@@ -12,7 +12,7 @@
 <a href="https://github.com/heikeyangle-code/pi-android/stargazers"><img src="https://img.shields.io/github/stars/heikeyangle-code/pi-android?label=Stars&style=flat-square" alt="GitHub Stars" /></a>
 <a href="#社区与-qq-交流群"><img src="https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1136663743-12B7F5?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ 交流群 1136663743" /></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/heikeyangle-code/pi-android?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&style=flat-square" alt="MIT 许可证" /></a>
-<img src="https://img.shields.io/badge/Pi%20SDK-1.10.0-6366F1?style=flat-square" alt="Pi SDK 1.10.0" />
+<img src="https://img.shields.io/badge/Pi%20SDK-1.11.0-6366F1?style=flat-square" alt="Pi SDK 1.11.0" />
 <img src="https://img.shields.io/badge/Android-8.0%2B%20%7C%20arm64-4B5563?style=flat-square" alt="支持 Android 8.0 及以上 arm64 设备" />
 </p>
 <p>
@@ -33,9 +33,9 @@
 
 大多数手机 AI 应用只是无法操作本机的「云端聊天套壳」；而在纯终端里手敲 CLI Agent，又免不了窄屏小字、触控别扭和繁琐的环境折腾。
 
-**Pi for Android 直接将始祖库 [Pi Coding Agent](https://github.com/earendil-works/pi)（`@earendil-works/pi-coding-agent` 1.10.0）搬进原生 Android 界面，不魔改内核、不设封闭围墙：**
+**Pi for Android 直接将始祖库 [Pi Coding Agent](https://github.com/earendil-works/pi)（`@earendil-works/pi-coding-agent` 1.11.0）搬进原生 Android 界面，不魔改内核、不设封闭围墙：**
 
-- **直调官方 Pi 1.10.0 内核，桌面生态 100% 互通**：通过强类型 JSONL 帧协议直接驱动官方 SDK。保持 Pi 的极简哲学——**不强塞**子代理或默认搜索浪费 Token，桌面端的 `~/.pi/agent/` 扩展、技能、提示模板、MCP、快捷键与主题 JSON 拿来即用。
+- **直调官方 Pi 1.11.0 内核，桌面生态 100% 互通**：通过强类型 JSONL 帧协议直接驱动官方 SDK。保持 Pi 的极简哲学——**不强塞**子代理或默认搜索浪费 Token，桌面端的 `~/.pi/agent/` 扩展、技能、提示模板、MCP、快捷键与主题 JSON 拿来即用。
 - **双系统 Linux（Ubuntu 24.04 + 原生零开销 Termux）**：开箱内置完整 **Ubuntu 24.04 ARM64**（支持 `TAWCROOT v8` / `PRoot` / `Proroot` / Root `Chroot` 四引擎），并支持一键部署**内置原生 Bionic Termux 第二系统**——零容器系统调用翻译开销，内核直跑。
 - **零模糊 120Hz 原生移动端编码体验**：陶瓷质感 Jetpack Compose 界面、**AndroidX Navigation 3** 双页预测返回手势、悬浮双胶囊顶栏、两层一体悬浮输入框（支持流式中 **Steer 引导 / Follow-up 后续** 排队）、字级内联 Diff、多标签 PTY 终端与桌面扩展**移动虚拟 TUI**。
 - **模型自主与纯本机数据主权**：支持 OAuth 登录、API Key 与任意自定义中转（支持 JSONC 注释 `models.json`、内置模型目录静默自动能力补全与保存即热同步 `session.model`），对话以标准 JSONL 留在手机本机，随时 `/tree` 分支回溯。
@@ -71,7 +71,7 @@
 
 ## 模型自由、7 档思考深度与 `/tree` 分支
 
-完整对齐 Pi 1.10 `ModelRuntime` 统一供应商注册表与 `SettingsManager` 语义，无云端账号绑定：
+完整对齐 Pi 1.11 `ModelRuntime` 统一供应商注册表与 `SettingsManager` 语义，无云端账号绑定：
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-models-tree-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-models-tree-zh-light.webp" /><img src="docs/assets/scene-models-tree-zh-light.webp" alt="统一模型与供应商管理、自定义代理编辑器与自动目录补全、深色 /tree 会话分支树" width="100%" /></picture>
 
@@ -81,14 +81,14 @@
 
 ---
 
-## 完整 Pi 1.10 生态、MCP 与移动虚拟 TUI
+## 完整 Pi 1.11 生态、MCP 与移动虚拟 TUI
 
-底层直接运行官方 `@earendil-works/pi-coding-agent` 1.10.0 SDK，完整承接桌面端生态能力：
+底层直接运行官方 `@earendil-works/pi-coding-agent` 1.11.0 SDK，完整承接桌面端生态能力：
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-ecosystem-tui-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-ecosystem-tui-zh-light.webp" /><img src="docs/assets/scene-ecosystem-tui-zh-light.webp" alt="Pi 1.10 资源中心、MCP 2026-07-28 与 Code Mode 管理、移动虚拟 TUI 80 列桌面扩展面板" width="100%" /></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-ecosystem-tui-zh-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-ecosystem-tui-zh-light.webp" /><img src="docs/assets/scene-ecosystem-tui-zh-light.webp" alt="Pi 1.11 资源中心、MCP 2026-07-28 与 Code Mode 管理、移动虚拟 TUI 80 列桌面扩展面板" width="100%" /></picture>
 
 - **与桌面 `~/.pi` 100% 互通**：在资源中心统一管理扩展、技能、提示模板、主题 JSON 与经过校验的 `keybindings.json`；项目级 `.pi/settings.json` 与全局 `settings.json` 严格隔离，互不污染。
-- **MCP `2026-07-28` 与非阻塞 Code Mode**：支持无状态 MCP `2026-07-28` 协议、Pi 1.10 `registerPendingNamespace()`（未就绪服务器不阻塞启动）以及 Code Mode 脚本编排。
+- **MCP `2026-07-28` 与非阻塞 Code Mode**：支持无状态 MCP `2026-07-28` 协议、Pi 1.11 `registerPendingNamespace()`（未就绪服务器不阻塞启动）以及 Code Mode 脚本编排。
 - **移动虚拟 TUI**：桌面端 Pi 扩展绘制的字符面板与状态栏直接投影为 80 列虚拟 TUI 网格，支持丝滑横滑、ANSI 配色、可点链接、悬浮 Widget 与自动提取的触控快捷按键芯片。
 
 ---
@@ -97,7 +97,7 @@
 
 | 维度 | 云端聊天套壳 App | Termux + 命令行 `pi` | Pi for Android |
 | :--- | :--- | :--- | :--- |
-| **官方 Pi 内核** | 无 | 上游命令行 | **直调官方 Pi 1.10.0 SDK**，100% 兼容上游 `~/.pi` 生态 |
+| **官方 Pi 内核** | 无 | 上游命令行 | **直调官方 Pi 1.11.0 SDK**，100% 兼容上游 `~/.pi` 生态 |
 | **本地 Linux 环境** | 无本机运行环境 | 仅 Termux，需手动配置 | **Ubuntu 24.04（4 引擎）+ 原生 Termux 双系统**，开箱即用 |
 | **移动端编码体验** | 仅聊天框 | 窄屏纯终端滚动 | **120Hz 零模糊 Compose**、Navigation 3、字级 Diff、多标签 PTY 与原生预览 |
 | **模型与数据主权** | 多在云端 | 纯手改 JSON 配置 | 纯本机 JSONL；OAuth、JSONC `models.json`、自动目录补全、热同步、7 档思考与 `/tree` |
@@ -115,7 +115,7 @@
 ### 快速上手
 
 1. 前往 [GitHub Releases](https://github.com/heikeyangle-code/pi-android/releases/latest) 下载 **`pi-android-*-sideload28-arm64.apk`** 并安装。
-2. 首次打开稍等片刻，应用会自动解包内置 Ubuntu 24.04 + Node.js + Pi 1.10.0 运行时。
+2. 首次打开稍等片刻，应用会自动解包内置 Ubuntu 24.04 + Node.js + Pi 1.11.0 运行时。
 3. 前往 **设置 → 模型与供应商**，通过 OAuth 登录、填写 API Key 或配置自定义中转即可开始使用。
 4. *（按需）* 前往 **设置 → 引擎与运行环境** 一键部署或切换至 **原生 Termux**；后续可在 **设置 → 应用更新** 原地覆盖升级，不丢会话与环境。
 
@@ -144,7 +144,7 @@
 <details>
 <summary>1. 和始祖库 Pi 是什么关系？</summary>
 
-Pi for Android 是基于官方始祖项目 **[`earendil-works/pi`](https://github.com/earendil-works/pi)**（源自 **[`badlogic/pi-mono`](https://github.com/badlogic/pi-mono)**，核心包 `@earendil-works/pi-coding-agent` 1.10.0）构建的第三方原生 Android 前端。它没有在 Kotlin 里另写一套 Agent 循环，而是通过薄薄一层 Node.js `sdk-host` 直接调用官方 SDK，从而保证与上游功能、扩展和 `~/.pi` 配置完全一致。
+Pi for Android 是基于官方始祖项目 **[`earendil-works/pi`](https://github.com/earendil-works/pi)**（源自 **[`badlogic/pi-mono`](https://github.com/badlogic/pi-mono)**，核心包 `@earendil-works/pi-coding-agent` 1.11.0）构建的第三方原生 Android 前端。它没有在 Kotlin 里另写一套 Agent 循环，而是通过薄薄一层 Node.js `sdk-host` 直接调用官方 SDK，从而保证与上游功能、扩展和 `~/.pi` 配置完全一致。
 
 </details>
 
@@ -213,7 +213,7 @@ flowchart TB
     B["移动虚拟 TUI · 多标签 PTY 终端 · 原生预览器 · 离线 Markdown/MathJax/Mermaid"]
     C["强类型 JSONL 帧协议（seq · epoch · backpressure）"]
     D["Node.js SDK 宿主（host.bundle.mjs + builtin:pi-android-bridge）"]
-    E["官方 @earendil-works/pi-coding-agent 1.10.0 SDK"]
+    E["官方 @earendil-works/pi-coding-agent 1.11.0 SDK"]
     F1["系统 1：Ubuntu 24.04 ARM64 / Node 24\n(TAWCROOT v8 · PRoot · Proroot · Root Chroot)"]
     F2["系统 2：内置原生 Bionic Termux\n零容器开销 · 16 字节 ELF 重定位"]
 

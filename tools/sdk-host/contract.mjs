@@ -59,13 +59,13 @@ const ts = sdk.ProjectTrustStore?.prototype ?? {};
 for (const m of ["get", "getEntry", "set", "setMany"]) check(`ProjectTrustStore.${m}`, has(ts, m));
 check("hasTrustRequiringProjectResources", typeof sdk.hasTrustRequiringProjectResources === "function");
 const stm = sdk.SettingsManager?.prototype ?? {};
-for (const m of ["setProjectTrusted", "isProjectTrusted", "getDefaultProjectTrust", "getNotices", "setNotice"]) check(`SettingsManager.${m}`, has(stm, m));
+for (const m of ["setProjectTrusted", "isProjectTrusted", "getDefaultProjectTrust", "getNotices", "setNotice", "getShowLinkUrls", "setShowLinkUrls"]) check(`SettingsManager.${m}`, has(stm, m));
 const drl = sdk.DefaultResourceLoader?.prototype ?? {};
 for (const m of ["getExtensions", "getSkills", "getPrompts", "getThemes", "getAgentsFiles", "getSystemPromptSource", "getAppendSystemPromptSources"]) check(`ResourceLoader.${m}`, has(drl, m));
 
 // 认证（auth.mjs）：login 的第 4 个参数 / logout / 凭据列表。
 const mr = sdk.ModelRuntime?.prototype ?? {};
-for (const m of ["getProviders", "getProvider", "login", "logout", "listCredentials", "hasConfiguredAuth", "isUsingOAuth", "getProviderAuthStatus", "refresh"]) check(`ModelRuntime.${m}`, has(mr, m));
+for (const m of ["getProviders", "getProvider", "login", "logout", "listCredentials", "hasConfiguredAuth", "isUsingOAuth", "getProviderAuthStatus", "refresh", "dispose"]) check(`ModelRuntime.${m}`, has(mr, m));
 check("SettingsManager.getOrCreateDeviceId（OAuth 登录要设备 ID）", has(sdk.SettingsManager?.prototype ?? {}, "getOrCreateDeviceId"));
 
 // 宿主伸进 pi **非公开路径**的全部地方（controller.mjs / resources.mjs / mcp.mjs / catalog.mjs / model.mjs / sessionlist.mjs）。
@@ -86,6 +86,7 @@ const internals = [
   ["extensions/mcp/config.js", ["loadMcpConfig", "updateMcpServerConfig", "addMcpServerConfig", "removeMcpServerConfig"], "mcp.mjs"],
   ["core/mcp-servers.js", ["validateMcpServerConfig"], "mcp.mjs"],
   ["core/auth-storage.js", ["FileAuthStorageBackend"], "mcp.mjs"],
+  ["core/billing.js", ["getBillingLabel"], "state.mjs"],
   ["extensions/mcp/runtime.js", ["McpServerConnection", "createDefaultTransport", "McpOAuthCredentialStore", "McpServerLog", "McpSignInCancelledError", "signInMcpServer"], "mcp.mjs"],
 ];
 for (const [rel, names, who] of internals) {
@@ -109,7 +110,7 @@ check("兄弟包 @earendil-works/pi-ai dist/models.js 导出 getSupportedThinkin
 try {
   const kbMod = await import(pathToFileURL(join(pi, "dist/core/keybindings.js")).href);
   const { createUiContext } = await import(
-    pathToFileURL(join(process.cwd(), "app/src/main/assets/guest/sdk-host/ui/context.mjs")).href
+    pathToFileURL(resolve(here, "../../app/src/main/assets/guest/sdk-host/ui/context.mjs")).href
   );
   const official = kbMod.KeybindingsManager.create().getEffectiveConfig();
   const hostDefaults = createUiContext({ emit: () => {}, request: async () => null }).keybindings.getEffectiveConfig();

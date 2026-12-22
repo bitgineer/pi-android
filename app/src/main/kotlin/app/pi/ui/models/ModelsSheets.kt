@@ -633,13 +633,13 @@ internal fun ScopedModelsSheet(
 // ------------------------------------------------------------------ 官方两步「逐模型思考等级」选择器
 
 private fun officialThinkingMeta(level: String): Pair<String, String>? = when (level) {
-    "off" -> tr("关闭", "Off") to tr("关闭思考，直接回答", "Disable reasoning and respond directly")
-    "minimal" -> tr("极简", "Minimal") to tr("最少推理（约 1k token 预算）", "Minimal reasoning (~1k token budget)")
-    "low" -> tr("低", "Low") to tr("轻量推理（约 2k token 预算）", "Light reasoning (~2k token budget)")
-    "medium" -> tr("中", "Medium") to tr("均衡推理（约 8k token 预算）", "Balanced reasoning (~8k token budget)")
-    "high" -> tr("高", "High") to tr("深度推理（约 16k token 预算）", "Deep reasoning (~16k token budget)")
-    "xhigh" -> tr("超高", "Extra High") to tr("极深推理（约 32k token 预算）", "Very deep reasoning (~32k token budget)")
-    "max" -> tr("最高", "Max") to tr("最大推理深度", "Maximum reasoning depth")
+    "off" -> tr("关闭", "Off") to tr("关闭思考，直接回答", "No reasoning")
+    "minimal" -> tr("极简", "Minimal") to tr("极简推理，最快响应", "Very brief reasoning")
+    "low" -> tr("低", "Low") to tr("轻量推理", "Light reasoning")
+    "medium" -> tr("中", "Medium") to tr("中等推理，均衡推荐", "Moderate reasoning")
+    "high" -> tr("高", "High") to tr("深度推理", "Deep reasoning")
+    "xhigh" -> tr("超高", "Extra High") to tr("超深推理", "Extra-high reasoning")
+    "max" -> tr("最高", "Max") to tr("最大推理深度", "Maximum reasoning")
     else -> null
 }
 

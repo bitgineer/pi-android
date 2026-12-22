@@ -3,15 +3,15 @@
 <div align="center">
 <img src="brand/pi-readme-icon.png" alt="Pi for Android" width="84" />
 <h1>Pi for Android</h1>
-<p><strong>A native Android AI coding agent built directly on the official Pi SDK</strong> — Dual-System Linux (Ubuntu 24.04 + Native Termux), 120Hz zero-blur Compose UI, and full upstream Pi 1.10 ecosystem parity.</p>
-<p><sub>Third-party Android frontend for the upstream <a href="https://github.com/earendil-works/pi"><strong>Pi Coding Agent</strong></a> (originating from <a href="https://github.com/badlogic/pi-mono"><code>badlogic/pi-mono</code></a>, package <code>@earendil-works/pi-coding-agent</code> 1.10.0). Not affiliated with the official Pi team.</sub></p>
+<p><strong>A native Android AI coding agent built directly on the official Pi SDK</strong> — Dual-System Linux (Ubuntu 24.04 + Native Termux), 120Hz zero-blur Compose UI, and full upstream Pi 1.11 ecosystem parity.</p>
+<p><sub>Third-party Android frontend for the upstream <a href="https://github.com/earendil-works/pi"><strong>Pi Coding Agent</strong></a> (originating from <a href="https://github.com/badlogic/pi-mono"><code>badlogic/pi-mono</code></a>, package <code>@earendil-works/pi-coding-agent</code> 1.11.0). Not affiliated with the official Pi team.</sub></p>
 <p>
 <a href="https://github.com/heikeyangle-code/pi-android/releases/latest"><img src="https://img.shields.io/github/v/release/heikeyangle-code/pi-android?label=Release&style=flat-square" alt="Latest Release" /></a>
 <a href="https://github.com/heikeyangle-code/pi-android/releases"><img src="https://img.shields.io/github/downloads/heikeyangle-code/pi-android/total?label=Downloads&style=flat-square" alt="Total Downloads" /></a>
 <a href="https://github.com/heikeyangle-code/pi-android/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/heikeyangle-code/pi-android/ci.yml?branch=main&label=CI&style=flat-square" alt="CI Status" /></a>
 <a href="https://github.com/heikeyangle-code/pi-android/stargazers"><img src="https://img.shields.io/github/stars/heikeyangle-code/pi-android?label=Stars&style=flat-square" alt="GitHub Stars" /></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/heikeyangle-code/pi-android?label=License&style=flat-square" alt="MIT License" /></a>
-<img src="https://img.shields.io/badge/Pi%20SDK-1.10.0-6366F1?style=flat-square" alt="Pi SDK 1.10.0" />
+<img src="https://img.shields.io/badge/Pi%20SDK-1.11.0-6366F1?style=flat-square" alt="Pi SDK 1.11.0" />
 <img src="https://img.shields.io/badge/Android-8.0%2B%20%7C%20arm64-4B5563?style=flat-square" alt="Android 8.0+ arm64" />
 </p>
 <p>
@@ -32,9 +32,9 @@
 
 Most mobile AI apps are thin cloud-chat wrappers with no local execution; running a CLI agent inside a raw terminal emulator gives you shell access, but forces tiny text, awkward touch input, and manual environment setup.
 
-**Pi for Android brings the upstream [Pi Coding Agent](https://github.com/earendil-works/pi) (`@earendil-works/pi-coding-agent` 1.10.0) natively to Android — without rewriting its core or locking you into a walled garden:**
+**Pi for Android brings the upstream [Pi Coding Agent](https://github.com/earendil-works/pi) (`@earendil-works/pi-coding-agent` 1.11.0) natively to Android — without rewriting its core or locking you into a walled garden:**
 
-- **Official Pi 1.10.0 Core, 100% Desktop Parity**: Runs `@earendil-works/pi-coding-agent` directly over a typed JSONL frame protocol. Zero forced sub-agents or opinionated prompt bloat — your `~/.pi/agent/` extensions, skills, prompt templates, MCP servers, keybindings, and theme JSONs work just like on desktop.
+- **Official Pi 1.11.0 Core, 100% Desktop Parity**: Runs `@earendil-works/pi-coding-agent` directly over a typed JSONL frame protocol. Zero forced sub-agents or opinionated prompt bloat — your `~/.pi/agent/` extensions, skills, prompt templates, MCP servers, keybindings, and theme JSONs work just like on desktop.
 - **Dual-System Linux (Ubuntu 24.04 + Native Zero-Overhead Termux)**: Ships ready to run with **Ubuntu 24.04 ARM64** (`TAWCROOT v8` / `PRoot` / `Proroot` / Root `Chroot`) **plus** an optional one-tap **Built-in Native Bionic Termux Second System** that executes directly on the Android kernel with zero container translation overhead.
 - **Native 120Hz Mobile Coding Craft**: Zero-blur ceramic Jetpack Compose UI, **AndroidX Navigation 3** dual-page Predictive Back, floating dual-capsule header, two-layer monoblock composer with Steer/Follow-up queueing, word-level inline diffs, multi-tab PTY terminal, and a **Mobile Virtual TUI** for desktop Pi extensions.
 - **Model Freedom & Local Sovereignty**: Sign in via OAuth, API keys, or custom relays (`models.json` with JSONC comments, automatic silent catalog capability sync, and live `session.model` hot-sync). Conversations stay on-device in standard JSONL with `/tree` branching.
@@ -70,7 +70,7 @@ Point Pi at any internal project or external folder so the agent can read files,
 
 ## Your Models, 7-Tier Thinking & `/tree` Branching
 
-Full alignment with Pi 1.10's `ModelRuntime` registry and `SettingsManager` — no cloud account or vendor lock-in:
+Full alignment with Pi 1.11's `ModelRuntime` registry and `SettingsManager` — no cloud account or vendor lock-in:
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-models-tree-en-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-models-tree-en-light.webp" /><img src="docs/assets/scene-models-tree-en-light.webp" alt="Unified Models and Providers screen with 7-tier thinking ramp, redesigned custom provider editor with silent catalog sync, and dark /tree session branching screen" width="100%" /></picture>
 
@@ -80,14 +80,14 @@ Full alignment with Pi 1.10's `ModelRuntime` registry and `SettingsManager` — 
 
 ---
 
-## Full Pi 1.10 Ecosystem, MCP & Virtual TUI
+## Full Pi 1.11 Ecosystem, MCP & Virtual TUI
 
 Because Pi for Android runs the official `@earendil-works/pi-coding-agent` SDK directly, the upstream ecosystem works out of the box:
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-ecosystem-tui-en-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-ecosystem-tui-en-light.webp" /><img src="docs/assets/scene-ecosystem-tui-en-light.webp" alt="Pi 1.10 Resources Hub, MCP 2026-07-28 servers with Code Mode and Pending Namespaces, and Mobile Virtual TUI rendering an 80-column desktop extension grid" width="100%" /></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scene-ecosystem-tui-en-dark.webp" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/scene-ecosystem-tui-en-light.webp" /><img src="docs/assets/scene-ecosystem-tui-en-light.webp" alt="Pi 1.11 Resources Hub, MCP 2026-07-28 servers with Code Mode and Pending Namespaces, and Mobile Virtual TUI rendering an 80-column desktop extension grid" width="100%" /></picture>
 
 - **Desktop `~/.pi` Parity**: Manage Extensions, Skills, Prompt Templates, portable Theme JSONs, and validated `keybindings.json` directly from **Resources Hub** — with project-level `.pi/settings.json` strictly isolated from global `settings.json`.
-- **MCP `2026-07-28` & Non-Blocking Code Mode**: Supports stateless MCP protocol `2026-07-28`, Pi 1.10 `registerPendingNamespace()` (unready MCP servers never stall startup), and Code Mode orchestration.
+- **MCP `2026-07-28` & Non-Blocking Code Mode**: Supports stateless MCP protocol `2026-07-28`, Pi 1.11 `registerPendingNamespace()` (unready MCP servers never stall startup), and Code Mode orchestration.
 - **Mobile Virtual TUI**: Desktop Pi terminal extensions render into an 80-column cell grid with smooth horizontal scroll, ANSI colors, clickable links, floating widgets, and extracted touch action chips above the composer.
 
 ---
@@ -96,7 +96,7 @@ Because Pi for Android runs the official `@earendil-works/pi-coding-agent` SDK d
 
 | Aspect | Cloud Chat Apps | Termux + CLI `pi` | Pi for Android |
 | :--- | :--- | :--- | :--- |
-| **Official Pi Core** | None | Upstream CLI | **Official Pi 1.10.0 SDK** (`@earendil-works/pi-coding-agent`) with 100% `~/.pi` parity |
+| **Official Pi Core** | None | Upstream CLI | **Official Pi 1.11.0 SDK** (`@earendil-works/pi-coding-agent`) with 100% `~/.pi` parity |
 | **Local Linux Runtime** | No local runtime | Manual Termux setup only | **Dual-System Ubuntu 24.04 (4 engines) + Native Termux**, zero manual setup |
 | **Mobile Coding UX** | Chat bubbles only | Narrow terminal text | **120Hz zero-blur Compose**, Navigation 3, word-level diffs, multi-tab PTY & native viewers |
 | **Models & History** | Cloud accounts & logs | Manual JSON editing | Local JSONL; OAuth, JSONC `models.json`, silent catalog sync, hot-sync, 7-tier thinking & `/tree` |
@@ -114,7 +114,7 @@ Because Pi for Android runs the official `@earendil-works/pi-coding-agent` SDK d
 ### Quick Start
 
 1. Download **`pi-android-*-sideload28-arm64.apk`** from [GitHub Releases](https://github.com/heikeyangle-code/pi-android/releases/latest) and install it.
-2. Launch the app and wait briefly while the bundled Ubuntu 24.04 + Node.js + Pi 1.10.0 runtime unpacks.
+2. Launch the app and wait briefly while the bundled Ubuntu 24.04 + Node.js + Pi 1.11.0 runtime unpacks.
 3. Open **Settings → Models & Providers** to sign in with OAuth, add an API key, or configure a custom relay.
 4. *(Optional)* Switch to or deploy **Termux Native** in **Settings → Runtime & Dual-System**. Future updates install in place via **Settings → App Updates** without wiping sessions or packages.
 
@@ -125,7 +125,7 @@ Because Pi for Android runs the official `@earendil-works/pi-coding-agent` SDK d
 <details>
 <summary>1. What is the relationship with the upstream Pi repository?</summary>
 
-Pi for Android is a third-party native Android client built directly on top of the official upstream Pi Coding Agent ([`earendil-works/pi`](https://github.com/earendil-works/pi), originally [`badlogic/pi-mono`](https://github.com/badlogic/pi-mono), npm package `@earendil-works/pi-coding-agent` 1.10.0). Instead of reimplementing an agent loop in Kotlin, a thin Node.js `sdk-host` invokes the official SDK verbatim so upstream features, extensions, and `~/.pi` configs stay compatible.
+Pi for Android is a third-party native Android client built directly on top of the official upstream Pi Coding Agent ([`earendil-works/pi`](https://github.com/earendil-works/pi), originally [`badlogic/pi-mono`](https://github.com/badlogic/pi-mono), npm package `@earendil-works/pi-coding-agent` 1.11.0). Instead of reimplementing an agent loop in Kotlin, a thin Node.js `sdk-host` invokes the official SDK verbatim so upstream features, extensions, and `~/.pi` configs stay compatible.
 
 </details>
 
@@ -194,7 +194,7 @@ flowchart TB
     B["Virtual TUI · Multi-Tab PTY · Native Viewers · Offline Markdown/MathJax/Mermaid"]
     C["Typed JSONL Frame Protocol (seq · epoch · backpressure)"]
     D["Node.js SDK Host (host.bundle.mjs + builtin:pi-android-bridge)"]
-    E["Official @earendil-works/pi-coding-agent 1.10.0 SDK"]
+    E["Official @earendil-works/pi-coding-agent 1.11.0 SDK"]
     F1["System 1: Ubuntu 24.04 ARM64 / Node 24\n(TAWCROOT v8 · PRoot · Proroot · Root Chroot)"]
     F2["System 2: Built-in Native Bionic Termux\nZero Container Overhead · 16-Byte ELF Relocation"]
 

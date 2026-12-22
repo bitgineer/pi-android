@@ -86,13 +86,25 @@ class DualSystemHardeningTest {
         )
         val items = PiFileMentions.itemsFromEntries(entries, allPlan.scoped, "@")
         assertEquals(3, items.size)
-        assertTrue(items.any { it.value == "@src/" && it.label == "src/" })
-        assertTrue(items.any { it.value == "@README.md" })
-        assertTrue(items.any { it.value == "@src/main.kt" })
+        assertTrue(items.any { it.value == "src/" && it.label == "src/" && it.trigger == "@" })
+        assertTrue(items.any { it.value == "README.md" && it.trigger == "@" })
+        assertTrue(items.any { it.value == "src/main.kt" && it.trigger == "@" })
 
-        // Filtered query matches cleanly
+        // Filtered query matches cleanly (Pi 1.11.0 #12758: plain paths without leading @)
         val subItems = PiFileMentions.itemsFromEntries(entries, plan.scoped, "@Main")
-        assertEquals(listOf("@src/main.kt"), subItems.map { it.value })
+        assertEquals(listOf("src/main.kt"), subItems.map { it.value })
+
+        // Applying a file drops @ and appends space; applying a directory keeps @ so drill-down stays open
+        val dirItem = items.first { it.label == "src/" }
+        val fileItem = subItems.first()
+        assertEquals("check @src/", PiFileMentions.apply("check @", "@", dirItem))
+        assertEquals("check src/main.kt ", PiFileMentions.apply("check @Main", "@Main", fileItem))
+
+        // Upstream #12758 guardrails: `!` prefix becomes `./!…` and single-segment `/name` is quoted
+        assertEquals("./!date", PiFileMentions.buildCompletionValue("!date", quoted = false))
+        assertEquals("\"/export\"", PiFileMentions.buildCompletionValue("/export", quoted = false))
+        assertEquals("/usr/bin/env", PiFileMentions.buildCompletionValue("/usr/bin/env", quoted = false))
+        assertEquals("\"my file.txt\"", PiFileMentions.buildCompletionValue("my file.txt", quoted = false))
     }
 
     @Test

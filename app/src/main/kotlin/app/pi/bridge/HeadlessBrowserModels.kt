@@ -155,8 +155,9 @@ internal data class BrowserDownloadRecord(
     @Volatile var activeTransferId: String? = null,
 ) {
     fun progressPercent(): Int {
+        if (status == "completed") return 100
         val total = totalBytes
-        if (total <= 0L) return if (status == "completed") 100 else -1
+        if (total <= 0L) return -1
         return ((bytes.coerceAtLeast(0L) * 100L) / total).toInt().coerceIn(0, 100)
     }
 

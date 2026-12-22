@@ -135,7 +135,7 @@ Geist-OFL-1.1.txt	Geist & Geist Mono 1.9.2（OFL-1.1）	许可证全文
 IBMPlexSansSC-OFL-1.1.txt	IBM Plex Sans SC 1.1.0（OFL-1.1）	许可证全文
 LXGWWenKai-OFL-1.1.txt	LXGW WenKai 1.530（OFL-1.1）	许可证全文
 SourceHanSerif-OFL-1.1.txt	Source Han Serif CN 2.003R（OFL-1.1）	许可证全文
-pi-license.txt	pi 引擎 1.10.0（MIT）	许可证全文
+pi-license.txt	pi 引擎 1.11.0（MIT）	许可证全文
 proroot-license.txt	proroot v1.2.8（Proprietary）	许可证全文
 proprietary-third-party.txt	随包分发的专有组件（proroot）	专有组件
 pi-engine-licence-gaps.txt	未随包提供许可文本的依赖（13 个）	说明

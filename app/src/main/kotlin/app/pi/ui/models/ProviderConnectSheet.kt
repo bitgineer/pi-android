@@ -234,7 +234,11 @@ internal fun ProviderSheet(
     val connection = connectionOf(facts)
     val configured = provider.configured
     val palette = PiTheme.palette
-    val modelOverridesCount = remember(custom) { (custom?.get("modelOverrides") as? JsonObject)?.size ?: 0 }
+    val modelOverridesCount = remember(custom) {
+        ((custom?.get("modelOverrides") as? JsonObject)?.size ?: 0) +
+            ((custom?.get("imageModelOverrides") as? JsonObject)?.size ?: 0) +
+            ((custom?.get("classifierModelOverrides") as? JsonObject)?.size ?: 0)
+    }
 
     PiSheet(
         onDismiss = {
@@ -961,22 +965,40 @@ private fun LoginProgress(
                         Text(pr.message, style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium), color = palette.text)
                     }
                     pr.options.forEach { opt ->
+                        val isDefault = pr.defaultOption != null && opt.id == pr.defaultOption
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .piInteractiveSurface(
-                                    depth = PiDepth.Card,
+                                    depth = if (isDefault) PiDepth.Raised else PiDepth.Card,
                                     shape = PiShapes.card,
-                                    containerColor = app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg,
-                                    borderColor = palette.borderMuted,
+                                    containerColor = if (isDefault) {
+                                        palette.accent.copy(alpha = 0.08f)
+                                    } else {
+                                        app.pi.ui.components.PiSheetChromeMetrics.sheetCardBg
+                                    },
+                                    borderColor = if (isDefault) palette.borderAccent else palette.borderMuted,
                                     pressedScale = PiMotion.pressScaleSubtle,
                                     haptic = PiHaptic.Click,
                                     onClick = { onAnswer(pr, opt.id) },
-                                
                                 ),
                         ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(opt.label, style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium), color = palette.text)
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        opt.label,
+                                        modifier = Modifier.weight(1f),
+                                        style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
+                                        color = palette.text,
+                                    )
+                                    if (isDefault) {
+                                        TagPill(tr("推荐", "Recommended"), tone = palette.accent)
+                                    }
+                                }
                                 opt.description?.takeIf { it.isNotBlank() }?.let { desc ->
                                     Text(desc, style = PiTheme.text.meta, color = palette.muted)
                                 }

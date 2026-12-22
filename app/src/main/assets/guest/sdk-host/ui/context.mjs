@@ -502,6 +502,7 @@ export function createUiContext({ hub, surfaces, theme, themeHandle = null, flag
           value: String(i.value ?? ""),
           label: String(i.label ?? i.value ?? ""),
           description: i.description ?? null,
+          ...(typeof i.trigger === "string" ? { trigger: i.trigger } : {}),
         })),
       };
     } catch (error) {
@@ -536,7 +537,9 @@ export function createUiContext({ hub, surfaces, theme, themeHandle = null, flag
     const pfx = String(prefix ?? "");
     const before = cur.slice(0, safeCol);
     const after = cur.slice(safeCol);
-    const val = String(item?.value ?? "");
+    const rawVal = String(item?.value ?? "");
+    const trig = typeof item?.trigger === "string" && item.trigger.length > 0 ? item.trigger : "";
+    const val = trig && rawVal.startsWith(trig) ? rawVal.slice(trig.length) : rawVal;
     const replacedBefore = pfx && before.endsWith(pfx) ? before.slice(0, before.length - pfx.length) + val : before + val;
     const nextLines = [...safeLines];
     nextLines[safeLine] = replacedBefore + after;

@@ -136,6 +136,7 @@ internal fun PiInlineMarkdownText(
     val palette = PiTheme.palette
     val inlineMath = LocalPiInlineMathTable.current
     val streaming = LocalPiMarkdownStreaming.current
+    val showLinkUrls = rememberPiShowLinkUrls()
 
     val fgColor = if (style.color.alpha > 0f) style.color else colors.text
     val resolvedStyle = if (style.color.alpha > 0f) style else style.copy(color = fgColor)
@@ -230,6 +231,7 @@ internal fun PiInlineMarkdownText(
         skipLeadingPrefixChars,
         trimLeadingWhitespace,
         streaming,
+        showLinkUrls,
     ) {
         val ctx = InlineBuildContext(
             content = content,
@@ -242,6 +244,7 @@ internal fun PiInlineMarkdownText(
             referenceLinks = referenceLinks,
             eolAsNewLine = eolAsNewLine,
             streaming = streaming,
+            showLinkUrls = showLinkUrls,
             skipRemaining = skipLeadingPrefixChars,
             trimLeading = trimLeadingWhitespace,
         )
@@ -644,6 +647,7 @@ private class InlineBuildContext(
     val referenceLinks: Map<String, String>,
     val eolAsNewLine: Boolean,
     val streaming: Boolean,
+    val showLinkUrls: Boolean = false,
     var skipRemaining: Int = 0,
     var trimLeading: Boolean = false,
     val htmlTagStack: ArrayList<HtmlTagEntry> = ArrayList(),
@@ -997,26 +1001,52 @@ private inline fun AnnotatedString.Builder.withHtmlDecorations(
     }
 }
 
+private val OPENABLE_LINK_SCHEME_REGEX = Regex("""^(?:https?|mailto|file):""", RegexOption.IGNORE_CASE)
+
+private fun isOpenableMarkdownUrl(href: String): Boolean =
+    OPENABLE_LINK_SCHEME_REGEX.containsMatchIn(href.trim())
+
 private fun AnnotatedString.Builder.appendLinkNode(
     dest: String?,
     labelNode: ASTNode?,
     ctx: InlineBuildContext,
 ) {
+    val cleanDest = dest?.trim().orEmpty()
+    val rawLabel = if (labelNode != null) {
+        safeSlice(ctx.content, labelNode).removePrefix("[").removeSuffix("]").trim()
+    } else {
+        cleanDest
+    }
     val body: AnnotatedString.Builder.() -> Unit = {
         if (labelNode != null) {
             appendInlineChildren(labelNode, ctx) {
                 it.type == MarkdownTokenTypes.LBRACKET || it.type == MarkdownTokenTypes.RBRACKET
             }
-        } else if (!dest.isNullOrEmpty()) {
-            appendConsumeSkip(dest, ctx)
+        } else if (cleanDest.isNotEmpty()) {
+            appendConsumeSkip(cleanDest, ctx)
         }
     }
-    if (!dest.isNullOrBlank()) {
-        pushStringAnnotation(LINK_UNDERLINE_TAG, dest)
-        withLink(LinkAnnotation.Url(dest, styles = ctx.typography.textLink)) { body() }
+    val openable = cleanDest.isNotEmpty() && isOpenableMarkdownUrl(cleanDest)
+    // Align with Pi 1.11.0 `packages/tui/src/components/markdown.ts:944-960`:
+    // non-openable hrefs (relative paths / placeholders) render as plain text instead of a dead link;
+    // target URL is appended in muted parentheses when not openable or when `markdown.showLinkUrls` is enabled.
+    val showTarget = cleanDest.isNotEmpty() &&
+        (!openable || ctx.showLinkUrls) &&
+        rawLabel != cleanDest &&
+        "mailto:$rawLabel" != cleanDest
+    if (openable) {
+        pushStringAnnotation(LINK_UNDERLINE_TAG, cleanDest)
+        withLink(LinkAnnotation.Url(cleanDest, styles = ctx.typography.textLink)) { body() }
         pop()
     } else {
         body()
+    }
+    if (showTarget) {
+        withStyle(SpanStyle(color = ctx.colors.mutedText)) {
+            append(" (")
+            append(cleanDest)
+            append(")")
+        }
     }
 }
 

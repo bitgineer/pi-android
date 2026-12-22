@@ -129,6 +129,8 @@ class HostAuth(private val commands: HostCommands) {
         val secret: Boolean,
         val allowEmpty: Boolean,
         val options: List<PromptOption>,
+        /** Pi 1.11.0 `select` 提问的默认推荐项 id（如 Anthropic / OpenAI Codex / Radius 的浏览器登录项）。 */
+        val defaultOption: String? = null,
         val raw: JsonObject,
     ) {
         val isSelect get() = type == "select" && options.isNotEmpty()
@@ -185,6 +187,7 @@ class HostAuth(private val commands: HostCommands) {
                 secret = type == "secret" || bool(p["secret"], false) || bool(p["password"], false),
                 allowEmpty = bool(p["allowEmpty"], false),
                 options = options,
+                defaultOption = str(p["default"]),
                 raw = p,
             )
         }

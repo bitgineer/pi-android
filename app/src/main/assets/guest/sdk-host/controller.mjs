@@ -153,6 +153,7 @@ export class Controller {
     this.cacheStatsMod = null;
     this.httpSettingsPromise = null;
     this.httpSettingsApplied = false;
+    this.radiusCreditPool = null;
     this.keybindingsPromise = null;
     this.footerDataPromise = null;
     this.ui.setLazyLoaders?.({
@@ -503,7 +504,42 @@ export class Controller {
     const bundled = globalThis.__piAndroidBundledExtensions;
     if (!bundled || typeof bundled !== "object") return [];
     if (typeof bundled.androidBridge !== "function") return [];
-    return [{ name: "pi-android-bridge", factory: bundled.androidBridge, replaceable: true, builtin: true }];
+    const wrappedBridge = (pi) => {
+      if (typeof pi?.on === "function") {
+        pi.on("after_provider_response", (event) => {
+          this.#recordProviderBillingResponse(event);
+        });
+      }
+      return bundled.androidBridge(pi);
+    };
+    return [{ name: "pi-android-bridge", factory: wrappedBridge, replaceable: true, builtin: true }];
+  }
+
+  /**
+   * 对齐 Pi 1.11.0 `core/radius.ts#handleRadiusBillingResponse`：
+   * 仅观察 HTTP 2xx 响应的 `x-radius-credit-pool` 头（`plan` | `payg`），供 `state.mjs` 派生 `(sub)` / `(payg)`。
+   */
+  #recordProviderBillingResponse(event) {
+    const status = Number(event?.status);
+    if (!Number.isFinite(status) || status < 200 || status >= 300) return;
+    const s = this.session;
+    const model = s?.model;
+    if (!s || !model) return;
+    const headers = event?.headers;
+    const rawPool = model.api === "pi-messages" && headers && typeof headers === "object"
+      ? headers["x-radius-credit-pool"]
+      : undefined;
+    if (rawPool !== "plan" && rawPool !== "payg") {
+      if (this.radiusCreditPool !== null) {
+        this.radiusCreditPool = null;
+        this.pushState("billing");
+      }
+      return;
+    }
+    const prev = this.radiusCreditPool;
+    const changed = !prev || prev.sessionId !== s.sessionId || prev.provider !== model.provider || prev.modelId !== model.id || prev.pool !== rawPool;
+    this.radiusCreditPool = { sessionId: s.sessionId, provider: model.provider, modelId: model.id, pool: rawPool };
+    if (changed) this.pushState("billing");
   }
 
   #projectTrusted(cwd, defaultTrustOverride = undefined) {

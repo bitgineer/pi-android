@@ -516,7 +516,7 @@ fun ThinkingPickerSheet(
                         "medium" -> tr("均衡思考，日常编码推荐", "Balanced reasoning for everyday coding")
                         "high" -> tr("深度推理，适合复杂架构与排错", "Deep reasoning for architecture & debugging")
                         "xhigh" -> tr("超深推理，攻克高难度问题", "Extra-high reasoning for hard problems")
-                        "max" -> tr("最大思考预算，全面深度分析", "Maximum thinking budget for thorough analysis")
+                        "max" -> tr("最大推理深度，全面深度分析", "Maximum reasoning for thorough analysis")
                         else -> null
                     }
                     Row(

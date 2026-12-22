@@ -431,7 +431,12 @@ class HostCommands(
     }
 
     /** 扩展补全链（`ctx.ui.addAutocompleteProvider`）的一次查询结果。 */
-    data class ExtensionCompletion(val value: String, val label: String, val description: String?)
+    data class ExtensionCompletion(
+        val value: String,
+        val label: String,
+        val description: String?,
+        val trigger: String? = null,
+    )
     data class AutocompleteReply(val prefix: String, val items: List<ExtensionCompletion>)
 
     suspend fun uiAutocomplete(
@@ -454,6 +459,7 @@ class HostCommands(
                 value = value,
                 label = o.str("label") ?: value,
                 description = o.str("description"),
+                trigger = o.str("trigger"),
             )
         }.orEmpty()
         return AutocompleteReply(prefix = prefix, items = items)
@@ -477,6 +483,7 @@ class HostCommands(
                 put("value", JsonPrimitive(item.value))
                 put("label", JsonPrimitive(item.label))
                 item.description?.let { put("description", JsonPrimitive(it)) }
+                item.trigger?.let { put("trigger", JsonPrimitive(it)) }
             })
         })
         val nextLines = (res["lines"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: lines

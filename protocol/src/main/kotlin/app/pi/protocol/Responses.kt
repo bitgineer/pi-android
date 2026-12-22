@@ -185,6 +185,8 @@ object PiResponses {
         val tokens: TokenTotals?,
         val cost: Double?,
         val contextUsage: ContextUsage?,
+        /** Pi 1.11.0 `getBillingLabel(session)`: `"(sub)"` | `"(payg)"` | `null`. */
+        val billingLabel: String? = null,
     )
 
     /**
@@ -421,6 +423,7 @@ object PiResponses {
             tokens = tokens,
             cost = obj.dbl("cost"),
             contextUsage = usage,
+            billingLabel = obj.str("billingLabel"),
         )
     }
 

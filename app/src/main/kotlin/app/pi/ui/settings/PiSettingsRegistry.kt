@@ -81,13 +81,13 @@ private fun choices(vararg pairs: Pair<String, String>): List<PiOption> =
 private fun buildThinkingLevelOptions(zh: Boolean): List<PiOption> {
     fun t(z: String, e: String) = if (zh) z else e
     val descriptions = mapOf(
-        "off" to t("关闭思考推理，直接输出回答", "Disable reasoning; respond directly"),
-        "minimal" to t("最少推理（约 1k token 预算）", "Minimal reasoning (~1k token budget)"),
-        "low" to t("轻量推理（约 2k token 预算）", "Light reasoning (~2k token budget)"),
-        "medium" to t("均衡推理（约 8k token 预算）", "Balanced reasoning (~8k token budget)"),
-        "high" to t("深度推理（约 16k token 预算）", "Deep reasoning (~16k token budget)"),
-        "xhigh" to t("极深推理（约 32k token 预算，仅部分模型支持）", "Extra-high reasoning (~32k tokens; selected models only)"),
-        "max" to t("最大推理深度（仅部分模型支持）", "Maximum reasoning depth (selected models only)"),
+        "off" to t("关闭思考推理，直接输出回答", "No reasoning; respond directly"),
+        "minimal" to t("极简推理，最快响应", "Very brief reasoning"),
+        "low" to t("轻量推理，适合简单任务", "Light reasoning"),
+        "medium" to t("中等推理，日常任务均衡", "Moderate reasoning"),
+        "high" to t("深度推理，适合复杂问题", "Deep reasoning"),
+        "xhigh" to t("超深推理（仅部分模型支持）", "Extra-high reasoning (selected models only)"),
+        "max" to t("最大推理深度（仅部分模型支持）", "Maximum reasoning (selected models only)"),
     )
     return PiThinkingLevel.entries
         .map { PiOption(it.wire, it.label, descriptions[it.wire]) }
@@ -921,6 +921,17 @@ private fun buildSettings(zh: Boolean): List<PiSetting> {
                 "final" to t("仅完成后渲染", "Final only"),
                 "off" to t("关闭（仅显示源码）", "Off (source only)"),
             ),
+            emptyListLabel = emptyDefault,
+        ),
+        PiSetting(
+            key = "markdown.showLinkUrls",
+            title = t("显示链接地址", "Show Link URLs"),
+            description = t("在可点击的 Markdown 链接文字后附加显示目标 URL。", "Display target URLs after clickable Markdown link text."),
+            kind = PiRowKind.Switch,
+            group = G_APPEARANCE,
+            section = t("外观", "Appearance"),
+            effective = EffectiveKind.Immediate,
+            defaultValue = bool(false),
             emptyListLabel = emptyDefault,
         ),
 

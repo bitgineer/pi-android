@@ -212,8 +212,11 @@ internal fun PiSessionViewModel.applyExtensionCompletionImpl(
     val commands = session?.commands
     val clamped = cursorOffset.coerceIn(0, draft.length)
     dismissExtensionAutocomplete()
-    fun fallbackApply(): Pair<String, Int> =
-        autocompleteRepo.applyFallbackCompletion(draft, clamped, prefix, item.value)
+    fun fallbackApply(): Pair<String, Int> {
+        val trig = item.trigger?.takeIf { it.isNotEmpty() }
+        val plain = if (trig != null && item.value.startsWith(trig)) item.value.removePrefix(trig) else item.value
+        return autocompleteRepo.applyFallbackCompletion(draft, clamped, prefix, plain)
+    }
     if (commands == null) {
         val (text, nextCursor) = fallbackApply()
         onApplied(text, nextCursor)

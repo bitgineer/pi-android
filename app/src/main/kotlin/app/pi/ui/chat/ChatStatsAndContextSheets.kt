@@ -235,6 +235,7 @@ fun ContextSheet(
                                 )
                             },
                             lastMessage = state.lastUsage,
+                            billingLabel = stats.billingLabel,
                         )
                         if (onOpenCompactionSettings != null) {
                             Row(
@@ -330,6 +331,7 @@ fun SessionStatsSheet(
                             )
                         },
                         lastMessage = state.lastUsage,
+                        billingLabel = stats.billingLabel,
                     )
                     Column(
                         modifier = Modifier
@@ -466,7 +468,12 @@ private fun contextWindowLine(
 }
 
 @Composable
-private fun UsageBlock(turn: TokenUsage?, session: TokenUsage?, lastMessage: TokenUsage?) {
+private fun UsageBlock(
+    turn: TokenUsage?,
+    session: TokenUsage?,
+    lastMessage: TokenUsage?,
+    billingLabel: String? = null,
+) {
     val palette = PiTheme.palette
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
@@ -496,7 +503,13 @@ private fun UsageBlock(turn: TokenUsage?, session: TokenUsage?, lastMessage: Tok
                     .background(palette.borderMuted.copy(alpha = 0.45f)),
             )
             Spacer(Modifier.width(10.dp))
-            UsageColumn(tr("本会话累计", "Session Total"), session, Modifier.weight(1f), cumulative = true)
+            UsageColumn(
+                tr("本会话累计", "Session Total"),
+                session,
+                Modifier.weight(1f),
+                cumulative = true,
+                billingLabel = billingLabel,
+            )
         }
         Column(
             modifier = Modifier
@@ -573,7 +586,13 @@ private fun HitRateRow(label: String, rate: HitRate) {
 }
 
 @Composable
-private fun UsageColumn(title: String, usage: TokenUsage?, modifier: Modifier = Modifier, cumulative: Boolean) {
+private fun UsageColumn(
+    title: String,
+    usage: TokenUsage?,
+    modifier: Modifier = Modifier,
+    cumulative: Boolean,
+    billingLabel: String? = null,
+) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             text = title,
@@ -593,7 +612,9 @@ private fun UsageColumn(title: String, usage: TokenUsage?, modifier: Modifier = 
         KvRow(tr("输出", "Output"), usage.output?.let { exactCount(it) } ?: "—")
         KvRow(tr("缓存读", "Cache R"), usage.cacheRead?.let { exactCount(it) } ?: "—")
         KvRow(tr("缓存写", "Cache W"), usage.cacheWrite?.let { exactCount(it) } ?: "—")
-        KvRow(tr("费用", "Cost"), usage.cost?.let { "$" + String.format(Locale.US, "%.3f", it) } ?: "—")
+        val costText = usage.cost?.let { "$" + String.format(Locale.US, "%.3f", it) } ?: "—"
+        val suffix = billingLabel?.takeIf { cumulative && it.isNotBlank() }?.let { " $it" }.orEmpty()
+        KvRow(tr("费用", "Cost"), costText + suffix)
     }
 }
 

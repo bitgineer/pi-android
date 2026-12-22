@@ -87,6 +87,7 @@ import app.pi.runtime.PiPaths
 import app.pi.runtime.PiProjectConfig
 import app.pi.runtime.PtyLauncher
 import app.pi.settings.PiSettingsFileStore
+import app.pi.settings.readBoolean
 import app.pi.settings.readString
 import app.pi.ui.components.PiIcons
 import app.pi.ui.render.rich.FenceInfo
@@ -2610,6 +2611,57 @@ internal object PiMermaidModeSource {
         "${globalFile.lastModified()}:${globalFile.length()}|${projectFile.lastModified()}:${projectFile.length()}"
 }
 
+@Composable
+internal fun rememberPiShowLinkUrls(): Boolean {
+    val context = LocalContext.current
+    val epoch = PiMarkdownLinkUrlSource.epoch
+    return remember(context, epoch) { PiMarkdownLinkUrlSource.showLinkUrls(context) }
+}
+
+internal object PiMarkdownLinkUrlSource {
+    private class Cached(
+        val globalFile: File,
+        val projectFile: File,
+        val stamp: String,
+        val show: Boolean,
+    )
+
+    private val lock = Any()
+    private var cached: Cached? = null
+    private val _epoch = mutableIntStateOf(0)
+    val epoch: Int get() = _epoch.intValue
+
+    fun invalidate() {
+        synchronized(lock) { cached = null }
+        _epoch.intValue += 1
+    }
+
+    fun showLinkUrls(context: Context): Boolean {
+        val fresh = cached
+        if (fresh != null && stampOf(fresh) == fresh.stamp) return fresh.show
+        synchronized(lock) {
+            cached?.let { if (stampOf(it) == it.stamp) return it.show }
+            val app = context.applicationContext ?: context
+            val paths = PiPaths(
+                filesDir = app.filesDir,
+                nativeLibDir = File(app.applicationInfo.nativeLibraryDir),
+            )
+            val workspace = PtyLauncher.workspaceHost(app)
+            val globalFile = File(paths.agentDir, "settings.json")
+            val projectFile = PiProjectConfig.settingsFile(workspace)
+            val store = PiSettingsFileStore.forWorkspace(agentDir = paths.agentDir, workspace = workspace)
+            val show = runCatching { store.readBoolean(SHOW_LINK_URLS_SETTING_KEY) }.getOrNull() ?: false
+            cached = Cached(globalFile, projectFile, stampOf(globalFile, projectFile), show)
+            return show
+        }
+    }
+
+    private fun stampOf(entry: Cached): String = stampOf(entry.globalFile, entry.projectFile)
+
+    private fun stampOf(globalFile: File, projectFile: File): String =
+        "${globalFile.lastModified()}:${globalFile.length()}|${projectFile.lastModified()}:${projectFile.length()}"
+}
+
 private fun piMermaidModeOf(raw: String?): PiMermaidMode = when (raw?.trim()?.lowercase()) {
     "off" -> PiMermaidMode.Off
     "final" -> PiMermaidMode.Final
@@ -2639,4 +2691,5 @@ private const val SVG_LANGUAGE = "svg"
 private val STACK_TRACE_LANGUAGES = setOf("stacktrace", "stack", "stack-trace", "traceback")
 private val WHITESPACE = Regex("\\s+")
 private const val MERMAID_SETTING_KEY = "markdown.mermaid"
+private const val SHOW_LINK_URLS_SETTING_KEY = "markdown.showLinkUrls"
 private const val BARE_URL_MAX_CHARS = 8192

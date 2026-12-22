@@ -364,8 +364,31 @@ const UBUNTU_PORTS = "https://ports.ubuntu.com/ubuntu-ports";
  *     - 修复 `cache-stats.js` 遇到返回模型名与配置名不一致（如 `claude-opus-5.5` vs `claude-opus-5-5`）误报模型切换缓存未命中的问题；
  *     - 修复软链/大小写导致的 `AGENTS.md` 与扩展重复加载，以及 Qwen Token Plan 思考切换和 `pi-tui` 长对话渲染加速（`SEGMENT_RESET` 仅增量导出，兼容 `surfaces.mjs`）。
  *  4. **许可证核查**：v1.10.0 根 `LICENSE` 与 v1.9.1 逐字节一致（sha256 `4780a6e9…`），121 个依赖包许可证缺口结构不变，引擎锁文件与许可证清单同步刷新。
+ *
+ * ## 1.10.0 → 1.11.0 升级审计结论（2026-12-22）
+ *  1. **契约与运行时零破坏**：`tools/sdk-host/contract.mjs` 全绿；同步补齐 `ModelRuntime.dispose`、
+ *     `SettingsManager.getShowLinkUrls`/`setShowLinkUrls` 及 `core/billing.js#getBillingLabel` 契约项，
+ *     并修复 `contract.mjs` 相对 `process.cwd()` 路径解析缺陷。
+ *  2. **`@` 文件引用不再插入前导 `@`（#12758）**：Pi 1.11.0 `read`/`edit`/`write`/`ls`/`grep`/`find`
+ *     停止剥离前导 `@`，同时 `@` 补全改用 `AutocompleteItem.trigger = "@"` 并在落字时移除 `@`、将 `!` 开头路径改写为 `./!…`、
+ *     对单段绝对路径 `"/name"` 加引号。同步升级 `sdk-host/ui/context.mjs`、`HostCommands.kt`、`PiFileMentions.kt`
+ *     与 `ProjectScreen.kt`，避免模型把 `@path` 传给 `read` 触发 `ENOENT`。
+ *  3. **Radius 计费标签 `(sub)` / `(payg)`（`core/billing.js`）**：`sdk-host/state.mjs` 按需懒加载
+ *     `core/billing.js#getBillingLabel()`（非 Radius 模型零冷启动开销）透传 `billingLabel`；`Responses.kt`、
+ *     `HostState.kt` 与 `ChatStatsAndContextSheets.kt` 全链路展示当前模型计费池标识；Radius 从 plan 切至 payg 的
+ *     实时警告经官方 `onResponse` → `ui.notify` 原生继承。
+ *  4. **`markdown.showLinkUrls` 与链接安全校验**：`PiSettingsRegistry.kt`、`PiSessionSettingsSync.kt`
+ *     （`setShowLinkUrls`）、`AppearanceScreen.kt` 与 `PiMarkdownInline.kt` 全链路落地「显示链接地址」开关；
+ *     非 `http`/`https`/`mailto`/`file` 相对/占位链接不再渲染为无效可点链接，并对齐官方展示目标后缀。
+ *  5. **思考等级选择器、OAuth 默认推荐项与 `models.json` 覆盖无损透传**：
+ *     - 移除 `ModelsSheets.kt` / `PiSettingsRegistry.kt` / `ChatSheets.kt` 中已失真的 `~1k/2k/8k/16k/32k token 预算` 文案；
+ *     - `HostAuth.kt` 与 `ProviderConnectSheet.kt` 解析并高亮 `AuthPrompt.default` 推荐登录项；
+ *     - `ProviderForm.kt` 补齐 `imageModelOverrides` / `classifierModelOverrides` 有效覆盖识别与计数保留；
+ *     - `ModelRuntime.dispose()` OAuth 刷新清理、决策/图像模型注册、Compacted history 通知与新模型目录均原生继承。
+ *  6. **许可证核查**：v1.11.0 根 `LICENSE` 与 v1.10.0 逐字节一致（sha256 `4780a6e9…`），3 个 `@aws-sdk/*`
+ *     无许可包版本同步至 `3.973.2 / 3.973.2 / 3.998.10`，引擎锁文件与许可证清单同步刷新。
  */
-const PI_VERSION = "1.10.0";
+const PI_VERSION = "1.11.0";
 
 /**
  * proroot — the optional second container runtime, and the only artifact here whose

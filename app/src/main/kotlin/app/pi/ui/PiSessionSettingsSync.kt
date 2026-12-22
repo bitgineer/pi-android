@@ -194,9 +194,13 @@ internal fun PiSessionViewModel.onSettingWrittenImpl(key: String) {
     if (key == "markdown.mermaid") {
         app.pi.ui.render.PiMermaidModeSource.invalidate()
     }
+    if (key == "markdown.showLinkUrls") {
+        app.pi.ui.render.PiMarkdownLinkUrlSource.invalidate()
+    }
     if (
         key == "hideThinkingBlock" ||
         key == "markdown.mermaid" ||
+        key == "markdown.showLinkUrls" ||
         key.startsWith("app.appearance.") ||
         key.startsWith("app.tools.") ||
         key.startsWith("notices.") ||
@@ -267,6 +271,7 @@ private fun PiSessionViewModel.sdkSetterFor(key: String): Pair<String, List<Json
         "shellCommandPrefix" -> (raw as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }?.let { "setShellCommandPrefix" to listOf(JsonPrimitive(it)) }
         "enabledModels" -> (raw as? JsonArray)?.let { arr -> "setEnabledModels" to listOf(arr) }
         "markdown.mermaid" -> (raw as? JsonPrimitive)?.content?.let { "setMermaidRenderingMode" to listOf(JsonPrimitive(it)) }
+        "markdown.showLinkUrls" -> (raw as? JsonPrimitive)?.content?.toBooleanStrictOrNull()?.let { "setShowLinkUrls" to listOf(JsonPrimitive(it)) }
         "npmCommand" -> (raw as? JsonArray)?.let { arr -> "setNpmCommand" to listOf(arr) }
         else -> null
     }

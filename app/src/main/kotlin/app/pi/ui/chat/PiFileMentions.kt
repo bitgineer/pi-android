@@ -65,14 +65,16 @@ package app.pi.ui.chat
  */
 object PiFileMentions {
 
-    /** One candidate, mirroring pi's `AutocompleteItem` (`autocomplete.ts:224-228`). */
+    /** One candidate, mirroring pi's `AutocompleteItem` (`autocomplete.ts:260-270`). */
     data class Item(
-        /** The text a pick inserts, already carrying `@` and any quotes. */
+        /** The plain path a pick inserts (quotes included when needed, without the leading `@` trigger). */
         val value: String,
         /** What the row shows: the base name, with a trailing slash for a directory. */
         val label: String,
-        /** The workspace-relative path, which is pi's `description` (`:804`). */
+        /** The workspace-relative path, which is pi's `description` (`:857`). */
         val description: String?,
+        /** Leading trigger that opened this completion (`"@"` for file mentions, Pi 1.11.0 `#12758`). */
+        val trigger: String? = "@",
     )
 
     /** A `@` prefix with the `@` and any quote stripped, as [parse] returns it. */
@@ -130,6 +132,7 @@ object PiFileMentions {
     const val SCOPE_MARKER: String = "pi-mention-scope="
 
     private val DELIMITERS = charArrayOf(' ', '\t', '"', '\'', '=')
+    private val SINGLE_SEGMENT_ABSOLUTE_PATH = Regex("^/[^/]+$")
 
     // ------------------------------------------------------------------ triggers
 
@@ -432,27 +435,45 @@ object PiFileMentions {
     }
 
     /**
-     * `buildCompletionValue` (`autocomplete.ts:107-121`) for the mention case,
-     * where `isAtPrefix` is always true: `@path`, quoted as `@"path"` when the
-     * prefix was already quoted or the path contains a space.
+     * Pi 1.11.0 (`#12758`) `buildCompletionValue` (`autocomplete.ts:135-156`) with `@` stripped:
+     * `@` only opens the file search — `read`/`edit`/`write`/`ls`/`grep`/`find` no longer strip
+     * a leading `@`, so inserted mentions use plain paths.
+     *
+     * Guardrails matching upstream:
+     *  - a path starting with `!` is rewritten to `./!…` so it won't execute bash at prompt start;
+     *  - a single-segment absolute path like `/export` is quoted as `"/export"` so it won't read
+     *    as a slash command;
+     *  - spaces or an already-quoted prefix are wrapped in `"..."`.
      */
-    fun buildCompletionValue(path: String, quoted: Boolean): String =
-        if (quoted || path.contains(' ')) "@\"$path\"" else "@$path"
+    fun buildCompletionValue(path: String, quoted: Boolean): String {
+        val text = if (path.startsWith("!")) "./$path" else path
+        val needsQuotes = quoted ||
+            text.any { it == ' ' || it == '\t' } ||
+            SINGLE_SEGMENT_ABSOLUTE_PATH.matches(text)
+        return if (needsQuotes) "\"$text\"" else text
+    }
 
     /**
      * Insert a picked candidate: replace the mention token the draft ends with.
      *
-     * pi's `@` branch of `applyCompletion` (`autocomplete.ts:412-429`): a file is
-     * followed by a space and a directory is not, so `@dir/` keeps completing
-     * (`:415`). pi additionally fixes up a quote that is already after the caret;
-     * with the caret at the end there is never one, and the token replaced here
-     * includes any quote it carried.
+     * Pi 1.11.0 (`#12758`): files insert a plain path (without the `@` trigger) followed by a
+     * trailing space. Directories keep the leading trigger (`@dir/` or `@"my dir/"`) without a
+     * trailing space so Android's [prefixOf] keeps the mention popup open while drilling down;
+     * picking a file inside replaces the entire `@dir/...` prefix with the clean plain path.
      */
     fun apply(text: String, prefix: String, item: Item): String {
         if (!text.endsWith(prefix)) return text
         val isDirectory = item.label.endsWith("/")
-        val suffix = if (isDirectory) "" else " "
-        return text.dropLast(prefix.length) + item.value + suffix
+        val base = text.dropLast(prefix.length)
+        return if (isDirectory) {
+            val trig = item.trigger.orEmpty()
+            val dirToken = if (trig.isNotEmpty() && !item.value.startsWith(trig)) trig + item.value else item.value
+            base + dirToken
+        } else {
+            val trig = item.trigger.orEmpty()
+            val plain = if (trig.isNotEmpty() && item.value.startsWith(trig)) item.value.removePrefix(trig) else item.value
+            base + plain + " "
+        }
     }
 
     private fun scopedPathForDisplay(displayBase: String, relativePath: String): String =
