@@ -933,10 +933,10 @@ internal object StudioStillAndPdfRenderer {
 
     private fun isSolidBlackBitmap(bmp: Bitmap): Boolean {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return true
-        for (r in 0 until 4) {
-            val y = ((r + 0.5) * bmp.height / 4).toInt().coerceIn(0, bmp.height - 1)
-            for (c in 0 until 4) {
-                val x = ((c + 0.5) * bmp.width / 4).toInt().coerceIn(0, bmp.width - 1)
+        for (r in 0 until 8) {
+            val y = ((r + 0.5) * bmp.height / 8).toInt().coerceIn(0, bmp.height - 1)
+            for (c in 0 until 8) {
+                val x = ((c + 0.5) * bmp.width / 8).toInt().coerceIn(0, bmp.width - 1)
                 val px = bmp.getPixel(x, y)
                 if (((px ushr 16) and 0xFF) > 2 || ((px ushr 8) and 0xFF) > 2 || (px and 0xFF) > 2) return false
             }
@@ -1071,12 +1071,16 @@ internal object StudioStillAndPdfRenderer {
                 postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null); wv.invalidate() }; sw.countDown() }
                 sw.await(1_000L, TimeUnit.MILLISECONDS)
             }
-            awaitCommit(wv, nudge = false)
+            awaitCommit(wv, nudge = switchFromHw)
             val l = CountDownLatch(1)
             val out = AtomicReference<Bitmap?>(null)
             val drawErr = AtomicReference<Throwable?>(null)
             postMain {
                 try {
+                    if (wv.width != outW || wv.height != outH) {
+                        wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
+                        wv.layout(0, 0, outW, outH)
+                    }
                     val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
                     wv.draw(Canvas(bmp))
@@ -1090,7 +1094,7 @@ internal object StudioStillAndPdfRenderer {
             l.await(5_000L, TimeUnit.MILLISECONDS)
             if (switchFromHw && !disposed.get()) {
                 val restore = CountDownLatch(1)
-                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_HARDWARE, null) }; restore.countDown() }
+                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_NONE, null) }; restore.countDown() }
                 restore.await(1_000L, TimeUnit.MILLISECONDS)
             }
             drawErr.get()?.let { throw it }
@@ -1114,10 +1118,16 @@ internal object StudioStillAndPdfRenderer {
                             try {
                                 if (disposed.get() || !captureArmed.get()) return@setOnImageAvailableListener
                                 val bmp = imageToArgbBitmap(img, outW, outH)
+                                val black = !transparentBg && isSolidBlackBitmap(bmp)
                                 synchronized(frameLock) {
-                                    latestFrameBmp.getAndSet(bmp)?.let { old -> if (!old.isRecycled) runCatching { old.recycle() } }
+                                    val prev = latestFrameBmp.get()
+                                    if (!black || prev == null || prev.isRecycled) {
+                                        latestFrameBmp.getAndSet(bmp)?.let { old -> if (!old.isRecycled) runCatching { old.recycle() } }
+                                    } else {
+                                        runCatching { bmp.recycle() }
+                                    }
                                 }
-                                frameLatchRef.get()?.countDown()
+                                if (!black) frameLatchRef.get()?.countDown()
                             } catch (_: Throwable) {
                             } finally {
                                 runCatching { img.close() }
@@ -1155,7 +1165,9 @@ internal object StudioStillAndPdfRenderer {
                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         settings.textZoom = 100
                         settings.offscreenPreRaster = true
-                        setLayerType(if (usePresentation) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE, null)
+                        // Use LAYER_TYPE_NONE on Presentation so Chromium renders straight to the VirtualDisplay
+                        // surface without a redundant HWUI offscreen FBO (which can clear to black under heavy filters/blend modes).
+                        setLayerType(if (usePresentation) View.LAYER_TYPE_NONE else View.LAYER_TYPE_SOFTWARE, null)
                     }
                     wvRef.set(wv)
 
@@ -1255,12 +1267,16 @@ internal object StudioStillAndPdfRenderer {
                 val bmp = if (useHardware) {
                     var hwBmp = grabHardwareFrame(wv, if (idx == 0) 2_500L else 1_500L)
                     if (hwBmp == null || isSolidBlackBitmap(hwBmp)) {
-                        // One extra GPU commit window for cold-start Skia filter/mix-blend-mode shader compile
                         hwBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                        Thread.sleep(120L)
+                        Thread.sleep(150L)
                         hwBmp = grabHardwareFrame(wv, 2_000L)
                     }
-                    hwBmp ?: grabSoftwareFrame(wv, switchFromHw = true)
+                    if (hwBmp != null && !isSolidBlackBitmap(hwBmp)) {
+                        hwBmp
+                    } else {
+                        hwBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                        grabSoftwareFrame(wv, switchFromHw = true)
+                    }
                 } else {
                     grabSoftwareFrame(wv, switchFromHw = false)
                 }

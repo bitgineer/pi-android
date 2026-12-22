@@ -1221,8 +1221,8 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       new Promise(function(resolve){ setTimeout(resolve, ms); })
     ]);
   }
-  function __piDecodeImg(im, ms){
-    if (!im || (__piDecodedImgs && __piDecodedImgs.has(im))) return null;
+  function __piDecodeImg(im, ms, force){
+    if (!im || (!force && __piDecodedImgs && __piDecodedImgs.has(im))) return null;
     try { if (im.loading === 'lazy') im.loading = 'eager'; } catch(_){}
     if (typeof im.decode !== 'function') return null;
     var p = __piBounded(im.decode(), ms || 6000);
@@ -1471,7 +1471,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
         var vImgs = document.querySelectorAll('img');
         for (var vi = 0; vi < vImgs.length; vi++) {
           if (vImgs[vi].closest && vImgs[vi].closest('.pi-hf-clip-hidden')) continue;
-          var vdp = __piDecodeImg(vImgs[vi], 4000);
+          var vdp = __piDecodeImg(vImgs[vi], 4000, Boolean(forceRepaint));
           if (vdp) pendingPromises.push(vdp);
         }
       } catch(e){}

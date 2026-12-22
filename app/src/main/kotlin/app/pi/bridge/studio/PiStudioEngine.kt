@@ -439,7 +439,15 @@ object PiStudioEngine {
     fun still(context: Context, spec: JSONObject): JSONObject {
         val compiled = compileAndPlan(context, spec, previewMode = false)
         val ir = compiled.ir
-        val format = spec.optString("format", "png").trim().lowercase(Locale.US)
+        val explicitFormat = spec.optString("format", "").trim().lowercase(Locale.US)
+        val format = explicitFormat.ifBlank {
+            val hint = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.trim().lowercase(Locale.US)
+            when {
+                hint.endsWith(".jpg") || hint.endsWith(".jpeg") -> "jpg"
+                hint.endsWith(".webp") -> "webp"
+                else -> "png"
+            }
+        }
         val ext = when (format) {
             "jpg", "jpeg" -> "jpg"
             "webp" -> "webp"
@@ -485,11 +493,11 @@ object PiStudioEngine {
                 val resolved = reqTimes.map { resolveStillTimeMs(it, ir) }
                 val outPaths = spec.optJSONArray("outputPaths")
                 val rawDir = spec.optString("outputDir", "").ifBlank { spec.optString("outputPath", "") }.trim()
-                val outDir = MediaPathResolver.resolveOutputFile(
+                val outDir = MediaPathResolver.resolveOutputDir(
                     context = context,
-                    raw = rawDir.ifBlank { ".pi-studio-tmp/stills_${System.currentTimeMillis()}" },
-                    defaultName = "stills_${System.currentTimeMillis()}",
-                ).apply { mkdirs() }
+                    raw = rawDir.ifBlank { null },
+                    defaultSubdir = ".pi-studio-tmp/stills_${System.currentTimeMillis()}",
+                )
                 val framesArr = JSONArray()
                 StudioStillAndPdfRenderer.renderDirectStillBatch(
                     context = context.applicationContext,
