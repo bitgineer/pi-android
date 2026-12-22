@@ -911,8 +911,10 @@ void main() {
                         synchronized(frameLock) {
                             if (!frameAvailable.get()) {
                                 // Wakes immediately (2-15ms) via SurfaceTexture.onFrameAvailable;
-                                // 200ms ceiling prevents heavy blur/SVG frames from grabbing stale textures.
-                                frameLock.wait(200)
+                                // give the very first frame extra headroom (1500ms) for cold-start
+                                // Skia shader compilation (filter / mix-blend-mode) and GPU uploads.
+                                val waitCeilingMs = if (!hasRenderedOverlayFrame) 1500L else 300L
+                                frameLock.wait(waitCeilingMs)
                             }
                         }
                         frameAvailable.set(false)
@@ -1213,14 +1215,135 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     }
     window.__hyperframes = hfApi;
   })();
+  var __piDecodedImgs = (typeof WeakSet === 'function') ? new WeakSet() : null;
+  var __piNudgeTick = 0;
+  function boundedPromise(p, ms){
+    return Promise.race([
+      Promise.resolve(p).catch(function(){}),
+      new Promise(function(resolve){ setTimeout(resolve, ms); })
+    ]);
+  }
+  function decodeSingleImage(im, timeoutMs){
+    if (!im) return null;
+    try {
+      if (im.loading === 'lazy') im.loading = 'eager';
+      var hasSrc = Boolean(im.currentSrc || im.getAttribute('src'));
+      if (!hasSrc) return null;
+      if (__piDecodedImgs && __piDecodedImgs.has(im) && im.complete && im.naturalWidth > 0) {
+        return null;
+      }
+      var p;
+      if (typeof im.decode === 'function') {
+        // CRITICAL: Always call im.decode() even when im.complete === true!
+        // On local HTTP assets im.complete becomes true as soon as bytes arrive,
+        // BEFORE Chromium has decoded the bitmap and uploaded it to GPU texture.
+        p = im.decode().then(function(){
+          if (__piDecodedImgs && im.naturalWidth > 0) __piDecodedImgs.add(im);
+        }).catch(function(){});
+      } else if (!im.complete) {
+        p = new Promise(function(resolve){
+          im.addEventListener('load', resolve, { once: true });
+          im.addEventListener('error', resolve, { once: true });
+        });
+      } else {
+        return null;
+      }
+      return boundedPromise(p, timeoutMs || 6000);
+    } catch(e) {
+      return null;
+    }
+  }
+  function collectCssBgImageDecodes(timeoutMs){
+    var out = [];
+    try {
+      var seenUrls = {};
+      var els = document.querySelectorAll('body, body *');
+      var urlRe = /url\(\s*(['"]?)(.*?)\1\s*\)/g;
+      for (var i = 0; i < els.length && out.length < 48; i++) {
+        var cs = window.getComputedStyle(els[i]);
+        if (!cs) continue;
+        var bg = cs.backgroundImage;
+        if (!bg || bg === 'none' || bg.indexOf('url(') < 0) continue;
+        urlRe.lastIndex = 0;
+        var m;
+        while ((m = urlRe.exec(bg)) !== null && out.length < 48) {
+          var u = (m[2] || '').trim();
+          if (!u || seenUrls[u] || u.indexOf('#') === 0) continue;
+          seenUrls[u] = true;
+          try {
+            var pre = new Image();
+            pre.decoding = 'sync';
+            pre.src = u;
+            if (typeof pre.decode === 'function') {
+              out.push(boundedPromise(pre.decode(), timeoutMs || 5000));
+            }
+          } catch(_){}
+        }
+      }
+    } catch(e){}
+    return out;
+  }
+  window.__piStudioNudgeCompositor = function(){
+    try {
+      var el = document.getElementById('__pi_studio_viz_nudge');
+      if (!el && document.documentElement) {
+        el = document.createElement('div');
+        el.id = '__pi_studio_viz_nudge';
+        el.setAttribute('aria-hidden', 'true');
+        el.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647;background:rgba(1,1,1,0.004);transform:translateZ(0);';
+        document.documentElement.appendChild(el);
+      }
+      if (el) {
+        __piNudgeTick = (__piNudgeTick + 1) & 1023;
+        el.style.opacity = (__piNudgeTick % 2 === 0) ? '0.99' : '1';
+      }
+      if (document.body) void document.body.offsetHeight;
+    } catch(e){}
+    return String(__piNudgeTick);
+  };
+  window.__piStudioStageHasVisibleContent = function(){
+    try {
+      function isNonBlackColor(c){
+        if (!c || c === 'transparent' || c === 'rgba(0, 0, 0, 0)') return false;
+        var m = c.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+        if (!m) return true;
+        var r = parseFloat(m[1]), g = parseFloat(m[2]), b = parseFloat(m[3]);
+        var a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+        if (isNaN(a) || a <= 0.02) return false;
+        return r > 4 || g > 4 || b > 4;
+      }
+      var rootBg = document.documentElement ? window.getComputedStyle(document.documentElement) : null;
+      if (rootBg && (isNonBlackColor(rootBg.backgroundColor) || (rootBg.backgroundImage && rootBg.backgroundImage !== 'none'))) return '1';
+      var bodyBg = document.body ? window.getComputedStyle(document.body) : null;
+      if (bodyBg && (isNonBlackColor(bodyBg.backgroundColor) || (bodyBg.backgroundImage && bodyBg.backgroundImage !== 'none'))) return '1';
+      var els = document.querySelectorAll('body *');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.id === '__pi_studio_viz_nudge') continue;
+        var tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'META' || tag === 'LINK' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') continue;
+        if (el.closest && el.closest('.pi-hf-clip-hidden')) continue;
+        var cs = window.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        var op = parseFloat(cs.opacity);
+        if (!isNaN(op) && op <= 0.02) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1 || r.bottom <= 0 || r.right <= 0) continue;
+        if (tag === 'IMG' && el.naturalWidth > 0) return '1';
+        if (tag === 'CANVAS' || tag === 'SVG') return '1';
+        if (isNonBlackColor(cs.backgroundColor) || (cs.backgroundImage && cs.backgroundImage !== 'none')) return '1';
+        if (isNonBlackColor(cs.borderTopColor) && parseFloat(cs.borderTopWidth) > 0) return '1';
+        for (var ch = el.firstChild; ch; ch = ch.nextSibling) {
+          if (ch.nodeType === 3 && ch.nodeValue && ch.nodeValue.trim().length > 0 && isNonBlackColor(cs.color)) return '1';
+        }
+      }
+      return '0';
+    } catch(e) {
+      return '1';
+    }
+  };
   window.__piStudioWaitReady = function(){
     if (window.__piStudioAssetsReady) return;
-    function bounded(p, ms){
-      return Promise.race([
-        Promise.resolve(p).catch(function(){}),
-        new Promise(function(resolve){ setTimeout(resolve, ms); })
-      ]);
-    }
     var tasks = [];
     try {
       if (document.fonts) {
@@ -1232,13 +1355,13 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
           document.fonts.forEach(function(face){
             try {
               if (face && face.status !== 'loaded' && typeof face.load === 'function') {
-                fontLoads.push(bounded(face.load(), 6000));
+                fontLoads.push(boundedPromise(face.load(), 6000));
               }
             } catch(e){}
           });
         }
         var fontsSettled = Promise.all(fontLoads).then(function(){
-          return document.fonts.ready ? bounded(document.fonts.ready, 6000) : undefined;
+          return document.fonts.ready ? boundedPromise(document.fonts.ready, 6000) : undefined;
         });
         tasks.push(fontsSettled);
       }
@@ -1246,18 +1369,20 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     try {
       var imgs = document.querySelectorAll('img');
       for (var i = 0; i < imgs.length; i++) {
-        var im = imgs[i];
-        if (!im.complete && typeof im.decode === 'function') {
-          tasks.push(bounded(im.decode(), 6000));
-        }
+        var dp = decodeSingleImage(imgs[i], 6000);
+        if (dp) tasks.push(dp);
       }
+    } catch(e){}
+    try {
+      var bgDecodes = collectCssBgImageDecodes(5000);
+      for (var bi = 0; bi < bgDecodes.length; bi++) tasks.push(bgDecodes[bi]);
     } catch(e){}
     try {
       if (window.__hf && window.__hf.buildReady && typeof window.__hf.buildReady === 'object') {
         var bkeys = Object.keys(window.__hf.buildReady);
         for (var j = 0; j < bkeys.length; j++) {
           var bp = window.__hf.buildReady[bkeys[j]];
-          if (bp && typeof bp.then === 'function') tasks.push(bounded(bp, 8000));
+          if (bp && typeof bp.then === 'function') tasks.push(boundedPromise(bp, 8000));
         }
       }
     } catch(e){}
@@ -1265,7 +1390,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       var fsrcs = window.__piGetFrameSources ? window.__piGetFrameSources() : [];
       for (var fi = 0; fi < fsrcs.length; fi++) {
         if (fsrcs[fi] && fsrcs[fi].ready && typeof fsrcs[fi].ready.then === 'function') {
-          tasks.push(bounded(fsrcs[fi].ready, 8000));
+          tasks.push(boundedPromise(fsrcs[fi].ready, 8000));
         }
       }
     } catch(e){}
@@ -1436,18 +1561,32 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       return null;
     }
   }
-  window.__piStudioSeek = function(ms){
+  window.__piStudioSeek = function(ms, forceRepaint){
     window.__piStudioTimeMs = ms;
     var sec = ms / 1000.0;
     window.__hfThreeTime = sec;
     window.__hfTypegpuTime = sec;
     var pendingPromises = [];
     var clipSig = syncTimedClips(sec);
+    var clipChanged = (clipSig !== __piLastClipSig);
     // CRITICAL: If a timed clip/badge/stamp just became visible (display:none -> visible),
     // flush layout BEFORE document.getAnimations() so Blink instantiates its CSS animations
     // immediately instead of leaving them un-seeked at keyframe 0% (opacity: 0) on cold stills!
-    if (clipSig !== __piLastClipSig) {
+    if (clipChanged) {
       try { if (document.body) void document.body.offsetHeight; } catch(e){}
+    }
+    // Decode any newly-revealed visible <img> elements (e.g. heavy cards inside timed clips)
+    // BEFORE compositor snapshot so Chromium never paints an un-decoded black/blank texture.
+    if (clipChanged || !__piPaintedOnce || forceRepaint) {
+      try {
+        var visibleImgs = document.querySelectorAll('img');
+        for (var vi = 0; vi < visibleImgs.length; vi++) {
+          var vim = visibleImgs[vi];
+          if (vim.closest && vim.closest('.pi-hf-clip-hidden')) continue;
+          var vdp = decodeSingleImage(vim, 4000);
+          if (vdp) pendingPromises.push(vdp);
+        }
+      } catch(e){}
     }
     try {
       if (window.gsap && window.gsap.globalTimeline) {
@@ -1567,7 +1706,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     }
     window.__piStudioSeekPending = 0;
     var visualSig = computeVisualFrameSig(clipSig);
-    if (__piPaintedOnce && visualSig !== null && visualSig === __piLastVisualSig) {
+    if (!forceRepaint && __piPaintedOnce && visualSig !== null && visualSig === __piLastVisualSig) {
       return '3';
     }
     __piPaintedOnce = true;

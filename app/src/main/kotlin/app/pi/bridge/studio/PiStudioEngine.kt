@@ -436,24 +436,39 @@ object PiStudioEngine {
             .put("issues", issuesArr)
     }
 
+    internal fun parseStillBatchTimesMs(spec: JSONObject): List<Long>? {
+        val rawArr = spec.optJSONArray("timesMs") ?: spec.optJSONArray("timestampsMs") ?: return null
+        if (rawArr.length() == 0) return null
+        val out = ArrayList<Long>(rawArr.length())
+        val limit = min(rawArr.length(), 60)
+        for (i in 0 until limit) {
+            val v = rawArr.optDouble(i, Double.NaN)
+            if (!v.isNaN() && !v.isInfinite()) {
+                out.add(v.roundToLong().coerceAtLeast(0L))
+            }
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun formatStillBatchFileName(index: Int, timeMs: Long, ext: String): String {
+        val secVal = timeMs / 1000.0
+        val secStr = if (timeMs % 1000L == 0L) {
+            (timeMs / 1000L).toString()
+        } else {
+            String.format(Locale.US, "%.3f", secVal).trimEnd('0').trimEnd('.')
+        }
+        return String.format(Locale.US, "frame-%02d-at-%ss.%s", index, secStr, ext)
+    }
+
     fun still(context: Context, spec: JSONObject): JSONObject {
         val compiled = compileAndPlan(context, spec, previewMode = false)
         val ir = compiled.ir
-        val (timeMs, stillTimeWarning) = resolveStillTimeMs(spec.optLong("timeMs", 0L), ir)
         val format = spec.optString("format", "png").trim().lowercase(Locale.US)
         val ext = when (format) {
             "jpg", "jpeg" -> "jpg"
             "webp" -> "webp"
             else -> "png"
         }
-        val explicitOut = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.trim()
-        val outFile = MediaPathResolver.resolveOutputFile(
-            context = context,
-            raw = explicitOut.ifBlank { ".pi-studio-tmp/studio_still_${System.currentTimeMillis()}.$ext" },
-            defaultName = "studio_still_${System.currentTimeMillis()}.$ext",
-        )
-        outFile.parentFile?.mkdirs()
-
         val compressFmt = when (ext) {
             "jpg" -> Bitmap.CompressFormat.JPEG
             "webp" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -466,17 +481,117 @@ object PiStudioEngine {
         }
         val quality = spec.optInt("quality", if (ext == "png") 100 else 92).coerceIn(10, 100)
 
-        val bmp = StudioStillAndPdfRenderer.renderDirectStillBitmap(
+        // Native single-session batch still mode (`timesMs: [0, 1000, 2000, ...]`)
+        val batchTimes = parseStillBatchTimesMs(spec)
+        if (batchTimes != null) {
+            val resolvedPairs = batchTimes.map { resolveStillTimeMs(it, ir) }
+            val resolvedTimes = resolvedPairs.map { it.first }
+            val runtimeWarnings = ArrayList<String>()
+            resolvedPairs.mapNotNull { it.second }.distinct().forEach { runtimeWarnings.add(it) }
+
+            val explicitPathsArr = spec.optJSONArray("outputPaths")
+            val rawOutDir = spec.optString("outputDir", "")
+                .ifBlank { spec.optString("outputPath", "") }
+                .ifBlank { spec.optString("output", "") }
+                .trim()
+            val outDirFile = MediaPathResolver.resolveOutputFile(
+                context = context,
+                raw = rawOutDir.ifBlank { ".pi-studio-tmp/stills_${System.currentTimeMillis()}" },
+                defaultName = "stills_${System.currentTimeMillis()}",
+            )
+            outDirFile.mkdirs()
+
+            val targetFiles = resolvedTimes.mapIndexed { idx, tMs ->
+                val explicitItemPath = explicitPathsArr?.optString(idx, "")?.trim().orEmpty()
+                if (explicitItemPath.isNotEmpty()) {
+                    MediaPathResolver.resolveOutputFile(
+                        context = context,
+                        raw = explicitItemPath,
+                        defaultName = formatStillBatchFileName(idx, tMs, ext),
+                    ).also { it.parentFile?.mkdirs() }
+                } else {
+                    File(outDirFile, formatStillBatchFileName(idx, tMs, ext))
+                }
+            }
+
+            val framesArr = JSONArray()
+            var recoveredCount = 0
+            StudioStillAndPdfRenderer.renderDirectStillBatch(
+                context = context.applicationContext,
+                compiled = compiled,
+                timesMs = resolvedTimes,
+            ) { idx, tMs, capture ->
+                val outFile = targetFiles[idx]
+                try {
+                    FileOutputStream(outFile).use { fos ->
+                        capture.bitmap.compress(compressFmt, quality, fos)
+                    }
+                } finally {
+                    runCatching { if (!capture.bitmap.isRecycled) capture.bitmap.recycle() }
+                }
+                if (capture.recoveredFromBlackFrame) recoveredCount++
+                val guestOut = MediaPathResolver.toGuestPath(context, outFile)
+                val fileLen = outFile.length()
+                val item = JSONObject()
+                    .put("path", guestOut)
+                    .put("outputPath", guestOut)
+                    .put("hostPath", outFile.absolutePath)
+                    .put("bytes", fileLen)
+                    .put("sizeBytes", fileLen)
+                    .put("width", ir.width)
+                    .put("height", ir.height)
+                    .put("timeMs", tMs)
+                    .put("format", ext)
+                    .put("captureMethod", capture.captureMethod)
+                if (capture.recoveredFromBlackFrame) {
+                    item.put("recoveredFromBlackFrame", true)
+                }
+                framesArr.put(item)
+            }
+
+            val guestDir = MediaPathResolver.toGuestPath(context, outDirFile)
+            val result = JSONObject()
+                .put("ok", true)
+                .put("outputDir", guestDir)
+                .put("hostOutputDir", outDirFile.absolutePath)
+                .put("count", framesArr.length())
+                .put("width", ir.width)
+                .put("height", ir.height)
+                .put("format", ext)
+                .put("singleSessionBatch", true)
+                .put("frames", framesArr)
+            if (recoveredCount > 0) {
+                result.put("recoveredFrames", recoveredCount)
+            }
+            StudioMedia3Pipeline.attachWarnings(result, ir, compiled.plan, runtimeWarnings)
+            return result
+        }
+
+        val (timeMs, stillTimeWarning) = resolveStillTimeMs(spec.optLong("timeMs", 0L), ir)
+        val explicitOut = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.trim()
+        val outFile = MediaPathResolver.resolveOutputFile(
+            context = context,
+            raw = explicitOut.ifBlank { ".pi-studio-tmp/studio_still_${System.currentTimeMillis()}.$ext" },
+            defaultName = "studio_still_${System.currentTimeMillis()}.$ext",
+        )
+        outFile.parentFile?.mkdirs()
+
+        var captureMethod = "virtual_display"
+        var recoveredFromBlack = false
+        StudioStillAndPdfRenderer.renderDirectStillBatch(
             context = context.applicationContext,
             compiled = compiled,
-            timeMs = timeMs,
-        )
-        try {
-            FileOutputStream(outFile).use { fos ->
-                bmp.compress(compressFmt, quality, fos)
+            timesMs = listOf(timeMs),
+        ) { _, _, capture ->
+            captureMethod = capture.captureMethod
+            recoveredFromBlack = capture.recoveredFromBlackFrame
+            try {
+                FileOutputStream(outFile).use { fos ->
+                    capture.bitmap.compress(compressFmt, quality, fos)
+                }
+            } finally {
+                runCatching { if (!capture.bitmap.isRecycled) capture.bitmap.recycle() }
             }
-        } finally {
-            runCatching { if (!bmp.isRecycled) bmp.recycle() }
         }
 
         val guestOut = MediaPathResolver.toGuestPath(context, outFile)
@@ -491,6 +606,10 @@ object PiStudioEngine {
             .put("height", ir.height)
             .put("timeMs", timeMs)
             .put("format", ext)
+            .put("captureMethod", captureMethod)
+        if (recoveredFromBlack) {
+            result.put("recoveredFromBlackFrame", true)
+        }
         StudioMedia3Pipeline.attachWarnings(result, ir, compiled.plan, listOfNotNull(stillTimeWarning))
         return result
     }

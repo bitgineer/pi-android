@@ -1207,17 +1207,21 @@ export async function main(rawArgs = process.argv.slice(2)) {
 				const ext = flags.format ? String(flags.format).toLowerCase() : "png";
 				const outDir = flags.out ? resolve(String(flags.out)) : resolve(process.cwd(), "stills");
 				await mkdir(outDir, { recursive: true });
-				const frames = [];
-				for (let idx = 0; idx < timesMs.length; idx++) {
-					const tMs = timesMs[idx];
+				const outputPaths = timesMs.map((tMs, idx) => {
 					const secLabel = Number((tMs / 1000).toFixed(3));
-					const fileName = `frame-${String(idx).padStart(2, "0")}-at-${secLabel}s.${ext}`;
-					const outPath = join(outDir, fileName);
-					const stepBody = { ...body, timeMs: tMs, outputPath: outPath };
-					const res = await call("/app/studio/still", stepBody);
-					frames.push(res.jobId ? await waitJob(res.jobId) : res);
-				}
-				console.log(JSON.stringify({ ok: true, outputDir: outDir, count: frames.length, frames }, null, 2));
+					return join(outDir, `frame-${String(idx).padStart(2, "0")}-at-${secLabel}s.${ext}`);
+				});
+				const batchBody = {
+					...body,
+					timesMs,
+					outputDir: outDir,
+					outputPaths,
+				};
+				delete batchBody.timeMs;
+				delete batchBody.outputPath;
+				const res = await call("/app/studio/still", batchBody);
+				const done = res.jobId ? await waitJob(res.jobId) : res;
+				console.log(JSON.stringify(done, null, 2));
 				return;
 			}
 			const out = await call(`/app/studio/${sub}`, body);
