@@ -1144,7 +1144,7 @@ internal object StudioStillAndPdfRenderer {
                             readerRef.set(r)
                             readerThreadRef.set(imgThread)
                             vdRef.set(createdVd)
-                            hostContext = activity.createDisplayContext(createdVd.display)
+                            hostContext = StudioGpuEffects.create160DpiContext(activity, createdVd.display)
                             usePresentation = true
                         } else {
                             runCatching { r.setOnImageAvailableListener(null, null); r.close() }
@@ -1155,7 +1155,7 @@ internal object StudioStillAndPdfRenderer {
 
                     val wv = WebView(hostContext).apply {
                         setBackgroundColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
-                        if (!usePresentation) setInitialScale(100)
+                        setInitialScale(100)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
@@ -1203,10 +1203,17 @@ internal object StudioStillAndPdfRenderer {
                     }
 
                     if (usePresentation && vd != null && activity != null) {
-                        val pres = object : android.app.Presentation(activity, vd.display) {
+                        val pres = object : android.app.Presentation(
+                            activity,
+                            vd.display,
+                            android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
+                        ) {
                             override fun onCreate(savedInstanceState: android.os.Bundle?) {
                                 super.onCreate(savedInstanceState)
+                                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                                window?.setBackgroundDrawableResource(android.R.color.transparent)
                                 setContentView(wv, android.view.ViewGroup.LayoutParams(outW, outH))
+                                window?.setLayout(outW, outH)
                             }
                         }
                         presRef.set(pres)
@@ -1403,7 +1410,7 @@ internal object StudioStillAndPdfRenderer {
                             vd = createdVd
                             readerRef.set(r)
                             vdRef.set(createdVd)
-                            hostContext = activity.createDisplayContext(createdVd.display)
+                            hostContext = StudioGpuEffects.create160DpiContext(activity, createdVd.display)
                             usePresentation = true
                         } else {
                             runCatching { r.close() }
@@ -1412,7 +1419,7 @@ internal object StudioStillAndPdfRenderer {
 
                     val wv = WebView(hostContext).apply {
                         setBackgroundColor(options.backgroundColor)
-                        if (!usePresentation) setInitialScale(100)
+                        setInitialScale(100)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
@@ -1465,10 +1472,17 @@ internal object StudioStillAndPdfRenderer {
                     }
 
                     if (usePresentation && vd != null && activity != null) {
-                        val pres = object : android.app.Presentation(activity, vd.display) {
+                        val pres = object : android.app.Presentation(
+                            activity,
+                            vd.display,
+                            android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
+                        ) {
                             override fun onCreate(savedInstanceState: android.os.Bundle?) {
                                 super.onCreate(savedInstanceState)
+                                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                                window?.setBackgroundDrawableResource(android.R.color.transparent)
                                 setContentView(wv, android.view.ViewGroup.LayoutParams(viewportW, 1600))
+                                window?.setLayout(viewportW, 1600)
                             }
                         }
                         presRef.set(pres)

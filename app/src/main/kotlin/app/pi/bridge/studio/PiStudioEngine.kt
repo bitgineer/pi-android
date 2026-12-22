@@ -441,7 +441,10 @@ object PiStudioEngine {
         val ir = compiled.ir
         val explicitFormat = spec.optString("format", "").trim().lowercase(Locale.US)
         val format = explicitFormat.ifBlank {
-            val hint = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.trim().lowercase(Locale.US)
+            val hint = spec.optString("outputPath", "")
+                .ifBlank { spec.optString("output", "") }
+                .ifBlank { spec.optJSONArray("outputPaths")?.optString(0, "").orEmpty() }
+                .trim().lowercase(Locale.US)
             when {
                 hint.endsWith(".jpg") || hint.endsWith(".jpeg") -> "jpg"
                 hint.endsWith(".webp") -> "webp"

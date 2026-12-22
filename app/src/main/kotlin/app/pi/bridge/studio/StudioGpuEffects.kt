@@ -172,11 +172,13 @@ void main() {
 
     // ----------------------------------------- Zero-Copy WebView OES + True-Alpha 2D Overlay ----
 
-    internal fun create160DpiContext(ctx: Context): Context = runCatching {
-        val cfg = Configuration(ctx.resources.configuration).apply {
+    internal fun create160DpiContext(ctx: Context, display: android.view.Display? = null): Context = runCatching {
+        val base = if (display != null) ctx.createDisplayContext(display) else ctx
+        val cfg = Configuration(base.resources.configuration).apply {
             densityDpi = DisplayMetrics.DENSITY_MEDIUM
+            fontScale = 1.0f
         }
-        ctx.createConfigurationContext(cfg)
+        base.createConfigurationContext(cfg)
     }.getOrDefault(ctx)
 
     class WebViewOesCompositeEffect(
@@ -442,7 +444,7 @@ void main() {
                     fun createConfiguredWebView(hostCtx: Context, software: Boolean): WebView =
                         WebView(hostCtx).apply {
                             setBackgroundColor(if (transparentBackground) Color.TRANSPARENT else Color.BLACK)
-                            if (software) setInitialScale(100)
+                            setInitialScale(100)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.mediaPlaybackRequiresUserGesture = false
@@ -453,8 +455,10 @@ void main() {
                             settings.cacheMode = WebSettings.LOAD_NO_CACHE
                             settings.textZoom = 100
                             settings.offscreenPreRaster = true
+                            // LAYER_TYPE_NONE on Presentation renders straight to the VirtualDisplay surface
+                            // without an extra 33MB+ 4K HWUI offscreen FBO (which can clip or clear to black).
                             setLayerType(
-                                if (software) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
+                                if (software) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE,
                                 null,
                             )
                             webViewClient = object : WebViewClient() {
@@ -546,7 +550,7 @@ void main() {
                             var wv: WebView
                             if (!preferAlphaBitmap && vd != null && presContext != null) {
                                 virtualDisplayRef.set(vd)
-                                val displayCtx = presContext.createDisplayContext(vd.display)
+                                val displayCtx = create160DpiContext(presContext, vd.display)
                                 val hwWv = createConfiguredWebView(displayCtx, software = false)
                                 val pres = object : android.app.Presentation(
                                     presContext,
@@ -560,6 +564,7 @@ void main() {
                                         window?.setBackgroundDrawableResource(android.R.color.transparent)
                                         window?.decorView?.setBackgroundColor(Color.TRANSPARENT)
                                         setContentView(hwWv, android.view.ViewGroup.LayoutParams(w, h))
+                                        window?.setLayout(w, h)
                                     }
                                 }
                                 presentationRef.set(pres)
@@ -1122,7 +1127,7 @@ void main() {
             ""
         }
         val scaleCss = if (abs(sx - 1.0) > 0.002 || abs(sy - 1.0) > 0.002) {
-            "transform-origin:0 0;transform:scale($sx,$sy);"
+            "transform-origin:0 0!important;transform:scale($sx,$sy)!important;"
         } else {
             ""
         }
@@ -1130,8 +1135,8 @@ void main() {
         val reportDirtyBandFlag = if (reportDirtyBand) "true" else "false"
         val shim = """
 <style data-pi-studio-shim="1">
-html{margin:0;padding:0;width:${renderW}px;height:${renderH}px;overflow:hidden;$bgCss}
-body{margin:0;padding:0;width:${authoredW}px;height:${authoredH}px;overflow:hidden;$bgCss$scaleCss}
+html{margin:0!important;padding:0!important;width:${renderW}px!important;height:${renderH}px!important;overflow:hidden!important;$bgCss}
+body{margin:0!important;padding:0!important;width:${authoredW}px!important;height:${authoredH}px!important;overflow:hidden!important;$bgCss$scaleCss}
 ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}
 </style>
 <script data-pi-studio-shim="1">

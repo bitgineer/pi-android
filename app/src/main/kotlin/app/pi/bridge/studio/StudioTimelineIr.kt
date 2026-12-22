@@ -142,7 +142,7 @@ object StudioTimelineIr {
         fun contentFingerprint(): String {
             val md = MessageDigest.getInstance("SHA-256")
             fun feed(s: String) = md.update(s.toByteArray(Charsets.UTF_8))
-            feed("$compositionId|$width|$height|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
+            feed("$compositionId|$width|$height|$authoredWidth|$authoredHeight|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
             for (c in videoClips) {
                 feed("V:${c.id}:${c.src}:${c.isImage}:${c.timelineStartMs}:${c.inMs}:${c.outMs}:${c.durationMs}:${c.speed}:${c.hasAudio}:${c.volume}:${c.fadeInMs}:${c.fadeOutMs}:${c.rect}:${c.zIndex}|")
             }
@@ -257,32 +257,65 @@ object StudioTimelineIr {
             if (bodyVal.isNotEmpty()) return bodyVal
             return htmlEl?.attr(attrName)?.trim()?.takeIf { it.isNotEmpty() }
         }
-        val cssInferredSize = inferCssCanvasSize(doc, compRoot)
-        val authoredW = parsePositiveInt(attrAcrossRoots("data-width"))
+        val cssInferred = inferCssCanvasSize(doc, compRoot)
+        val declaredW = parsePositiveInt(attrAcrossRoots("data-width"))
+        val declaredH = parsePositiveInt(attrAcrossRoots("data-height"))
+        val overrideW = outObjEarly?.optInt("width", 0)?.takeIf { it > 0 }
+            ?: overrides?.optInt("width", 0)?.takeIf { it > 0 }
+            ?: parsePositiveInt(optNonNullString(outObjEarly, "width"))
             ?: parsePositiveInt(optNonNullString(overrides, "width"))
-            ?: cssInferredSize?.first
-            ?: 1080
-        val authoredH = parsePositiveInt(attrAcrossRoots("data-height"))
+        val overrideH = outObjEarly?.optInt("height", 0)?.takeIf { it > 0 }
+            ?: overrides?.optInt("height", 0)?.takeIf { it > 0 }
+            ?: parsePositiveInt(optNonNullString(outObjEarly, "height"))
             ?: parsePositiveInt(optNonNullString(overrides, "height"))
-            ?: cssInferredSize?.second
-            ?: 1920
-        val outW = alignEven(
-            outObjEarly?.optInt("width", 0)?.takeIf { it > 0 }
-                ?: overrides?.optInt("width", 0)?.takeIf { it > 0 }
-                ?: authoredW,
-        )
-        val outH = alignEven(
-            outObjEarly?.optInt("height", 0)?.takeIf { it > 0 }
-                ?: overrides?.optInt("height", 0)?.takeIf { it > 0 }
-                ?: authoredH,
-        )
-        if (authoredW != outW || authoredH != outH) {
+
+        val hasCssCanvasConflict = declaredW != null && declaredH != null &&
+            cssInferred != null && !cssInferred.hasManualScale &&
+            (cssInferred.width != declaredW || cssInferred.height != declaredH)
+
+        val authoredW = when {
+            hasCssCanvasConflict -> cssInferred!!.width
+            declaredW != null -> declaredW
+            cssInferred != null -> cssInferred.width
+            overrideW != null -> overrideW
+            else -> 1080
+        }
+        val authoredH = when {
+            hasCssCanvasConflict -> cssInferred!!.height
+            declaredH != null -> declaredH
+            cssInferred != null -> cssInferred.height
+            overrideH != null -> overrideH
+            else -> 1920
+        }
+        val outW = alignEven(overrideW ?: declaredW ?: authoredW)
+        val outH = alignEven(overrideH ?: declaredH ?: authoredH)
+        if (hasCssCanvasConflict) {
             issues.add(
                 LintIssue(
                     severity = "warning",
+                    rule = "css-canvas-size-mismatch",
+                    message = "HTML 声明 data-width/data-height 为 ${declaredW}x${declaredH}，但 CSS 根画布实际为 ${authoredW}x${authoredH}；已按 CSS 实际画布自动缩放至 ${outW}x${outH}，防止画面缩在左上角。",
+                    fix = "若仅需放大输出（如 1080p→4K），请保持 data-width/data-height 为 ${authoredW}x${authoredH} 并在渲染参数中传 --width ${outW} --height ${outH}；若需原生 ${declaredW}x${declaredH} 排版，请同步修改 CSS 画布与元素尺寸。",
+                ),
+            )
+        } else if (authoredW != outW || authoredH != outH) {
+            val authoredAspect = authoredW.toDouble() / authoredH.coerceAtLeast(1).toDouble()
+            val outAspect = outW.toDouble() / outH.coerceAtLeast(1).toDouble()
+            val sameAspect = abs(authoredAspect - outAspect) <= 0.02
+            issues.add(
+                LintIssue(
+                    severity = if (sameAspect) "info" else "warning",
                     rule = "dimension-mismatch",
-                    message = "HTML 设计尺寸 ${authoredW}x${authoredH} 与输出尺寸 ${outW}x${outH} 不一致（渲染时将自动缩放适配）。",
-                    fix = "建议将输出 width/height 与 data-width/data-height 保持一致或同比例缩放。",
+                    message = if (sameAspect) {
+                        "HTML 设计尺寸 ${authoredW}x${authoredH} 将按同比例自动缩放至输出尺寸 ${outW}x${outH}。"
+                    } else {
+                        "HTML 设计尺寸 ${authoredW}x${authoredH} 与输出尺寸 ${outW}x${outH} 宽高比不一致，直接缩放会导致画面拉伸变形。"
+                    },
+                    fix = if (sameAspect) {
+                        "同比例缩放无需改动 data-width/data-height；切勿仅修改 data-width/data-height 而不改 CSS 尺寸。"
+                    } else {
+                        "请调整输出 width/height 与设计宽高比一致，或同步修改 data-width/data-height 与全部 CSS 画布尺寸。"
+                    },
                 ),
             )
         }
@@ -984,28 +1017,49 @@ object StudioTimelineIr {
         return doc.outerHtml()
     }
 
-    private fun inferCssCanvasSize(doc: Document, compRoot: Element?): Pair<Int, Int>? {
-        fun extractPxPair(css: String): Pair<Int, Int>? {
+    private data class CssCanvasSize(val width: Int, val height: Int, val hasManualScale: Boolean = false)
+
+    private fun inferCssCanvasSize(doc: Document, compRoot: Element?): CssCanvasSize? {
+        fun extractPxPair(css: String): CssCanvasSize? {
             if (css.isBlank()) return null
             val wMatch = Regex("""(?:^|[;{\s])width\s*:\s*(\d{3,4}(?:\.\d+)?)px\b""", RegexOption.IGNORE_CASE).find(css)
             val hMatch = Regex("""(?:^|[;{\s])height\s*:\s*(\d{3,4}(?:\.\d+)?)px\b""", RegexOption.IGNORE_CASE).find(css)
             val w = wMatch?.groupValues?.get(1)?.toDoubleOrNull()?.roundToInt() ?: return null
             val h = hMatch?.groupValues?.get(1)?.toDoubleOrNull()?.roundToInt() ?: return null
-            return if (w in 128..4096 && h in 128..4096) w to h else null
+            if (w !in 128..4096 || h !in 128..4096) return null
+            val scaled = Regex("""transform\s*:[^;]*scale\s*\(""", RegexOption.IGNORE_CASE).containsMatchIn(css)
+            return CssCanvasSize(w, h, scaled)
         }
         extractPxPair(compRoot?.attr("style").orEmpty())?.let { return it }
         extractPxPair(doc.body()?.attr("style").orEmpty())?.let { return it }
         val styles = doc.select("style:not([data-pi-vars=1])").joinToString("\n") { it.data() }
-        if (styles.isNotBlank()) {
-            val blockRe = Regex(
-                """(?:^|[}\s])(html|body|#root|#stage|\.stage|#composition|\[data-composition-id[^\]]*\])[^{]*\{([^}]*)\}""",
-                RegexOption.IGNORE_CASE,
-            )
-            for (m in blockRe.findAll(styles)) {
-                extractPxPair(m.groupValues[2])?.let { return it }
-            }
+        if (styles.isBlank()) return null
+        val cleaned = styles
+            .replace(Regex("""/\*[\s\S]*?\*/"""), "")
+            .replace(Regex("""@(?:media|supports|keyframes|-[a-z]+-keyframes)[^{]*\{(?:[^{}]|\{[^{}]*\})*\}""", RegexOption.IGNORE_CASE), "")
+        val compIdSel = compRoot?.id()?.trim()?.takeIf { it.isNotEmpty() }?.let { "#${it.lowercase(Locale.US)}" }
+        val stageTargets = buildSet {
+            add("#root"); add("#stage"); add(".stage"); add("#composition")
+            if (compIdSel != null) add(compIdSel)
         }
-        return null
+        fun classifySelector(rawSel: String): Int {
+            val tail = rawSel.trim().split(Regex("""[\s>+~]+""")).lastOrNull()?.lowercase(Locale.US).orEmpty()
+            if (tail.isEmpty() || tail.contains("::")) return 0
+            val base = tail.substringBefore(':')
+            if (base in stageTargets || base.startsWith("[data-composition-id")) return 2
+            if (base == "body" || base == "html") return 1
+            return 0
+        }
+        var bestStage: CssCanvasSize? = null
+        var bestRoot: CssCanvasSize? = null
+        val blockRe = Regex("""([^{}@]+)\{([^{}]*)\}""")
+        for (m in blockRe.findAll(cleaned)) {
+            val prio = m.groupValues[1].split(',').maxOfOrNull { classifySelector(it) } ?: 0
+            if (prio == 0) continue
+            val pair = extractPxPair(m.groupValues[2]) ?: continue
+            if (prio == 2) bestStage = pair else bestRoot = pair
+        }
+        return bestStage ?: bestRoot
     }
 
     internal fun parseDurationMs(raw: String?): Long? {

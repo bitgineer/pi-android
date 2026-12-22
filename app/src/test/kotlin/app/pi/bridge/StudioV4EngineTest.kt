@@ -1818,5 +1818,59 @@ class StudioV4EngineTest {
         assertTrue(shim.contains("window.__piStudioSeek = function(ms, forceRepaint)"))
         assertFalse(shim.contains("if (!im.complete && typeof im.decode === 'function')"))
     }
+
+    @Test
+    fun `4K scaling handles proportional upscale without warning spam, recovers data-width vs CSS mismatch, and ignores descendant selectors`() {
+        // 1. 1080p HTML upscaled to 4K via overrides -> same 16:9 aspect -> info (no warning spam) + 2x !important shim
+        val html1080 = """
+            <!doctype html>
+            <html><head><style>#composition { width: 1920px; height: 1080px; } body .card { width: 400px; height: 200px; }</style></head>
+            <body><div id="composition" data-composition-id="c" data-width="1920" data-height="1080" data-duration="5s"><div class="card">Hi</div></div></body></html>
+        """.trimIndent()
+        val ir4k = StudioTimelineIr.compileHyperFramesHtml(html1080, overrides = JSONObject().put("width", 3840).put("height", 2160))
+        assertEquals(1920, ir4k.authoredWidth)
+        assertEquals(1080, ir4k.authoredHeight)
+        assertEquals(3840, ir4k.width)
+        assertEquals(2160, ir4k.height)
+        assertTrue(ir4k.issues.none { it.severity == "warning" && it.rule == "dimension-mismatch" })
+        assertTrue(ir4k.issues.any { it.severity == "info" && it.rule == "dimension-mismatch" })
+        val shim4k = StudioGpuEffects.injectDeterministicClockShim(html1080, 1920, 1080, 3840, 2160, transparentBg = false)
+        assertTrue(shim4k.contains("width:3840px!important;height:2160px!important;"))
+        assertTrue(shim4k.contains("transform-origin:0 0!important;transform:scale(2.0,2.0)!important;"))
+
+        // 2. data-width="3840" data-height="2160" with unscaled 1920x1080 CSS -> auto-recovers authoredWidth=1920 + warns
+        val mismatchHtml = html1080.replace("data-width=\"1920\" data-height=\"1080\"", "data-width=\"3840\" data-height=\"2160\"")
+        val irRecover = StudioTimelineIr.compileHyperFramesHtml(mismatchHtml)
+        assertEquals(1920, irRecover.authoredWidth)
+        assertEquals(1080, irRecover.authoredHeight)
+        assertEquals(3840, irRecover.width)
+        assertEquals(2160, irRecover.height)
+        assertTrue(irRecover.issues.any { it.severity == "warning" && it.rule == "css-canvas-size-mismatch" })
+
+        // 3. CSS-only 1920x1080 (no data-width) + --width 3840 --height 2160 -> CSS takes priority over override for authored size
+        val cssOnlyHtml = """
+            <html><head><style>body { width: 1920px; height: 1080px; } body .badge { width: 320px; height: 140px; }</style></head>
+            <body><div class="badge">Tag</div></body></html>
+        """.trimIndent()
+        val irCssOnly = StudioTimelineIr.compileHyperFramesHtml(cssOnlyHtml, overrides = JSONObject().put("width", 3840).put("height", 2160))
+        assertEquals(1920, irCssOnly.authoredWidth)
+        assertEquals(1080, irCssOnly.authoredHeight)
+        assertEquals(3840, irCssOnly.width)
+        assertEquals(2160, irCssOnly.height)
+
+        // 4. Descendant selector alone (body .card) must NOT trigger css-canvas-size-mismatch on responsive 4K HTML
+        val responsive4k = """
+            <html><head><style>html, body { width: 100%; height: 100%; } body .card { width: 400px; height: 200px; }</style></head>
+            <body><div data-composition-id="r" data-width="3840" data-height="2160" data-duration="5s"><div class="card">4K</div></div></body></html>
+        """.trimIndent()
+        val irResp4k = StudioTimelineIr.compileHyperFramesHtml(responsive4k)
+        assertEquals(3840, irResp4k.authoredWidth)
+        assertEquals(2160, irResp4k.authoredHeight)
+        assertTrue(irResp4k.issues.none { it.rule == "css-canvas-size-mismatch" })
+
+        // 5. Aspect-ratio distortion (16:9 -> 9:16) MUST still emit severity=warning
+        val irDistort = StudioTimelineIr.compileHyperFramesHtml(html1080, overrides = JSONObject().put("width", 1080).put("height", 1920))
+        assertTrue(irDistort.issues.any { it.severity == "warning" && it.rule == "dimension-mismatch" })
+    }
 }
 
