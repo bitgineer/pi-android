@@ -28,6 +28,7 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -96,7 +97,10 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
     val latch = CountDownLatch(1)
     mainHandler.post {
         try {
-            if (session.destroyed || session.renderProcessGone) return@post
+            if (session.destroyed || session.renderProcessGone) {
+                latch.countDown()
+                return@post
+            }
             val wv = session.webView
             val viewW = (if (session.isHeaded) wv.width.takeIf { it > 0 } else null) ?: session.width
             val viewH = (if (session.isHeaded) wv.height.takeIf { it > 0 } else null) ?: session.height
@@ -153,6 +157,35 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
         }
     }
     latch.await(2_000L, TimeUnit.MILLISECONDS)
+}
+
+/**
+ * Commits text directly through Chromium WebView's Android `InputConnection.commitText`,
+ * giving `contenteditable` editors (Lexical/Slate/ProseMirror/Draft.js/Quill) genuine
+ * platform IME input when synthetic JS `execCommand`/`InputEvent` is ignored or reverted.
+ */
+internal fun HeadlessBrowserEngine.dispatchNativeWebViewImeText(
+    session: BrowserSession,
+    text: String,
+): Boolean {
+    if (session.destroyed || session.renderProcessGone || text.isEmpty()) return false
+    val latch = CountDownLatch(1)
+    val ok = AtomicBoolean(false)
+    mainHandler.post {
+        try {
+            if (!session.destroyed && !session.renderProcessGone) {
+                val wv = session.webView
+                if (!wv.hasFocus()) runCatching { wv.requestFocus() }
+                val ic = wv.onCreateInputConnection(EditorInfo())
+                if (ic != null) ok.set(ic.commitText(text, 1))
+            }
+        } catch (_: Throwable) {
+        } finally {
+            latch.countDown()
+        }
+    }
+    latch.await(1_500L, TimeUnit.MILLISECONDS)
+    return ok.get()
 }
 
 internal fun HeadlessBrowserEngine.buildTargetResolveJs(

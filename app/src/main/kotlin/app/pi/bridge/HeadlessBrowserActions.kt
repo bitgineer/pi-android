@@ -462,9 +462,11 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "click 需要提供 ref、selector 或 (x, y) 坐标。"))
     }
     val waitMs = spec.optLong("waitMs", 220L).coerceIn(0L, 30_000L)
-    val nativeTouch = spec.optBoolean("nativeTouch", false)
+    val explicitNativeTouch = spec.has("nativeTouch")
     val doubleClick = spec.optBoolean("doubleClick", false)
     val force = spec.optBoolean("force", false)
+    val wantNativeTouch = spec.optBoolean("nativeTouch", !force && !doubleClick)
+    val canAttemptNative = wantNativeTouch && (session.isHeaded || (session.hardware && session.presentation != null))
     val coordSpace = spec.optString("coordSpace").trim().takeIf { it.isNotEmpty() }
 
     return withSessionLock(session, actionLabel = "正在点击页面元素…") {
@@ -474,152 +476,201 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
         val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
         val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
+        fun hasSideEffect(): Boolean =
+            session.loading ||
+                session.navGeneration.get() > beforeNavGen ||
+                synchronized(session.dialogLog) { session.dialogLog.size > beforeDialogs } ||
+                synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size > beforeChildren } ||
+                synchronized(session.downloads) { session.downloads.size > beforeDownloads }
+
         val res: JSONObject = if (ref != null || selector != null) {
-            val script = """
-                (() => {
-                  ${buildTargetResolveJs(ref, selector)}
-                  if (!el) return JSON.stringify({ clicked: false, reason: __resolveReason, hint: __resolveHint });
-                  const elDoc = el.ownerDocument || document;
-                  const elWin = elDoc.defaultView || window;
-                  const forceClick = ${if (force) "true" else "false"};
-                  const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
-                  if (isDisabled && !forceClick) {
-                    return JSON.stringify({
-                      clicked: false,
-                      reason: 'element_disabled',
-                      tagName: el.tagName || '',
-                      hint: 'Target element is disabled. Fill required fields or enable it first, or pass force=true.'
-                    });
-                  }
-                  if (typeof el.scrollIntoView === 'function') {
-                    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                  }
-                  const rect = el.getBoundingClientRect();
-                  const cs = elWin.getComputedStyle(el);
-                  if ((!rect || rect.width < 1 || rect.height < 1 || cs.display === 'none' || cs.visibility === 'hidden') && !forceClick) {
-                    return JSON.stringify({
-                      clicked: false,
-                      reason: 'element_hidden_or_zero_size',
-                      tagName: el.tagName || '',
-                      hint: 'Target element is hidden or has zero size. Call snapshot() to inspect visible controls.'
-                    });
-                  }
-                  const samplePoints = [
-                    [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
-                    [rect.left + rect.width * 0.25, rect.top + rect.height * 0.5],
-                    [rect.left + rect.width * 0.75, rect.top + rect.height * 0.5],
-                    [rect.left + rect.width * 0.5, rect.top + rect.height * 0.25],
-                    [rect.left + rect.width * 0.5, rect.top + rect.height * 0.75]
-                  ];
-                  const relatesTo = (hit, target) => {
-                    if (!hit) return false;
-                    if (hit === target) return true;
-                    if (target.contains && target.contains(hit)) return true;
-                    if (hit.contains && hit.contains(target)) return true;
-                    const lbl = hit.closest ? hit.closest('label') : null;
-                    if (lbl && lbl.control === target) return true;
-                    return false;
-                  };
-                  let hitX = samplePoints[0][0];
-                  let hitY = samplePoints[0][1];
-                  let unobstructed = forceClick;
-                  let topBlocker = null;
-                  if (!forceClick && typeof elDoc.elementFromPoint === 'function') {
-                    for (let i = 0; i < samplePoints.length; i++) {
-                      const px = samplePoints[i][0];
-                      const py = samplePoints[i][1];
-                      if (px < 0 || py < 0 || px > (elWin.innerWidth || 1280) || py > (elWin.innerHeight || 800)) continue;
-                      let hit = elDoc.elementFromPoint(px, py);
-                      while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
-                        const inner = hit.shadowRoot.elementFromPoint(px, py);
-                        if (!inner || inner === hit) break;
-                        hit = inner;
+            fun buildRefClickScript(allowNative: Boolean, waitStable: Boolean): String {
+                val rectBlock = if (waitStable) {
+                    """
+                    const rect = typeof elWin.requestAnimationFrame === 'function'
+                      ? await new Promise((resolve) => {
+                          const deadline = performance.now() + 240;
+                          let prev = el.getBoundingClientRect();
+                          const step = () => {
+                            const cur = el.getBoundingClientRect();
+                            const ok = Math.abs(cur.left - prev.left) <= 1 && Math.abs(cur.top - prev.top) <= 1 &&
+                              Math.abs(cur.width - prev.width) <= 1 && Math.abs(cur.height - prev.height) <= 1;
+                            prev = cur;
+                            if (ok || performance.now() >= deadline) resolve(cur);
+                            else elWin.requestAnimationFrame(step);
+                          };
+                          elWin.requestAnimationFrame(step);
+                        })
+                      : el.getBoundingClientRect();
+                    """.trimIndent()
+                } else {
+                    "const rect = el.getBoundingClientRect();"
+                }
+                return """
+                    (${if (waitStable) "async " else ""}() => {
+                      ${buildTargetResolveJs(ref, selector)}
+                      if (!el) return JSON.stringify({ clicked: false, reason: __resolveReason, hint: __resolveHint });
+                      const elDoc = el.ownerDocument || document;
+                      const elWin = elDoc.defaultView || window;
+                      const forceClick = ${if (force) "true" else "false"};
+                      const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                      if (isDisabled && !forceClick) {
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_disabled',
+                          tagName: el.tagName || '',
+                          hint: 'Target element is disabled. Fill required fields or enable it first, or pass force=true.'
+                        });
                       }
-                      if (relatesTo(hit, el)) {
-                        hitX = px;
-                        hitY = py;
+                      if (typeof el.scrollIntoView === 'function') {
+                        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      }
+                      $rectBlock
+                      const cs = elWin.getComputedStyle(el);
+                      if ((!rect || rect.width < 1 || rect.height < 1 || cs.display === 'none' || cs.visibility === 'hidden') && !forceClick) {
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_hidden_or_zero_size',
+                          tagName: el.tagName || '',
+                          hint: 'Target element is hidden or has zero size. Call snapshot() to inspect visible controls.'
+                        });
+                      }
+                      const samplePoints = [
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.25, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.75, rect.top + rect.height * 0.5],
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.25],
+                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.75]
+                      ];
+                      const relatesTo = (hit, target) => {
+                        if (!hit) return false;
+                        if (hit === target) return true;
+                        if (target.contains && target.contains(hit)) return true;
+                        if (hit.contains && hit.contains(target)) return true;
+                        const lbl = hit.closest ? hit.closest('label') : null;
+                        if (lbl && lbl.control === target) return true;
+                        return false;
+                      };
+                      let hitX = samplePoints[0][0];
+                      let hitY = samplePoints[0][1];
+                      let unobstructed = forceClick;
+                      let topBlocker = null;
+                      if (!forceClick && typeof elDoc.elementFromPoint === 'function') {
+                        for (let i = 0; i < samplePoints.length; i++) {
+                          const px = samplePoints[i][0];
+                          const py = samplePoints[i][1];
+                          if (px < 0 || py < 0 || px > (elWin.innerWidth || 1280) || py > (elWin.innerHeight || 800)) continue;
+                          let hit = elDoc.elementFromPoint(px, py);
+                          while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+                            const inner = hit.shadowRoot.elementFromPoint(px, py);
+                            if (!inner || inner === hit) break;
+                            hit = inner;
+                          }
+                          if (relatesTo(hit, el)) {
+                            hitX = px;
+                            hitY = py;
+                            unobstructed = true;
+                            break;
+                          }
+                          if (!topBlocker && hit) topBlocker = hit;
+                        }
+                      } else {
                         unobstructed = true;
-                        break;
                       }
-                      if (!topBlocker && hit) topBlocker = hit;
-                    }
-                  } else {
-                    unobstructed = true;
-                  }
-                  if (!unobstructed && topBlocker) {
-                    const bTag = (topBlocker.tagName || '').toLowerCase();
-                    const bId = topBlocker.id ? ('#' + topBlocker.id) : '';
-                    const bCls = typeof topBlocker.className === 'string' && topBlocker.className.trim()
-                      ? ('.' + topBlocker.className.trim().split(/\s+/).slice(0, 2).join('.'))
-                      : '';
-                    const bTxt = (topBlocker.innerText || topBlocker.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-                    return JSON.stringify({
-                      clicked: false,
-                      reason: 'element_occluded',
-                      occludedBy: '<' + bTag + bId + bCls + '>' + (bTxt ? (' "' + bTxt + '"') : ''),
-                      tagName: el.tagName || '',
-                      hint: 'Target is covered by another element (modal, cookie banner, dropdown, or sticky header). Call snapshot() to interact with the topmost overlay first, or pass force=true.'
-                    });
-                  }
-                  const topCx = __ox + hitX;
-                  const topCy = __oy + hitY;
-                  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-                  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-                  const vvp = window.visualViewport;
-                  if (${if (nativeTouch) "true" else "false"}) {
-                    return JSON.stringify({
-                      needNativeTouch: true,
-                      topX: topCx,
-                      topY: topCy,
-                      vw,
-                      vh,
-                      vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
-                      vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
-                      vpScale: vvp ? (vvp.scale || 1) : 1,
-                      rebound: __rebound,
-                      tagName: el.tagName || '',
-                      frame: __frame || '',
-                      text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                    });
-                  }
-                  const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
-                  const MouseEvt = elWin.MouseEvent || MouseEvent;
-                  const fireSingle = (detailCount) => {
-                    const baseInit = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, buttons: 1, detail: detailCount };
-                    el.dispatchEvent(new PtrEvt('pointerover', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
-                    el.dispatchEvent(new MouseEvt('mouseover', baseInit));
-                    el.dispatchEvent(new PtrEvt('pointerenter', { ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
-                    el.dispatchEvent(new MouseEvt('mouseenter', { ...baseInit, bubbles: false }));
-                    el.dispatchEvent(new MouseEvt('mousemove', baseInit));
-                    el.dispatchEvent(new PtrEvt('pointerdown', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
-                    el.dispatchEvent(new MouseEvt('mousedown', baseInit));
-                    if (typeof el.focus === 'function') {
-                      try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-                    }
-                    el.dispatchEvent(new PtrEvt('pointerup', { ...baseInit, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
-                    el.dispatchEvent(new MouseEvt('mouseup', { ...baseInit, buttons: 0 }));
-                    if (detailCount === 1 && typeof el.click === 'function') {
-                      el.click();
-                    } else {
-                      el.dispatchEvent(new MouseEvt('click', { ...baseInit, buttons: 0 }));
-                    }
-                  };
-                  fireSingle(1);
-                  if (${if (doubleClick) "true" else "false"}) {
-                    fireSingle(2);
-                    el.dispatchEvent(new MouseEvt('dblclick', { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, detail: 2 }));
-                  }
-                  return JSON.stringify({
-                    clicked: true,
-                    doubleClick: ${if (doubleClick) "true" else "false"},
-                    rebound: __rebound,
-                    tagName: el.tagName || '',
-                    frame: __frame || '',
-                    text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                  });
-                })()
-            """.trimIndent()
-            val raw = parseJson(evalJsSync(session, script, 5_000L))
+                      if (!unobstructed && topBlocker) {
+                        const bTag = (topBlocker.tagName || '').toLowerCase();
+                        const bId = topBlocker.id ? ('#' + topBlocker.id) : '';
+                        const bCls = typeof topBlocker.className === 'string' && topBlocker.className.trim()
+                          ? ('.' + topBlocker.className.trim().split(/\s+/).slice(0, 2).join('.'))
+                          : '';
+                        const bTxt = (topBlocker.innerText || topBlocker.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+                        return JSON.stringify({
+                          clicked: false,
+                          reason: 'element_occluded',
+                          occludedBy: '<' + bTag + bId + bCls + '>' + (bTxt ? (' "' + bTxt + '"') : ''),
+                          tagName: el.tagName || '',
+                          hint: 'Target is covered by another element (modal, cookie banner, dropdown, or sticky header). Call snapshot() to interact with the topmost overlay first, or pass force=true.'
+                        });
+                      }
+                      const topCx = __ox + hitX;
+                      const topCy = __oy + hitY;
+                      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+                      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+                      const vvp = window.visualViewport;
+                      if (${if (allowNative) "true" else "false"}) {
+                        window.__piNativeTapHit = false;
+                        const __onHit = () => { window.__piNativeTapHit = true; };
+                        const __evts = ['pointerdown', 'mousedown', 'touchstart', 'click'];
+                        for (const ev of __evts) {
+                          elWin.addEventListener(ev, __onHit, { capture: true, once: true });
+                          if (elWin !== window) window.addEventListener(ev, __onHit, { capture: true, once: true });
+                        }
+                        setTimeout(() => {
+                          for (const ev of __evts) {
+                            elWin.removeEventListener(ev, __onHit, true);
+                            if (elWin !== window) window.removeEventListener(ev, __onHit, true);
+                          }
+                        }, 500);
+                        return JSON.stringify({
+                          needNativeTouch: true,
+                          topX: topCx,
+                          topY: topCy,
+                          vw,
+                          vh,
+                          vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
+                          vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
+                          vpScale: vvp ? (vvp.scale || 1) : 1,
+                          rebound: __rebound,
+                          tagName: el.tagName || '',
+                          frame: __frame || '',
+                          text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+                        });
+                      }
+                      const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
+                      const MouseEvt = elWin.MouseEvent || MouseEvent;
+                      const fireSingle = (detailCount) => {
+                        const baseInit = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, buttons: 1, detail: detailCount };
+                        el.dispatchEvent(new PtrEvt('pointerover', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseover', baseInit));
+                        el.dispatchEvent(new PtrEvt('pointerenter', { ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseenter', { ...baseInit, bubbles: false }));
+                        el.dispatchEvent(new MouseEvt('mousemove', baseInit));
+                        el.dispatchEvent(new PtrEvt('pointerdown', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mousedown', baseInit));
+                        if (typeof el.focus === 'function') {
+                          try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+                        }
+                        el.dispatchEvent(new PtrEvt('pointerup', { ...baseInit, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
+                        el.dispatchEvent(new MouseEvt('mouseup', { ...baseInit, buttons: 0 }));
+                        if (detailCount === 1 && typeof el.click === 'function') {
+                          el.click();
+                        } else {
+                          el.dispatchEvent(new MouseEvt('click', { ...baseInit, buttons: 0 }));
+                        }
+                      };
+                      fireSingle(1);
+                      if (${if (doubleClick) "true" else "false"}) {
+                        fireSingle(2);
+                        el.dispatchEvent(new MouseEvt('dblclick', { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, detail: 2 }));
+                      }
+                      return JSON.stringify({
+                        clicked: true,
+                        doubleClick: ${if (doubleClick) "true" else "false"},
+                        rebound: __rebound,
+                        tagName: el.tagName || '',
+                        frame: __frame || '',
+                        text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+                      });
+                    })()
+                """.trimIndent()
+            }
+
+            val runAsyncStable = !force && session.supportsWebMessageListener
+            val firstScript = buildRefClickScript(allowNative = canAttemptNative, waitStable = runAsyncStable)
+            val raw = parseJson(
+                if (runAsyncStable) evalJsAsyncAware(session, firstScript, 6_000L)
+                else evalJsSync(session, firstScript, 5_000L),
+            )
             if (raw.optBoolean("needNativeTouch", false)) {
                 val vw = raw.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
                 val vh = raw.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
@@ -631,9 +682,19 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                     if (!awaitSessionPause(session, 60L)) return@withSessionLock raw
                     dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh, offX, offY, vpScale)
                 }
-                raw.remove("needNativeTouch")
-                raw.remove("vpOffsetX"); raw.remove("vpOffsetY"); raw.remove("vpScale")
-                raw.put("clicked", true).put("nativeTouch", true)
+                val delivered = if (explicitNativeTouch) {
+                    true
+                } else {
+                    awaitSessionPause(session, 45L)
+                    hasSideEffect() || evalJsSync(session, "Boolean(window.__piNativeTapHit)", 1_500L) == "true"
+                }
+                if (delivered) {
+                    raw.remove("needNativeTouch")
+                    raw.remove("vpOffsetX"); raw.remove("vpOffsetY"); raw.remove("vpScale")
+                    raw.put("clicked", true).put("nativeTouch", true)
+                } else {
+                    parseJson(evalJsSync(session, buildRefClickScript(allowNative = false, waitStable = false), 5_000L))
+                }
             } else {
                 raw
             }
@@ -661,13 +722,46 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                 viewportWidth = liveVw,
                 viewportHeight = liveVh,
             )
-            if (nativeTouch) {
+            var nativeCoordRes: JSONObject? = null
+            if (canAttemptNative) {
+                val probe = if (explicitNativeTouch) {
+                    JSONObject()
+                } else {
+                    parseJson(
+                        evalJsSync(
+                            session,
+                            "(() => { window.__piNativeTapHit = false; const onH = () => { window.__piNativeTapHit = true; }; const evs = ['pointerdown','mousedown','touchstart','click']; for (const e of evs) window.addEventListener(e, onH, { capture: true, once: true }); setTimeout(() => { for (const e of evs) window.removeEventListener(e, onH, true); }, 500); const el = document.elementFromPoint ? document.elementFromPoint($vx, $vy) : null; return JSON.stringify({ isIframe: Boolean(el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')), tagName: el ? (el.tagName || '') : '', text: el ? (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120) : '' }); })()",
+                            2_000L,
+                        ),
+                    )
+                }
                 dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble(), offX, offY, vpScale)
                 if (doubleClick) {
                     awaitSessionPause(session, 60L)
                     dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble(), offX, offY, vpScale)
                 }
-                JSONObject().put("clicked", true).put("nativeTouch", true).put("x", vx).put("y", vy)
+                val delivered = explicitNativeTouch ||
+                    probe.optBoolean("isIframe", false) ||
+                    run {
+                        awaitSessionPause(session, 45L)
+                        hasSideEffect() || evalJsSync(session, "Boolean(window.__piNativeTapHit)", 1_500L) == "true"
+                    }
+                if (delivered) {
+                    nativeCoordRes = JSONObject()
+                        .put("clicked", true)
+                        .put("nativeTouch", true)
+                        .put("x", Math.round(vx))
+                        .put("y", Math.round(vy))
+                        .apply {
+                            val tag = probe.optString("tagName")
+                            if (tag.isNotEmpty()) put("tagName", tag)
+                            val txt = probe.optString("text")
+                            if (txt.isNotEmpty()) put("text", txt)
+                        }
+                }
+            }
+            if (nativeCoordRes != null) {
+                nativeCoordRes
             } else {
                 val pointScript = """
                     (() => {
@@ -897,9 +991,11 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
     val submit = spec.optBoolean("submit", false)
     val slowly = spec.optBoolean("slowly", false)
     val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 30_000L)
+    val canAttemptNativeIme = text.isNotEmpty() && (session.isHeaded || (session.hardware && session.presentation != null))
+    val useAsyncType = slowly || (canAttemptNativeIme && session.supportsWebMessageListener)
     val qText = JSONObject.quote(text)
     val script = """
-        (async () => {
+        (${if (useAsyncType) "async " else ""}() => {
           ${buildTargetResolveJs(ref, selector)}
           if (!el) return JSON.stringify({ typed: false, reason: __resolveReason, hint: __resolveHint });
           if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') {
@@ -989,7 +1085,27 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
                 el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: textStr }));
               }
             }
+            ${if (useAsyncType) "if (textStr.length > 0) await new Promise(res => (elWin.requestAnimationFrame || setTimeout)(res, 16));" else ""}
             actualVal = (el.innerText || el.textContent || '');
+            const __norm = (s) => String(s || '').replace(/[\u200B\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+            const __wantNorm = __norm(textStr);
+            if (${if (canAttemptNativeIme) "true" else "false"} && __wantNorm.length > 0 && !__norm(actualVal).includes(__wantNorm)) {
+              const rr = el.getBoundingClientRect();
+              const vvp = window.visualViewport;
+              return JSON.stringify({
+                needNativeIme: true,
+                topX: __ox + rr.left + rr.width * 0.5,
+                topY: __oy + rr.top + rr.height * 0.5,
+                vw: window.innerWidth || document.documentElement.clientWidth || 1280,
+                vh: window.innerHeight || document.documentElement.clientHeight || 800,
+                vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
+                vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
+                vpScale: vvp ? (vvp.scale || 1) : 1,
+                rebound: __rebound,
+                frame: __frame || '',
+                isPassword
+              });
+            }
           } else if (wantSlowly && textStr.length > 0 && textStr.length <= 200) {
             if (wantClear) {
               setNativeValue(el, '');
@@ -1051,12 +1167,50 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-        val raw = if (slowly) {
-            evalJsAsyncAware(session, script, (5_000L + text.length * 25L).coerceAtMost(20_000L))
+        val raw = if (useAsyncType) {
+            evalJsAsyncAware(session, script, (5_000L + if (slowly) text.length * 25L else 0L).coerceAtMost(20_000L))
         } else {
-            evalJsSync(session, script.replaceFirst("(async () => {", "(() => {").replace("await new Promise(res => setTimeout(res, 15));", ""), 5_000L)
+            evalJsSync(session, script.replace("await new Promise(res => setTimeout(res, 15));", ""), 5_000L)
         }
         val res = parseJson(raw)
+        if (res.optBoolean("needNativeIme", false)) {
+            val vw = res.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
+            val vh = res.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
+            dispatchNativeWebViewTap(
+                session,
+                res.optDouble("topX", 0.0),
+                res.optDouble("topY", 0.0),
+                vw,
+                vh,
+                res.optDouble("vpOffsetX", 0.0),
+                res.optDouble("vpOffsetY", 0.0),
+                res.optDouble("vpScale", 1.0),
+            )
+            awaitSessionPause(session, 50L)
+            evalJsSync(
+                session,
+                """(() => { ${buildTargetResolveJs(ref, selector)} if (!el || !el.isContentEditable) return '0'; const elDoc = el.ownerDocument || document; const elWin = elDoc.defaultView || window; const sel = elWin.getSelection ? elWin.getSelection() : null; if (sel && elDoc.createRange) { const r = elDoc.createRange(); r.selectNodeContents(el); if (!${if (clear) "true" else "false"}) r.collapse(false); sel.removeAllRanges(); sel.addRange(r); } return '1'; })()""",
+                2_000L,
+            )
+            val imeOk = dispatchNativeWebViewImeText(session, text)
+            awaitSessionPause(session, 50L)
+            if (submit) {
+                dispatchNativeWebViewKeyEvent(session, parseBrowserKeyCombo("Enter"))
+            }
+            val verify = parseJson(
+                evalJsSync(
+                    session,
+                    """(() => { ${buildTargetResolveJs(ref, selector)} const v = el ? (el.innerText || el.textContent || '') : ''; return JSON.stringify({ valueLength: v.length, value: v.slice(0, 120) }); })()""",
+                    2_000L,
+                ),
+            )
+            val isPwd = res.optBoolean("isPassword", false)
+            res.remove("needNativeIme"); res.remove("topX"); res.remove("topY"); res.remove("vw"); res.remove("vh")
+            res.remove("vpOffsetX"); res.remove("vpOffsetY"); res.remove("vpScale"); res.remove("isPassword")
+            res.put("typed", true).put("nativeIme", imeOk).put("slowly", slowly)
+                .put("valueLength", verify.optInt("valueLength", 0))
+            if (!isPwd) res.put("value", verify.optString("value", ""))
+        }
         val typedOk = res.optBoolean("typed", false)
         if (typedOk && submit) {
             val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
