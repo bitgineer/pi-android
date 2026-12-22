@@ -280,12 +280,7 @@ const StudioParams = Type.Object(
 		height: Type.Optional(Type.Number()),
 		fps: Type.Optional(Type.Number()),
 		durationMs: Type.Optional(Type.Number()),
-		timeMs: Type.Optional(Type.Number({ description: "still: single timestamp in ms (def 0)" })),
-		timesMs: Type.Optional(
-			Type.Array(Type.Number(), {
-				description: "still: batch list of timestamps in ms captured in one warm WebView session",
-			}),
-		),
+		timeMs: Type.Optional(Type.Number({ description: "still: timestamp in ms (def 0)" })),
 		quality: Type.Optional(Type.Any({ description: "render: 'fast'|'balanced'|'high'|'master'; still: 1..100" })),
 		targetSizeMb: Type.Optional(Type.Number({ description: "Optional target output size in MB" })),
 		videoMime: Type.Optional(StringEnum(["auto", "h264", "h265", "hevc", "av1", "vp8", "vp9"] as const)),
@@ -297,7 +292,6 @@ const StudioParams = Type.Object(
 		useCache: Type.Optional(Type.Boolean({ description: "Reuse 180MB segment LRU cache (def true)" })),
 		inlineImage: Type.Optional(Type.Boolean({ description: "Attach still or verifyFrames inline as ImageContent" })),
 		outputPath: Type.Optional(Type.String()),
-		outputDir: Type.Optional(Type.String({ description: "still(timesMs): output directory for batch frames" })),
 		saveToGallery: Type.Optional(Type.Boolean()),
 		overwrite: Type.Optional(Type.Boolean({ description: "saveToGallery: replace existing app-owned gallery entry with same name (def true)" })),
 		album: Type.Optional(Type.String()),
@@ -892,7 +886,7 @@ export default async function (pi: ExtensionAPI) {
 		outputSchema: StudioOutputSchema,
 		prepareArguments(raw) {
 			if (!raw || typeof raw !== "object") return raw as Static<typeof StudioParams>;
-			const obj = normalizePathFields(raw as Record<string, unknown>, ["htmlPath", "projectDir", "outputPath", "outputDir"]);
+			const obj = normalizePathFields(raw as Record<string, unknown>, ["htmlPath", "projectDir", "outputPath"]);
 			if (!obj.action) obj.action = "render";
 			if (obj.action === "video") obj.action = "render";
 			if (obj.action === "validate") obj.action = "check";
@@ -928,10 +922,6 @@ export default async function (pi: ExtensionAPI) {
 					: theme.fg("warning", `Check failed${tier}`);
 			} else if (d.cleared === true) {
 				summary = theme.fg("success", `Cleared cache (${formatBytesShort(d.freedBytes) || "0B"})`);
-			} else if (Array.isArray(d.frames) && typeof d.count === "number") {
-				const dim = d.width && d.height ? `${d.width}x${d.height} ` : "";
-				const dir = typeof d.outputDir === "string" ? ` → ${d.outputDir}` : "";
-				summary = theme.fg("success", `${d.count} still(s) ${dim}${dir}`.trim());
 			} else if (d.path || d.outputPath) {
 				const out = String(d.path ?? d.outputPath);
 				const tier = typeof d.tier === "string" ? `${d.tier} ` : "";
@@ -955,14 +945,11 @@ export default async function (pi: ExtensionAPI) {
 			const endpoint = endpointMap[action];
 			if (!endpoint) throw new Error(`Unsupported studio action: ${String(action)}`);
 
-			const batchCount = Array.isArray(params.timesMs) ? params.timesMs.length : 0;
 			const reqTimeoutMs = params.sync === true
 				? computeRenderMaxWaitMs(params.durationMs)
-				: action === "still"
-					? Math.min(300_000, 60_000 + batchCount * 8_000)
-					: action === "pdf"
-						? 60_000
-						: 30_000;
+				: action === "still" || action === "pdf"
+					? 60_000
+					: 30_000;
 			const started = await bridgeCall<Record<string, unknown>>(
 				endpoint,
 				withRequestCwd(params as unknown as Record<string, unknown>, ctx),
@@ -999,15 +986,8 @@ export default async function (pi: ExtensionAPI) {
 			if (params.inlineImage) {
 				const candidatePaths: Array<string | undefined> = [];
 				if (action === "still") {
-					if (Array.isArray(payload.frames)) {
-						for (const f of (payload.frames as Array<Record<string, unknown>>).slice(0, 4)) {
-							const fp = typeof f?.path === "string" ? f.path : typeof f?.outputPath === "string" ? f.outputPath : undefined;
-							if (fp) candidatePaths.push(fp);
-						}
-					} else {
-						const p = typeof payload.path === "string" ? payload.path : typeof payload.outputPath === "string" ? payload.outputPath : undefined;
-						if (p) candidatePaths.push(p);
-					}
+					const p = typeof payload.path === "string" ? payload.path : typeof payload.outputPath === "string" ? payload.outputPath : undefined;
+					if (p) candidatePaths.push(p);
 				} else if (Array.isArray(payload.verifyFrames)) {
 					for (const vf of (payload.verifyFrames as Array<Record<string, unknown>>).slice(0, 4)) {
 						if (typeof vf?.path === "string") candidatePaths.push(vf.path);

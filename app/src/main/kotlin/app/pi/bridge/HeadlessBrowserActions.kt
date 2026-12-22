@@ -1573,48 +1573,77 @@ internal fun HeadlessBrowserEngine.scrollImpl(spec: JSONObject): JSONObject {
                 })()
             """.trimIndent()
         }
-        position == "bottom" -> {
-            """
-                (() => {
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  window.scrollTo({ left: 0, top: h, behavior: 'instant' });
-                  const sy = Math.round(window.scrollY||0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
-                })()
-            """.trimIndent()
-        }
-        position == "top" -> {
-            """
-                (() => {
-                  window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: 0, scrollHeight: h, pixelsAbove: 0, pixelsBelow: Math.max(0, h - vh) });
-                })()
-            """.trimIndent()
-        }
-        hasDelta -> {
-            """
-                (() => {
-                  window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  const sy = Math.round(window.scrollY||0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
-                })()
-            """.trimIndent()
-        }
         else -> {
             val x = spec.optInt("x", 0)
             val y = spec.optInt("y", 0)
+            val mode = when {
+                position == "bottom" -> "bottom"
+                position == "top" -> "top"
+                hasDelta -> "delta"
+                else -> "to"
+            }
             """
                 (() => {
-                  window.scrollTo({ left: $x, top: $y, behavior: 'instant' });
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  const sy = Math.round(window.scrollY||0);
+                  const isScrollable = (el) => {
+                    if (!el || el === document.body || el === document.documentElement) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                    const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 4;
+                    const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 4;
+                    return canY || canX;
+                  };
+                  const findInnerScroller = () => {
+                    const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+                    for (const pt of [[vw * 0.5, vh * 0.5], [vw * 0.5, vh * 0.35], [vw * 0.65, vh * 0.5]]) {
+                      let n = document.elementFromPoint(pt[0], pt[1]);
+                      while (n && n !== document.body && n !== document.documentElement) {
+                        if (isScrollable(n)) return n;
+                        n = n.parentElement;
+                      }
+                    }
+                    let best = null, bestArea = 0;
+                    const all = document.querySelectorAll('*');
+                    for (let i = 0; i < all.length && i < 1500; i++) {
+                      const el = all[i];
+                      if (!isScrollable(el)) continue;
+                      const r = el.getBoundingClientRect();
+                      const area = r.width * r.height;
+                      if (area > bestArea && r.width >= 160 && r.height >= 160) { best = el; bestArea = area; }
+                    }
+                    return best;
+                  };
+                  const mode = ${JSONObject.quote(mode)};
+                  const docEl = document.scrollingElement || document.documentElement;
+                  const winCanScroll = (docEl.scrollHeight > (window.innerHeight || 800) + 4) || (docEl.scrollWidth > (window.innerWidth || 1280) + 4);
+                  const beforeWinX = window.scrollX || 0, beforeWinY = window.scrollY || 0;
+                  let box = winCanScroll ? null : findInnerScroller();
+                  if (!box) {
+                    if (mode === 'bottom') window.scrollTo({ left: 0, top: docEl.scrollHeight, behavior: 'instant' });
+                    else if (mode === 'top') window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
+                    else if (mode === 'delta') window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
+                    else window.scrollTo({ left: $x, top: $y, behavior: 'instant' });
+                    if (Math.abs((window.scrollY || 0) - beforeWinY) < 1 && Math.abs((window.scrollX || 0) - beforeWinX) < 1) {
+                      box = findInnerScroller();
+                    }
+                  }
+                  if (box) {
+                    if (mode === 'bottom') box.scrollTop = box.scrollHeight;
+                    else if (mode === 'top') box.scrollTop = 0;
+                    else if (mode === 'delta') box.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
+                    else box.scrollTo({ left: $x, top: $y, behavior: 'instant' });
+                    return JSON.stringify({
+                      container: true,
+                      scrollX: Math.round(box.scrollLeft || 0),
+                      scrollY: Math.round(box.scrollTop || 0),
+                      scrollHeight: Math.round(box.scrollHeight || 0),
+                      pixelsAbove: Math.round(box.scrollTop || 0),
+                      pixelsBelow: Math.max(0, Math.round((box.scrollHeight || 0) - (box.scrollTop || 0) - (box.clientHeight || 0)))
+                    });
+                  }
+                  const h = Math.max(docEl.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
+                  const sy = Math.round(window.scrollY || 0);
                   const vh = window.innerHeight || 800;
-                  return JSON.stringify({ scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
+                  return JSON.stringify({ container: false, scrollX: Math.round(window.scrollX || 0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
                 })()
             """.trimIndent()
         }

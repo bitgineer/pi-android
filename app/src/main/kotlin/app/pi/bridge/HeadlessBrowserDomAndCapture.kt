@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
@@ -105,16 +106,49 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
             val px = (adjX * viewW.toDouble() / viewportWidth.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewW - 1).coerceAtLeast(0).toFloat())
             val py = (adjY * viewH.toDouble() / viewportHeight.coerceAtLeast(1.0)).toFloat().coerceIn(0f, (viewH - 1).coerceAtLeast(0).toFloat())
             val downTime = SystemClock.uptimeMillis()
-            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
-            val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, px, py, 0)
+            val props = arrayOf(
+                MotionEvent.PointerProperties().apply {
+                    id = 0
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                },
+            )
+            val coords = arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    x = px
+                    y = py
+                    pressure = 1.0f
+                    size = 1.0f
+                },
+            )
+            if (!wv.hasFocus()) runCatching { wv.requestFocus() }
+            val down = MotionEvent.obtain(
+                downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
             try {
                 wv.dispatchTouchEvent(down)
-                wv.dispatchTouchEvent(up)
             } finally {
                 down.recycle()
-                up.recycle()
             }
-        } finally {
+            mainHandler.postDelayed({
+                try {
+                    if (!session.destroyed && !session.renderProcessGone) {
+                        val up = MotionEvent.obtain(
+                            downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, props, coords,
+                            0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+                        )
+                        try {
+                            wv.dispatchTouchEvent(up)
+                        } finally {
+                            up.recycle()
+                        }
+                    }
+                } finally {
+                    latch.countDown()
+                }
+            }, 25L)
+            return@post
+        } catch (_: Throwable) {
             latch.countDown()
         }
     }

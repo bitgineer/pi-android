@@ -1576,38 +1576,96 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
             val beforeUrl = session.currentUrl
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-            val triggerScript = """
-                (() => {
-                  ${buildTargetResolveJs(ref, selector)}
-                  if (!el) return JSON.stringify({ triggered: false, reason: __resolveReason, hint: __resolveHint });
-                  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                  // If caller targeted a wrapper/label around an <input type="file">, prefer clicking the input directly.
-                  let target = el;
-                  if (!(target.tagName === 'INPUT' && (target.type || '').toLowerCase() === 'file')) {
-                    const inner = target.querySelector ? target.querySelector('input[type="file"]') : null;
-                    if (inner) target = inner;
-                  }
-                  if (typeof target.click === 'function') {
-                    target.click();
-                  } else {
-                    const elWin = (target.ownerDocument && target.ownerDocument.defaultView) || window;
-                    const MouseEvt = elWin.MouseEvent || MouseEvent;
-                    target.dispatchEvent(new MouseEvt('click', { bubbles: true, cancelable: true, view: elWin }));
-                  }
-                  return JSON.stringify({
-                    triggered: true,
-                    tagName: target.tagName || '',
-                    inputType: (target.type || '').toLowerCase(),
-                    rebound: __rebound,
-                    frame: __frame || ''
-                  });
-                })()
-            """.trimIndent()
-            val clickRes = parseJson(evalJsSync(session, triggerScript, 5_000L))
-            if (!clickRes.optBoolean("triggered", false)) {
-                return@withSessionLock clickRes.put("uploaded", false).put("ok", false)
+            fun prepareUploadTarget(forcePinInnerInput: Boolean): JSONObject {
+                val js = """
+                    (() => {
+                      if (window.__piUploadRestore) { try { window.__piUploadRestore(); } catch(_){} }
+                      ${buildTargetResolveJs(ref, selector)}
+                      if (!el) return JSON.stringify({ triggered: false, reason: __resolveReason, hint: __resolveHint });
+                      const elDoc = el.ownerDocument || document;
+                      const elWin = elDoc.defaultView || window;
+                      const isFileInput = (n) => n && n.tagName === 'INPUT' && (n.type || '').toLowerCase() === 'file';
+                      const innerFile = isFileInput(el) ? el : (el.querySelector ? el.querySelector('input[type="file"]') : null);
+                      const target = (${if (forcePinInnerInput) "true" else "false"} && innerFile) ? innerFile : el;
+                      if (typeof target.scrollIntoView === 'function') {
+                        target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      }
+                      const r = target.getBoundingClientRect();
+                      const cs = elWin.getComputedStyle(target);
+                      const hidden = !r || r.width < 2 || r.height < 2 || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01;
+                      let hitX = __ox + (r ? r.left + r.width * 0.5 : 0);
+                      let hitY = __oy + (r ? r.top + r.height * 0.5 : 0);
+                      const pinTarget = (hidden || ${if (forcePinInnerInput) "true" else "false"}) ? (innerFile || target) : null;
+                      if (pinTarget && isFileInput(pinTarget)) {
+                        const prevCss = pinTarget.style.cssText;
+                        const hiddenAncs = [];
+                        for (let a = pinTarget.parentElement; a && a !== elDoc.documentElement; a = a.parentElement) {
+                          if (elWin.getComputedStyle(a).display === 'none') {
+                            hiddenAncs.push([a, a.style.display]);
+                            a.style.setProperty('display', 'block', 'important');
+                          }
+                        }
+                        pinTarget.style.cssText = prevCss + ';position:fixed!important;left:16px!important;top:16px!important;width:48px!important;height:48px!important;opacity:0.01!important;display:block!important;visibility:visible!important;pointer-events:auto!important;z-index:2147483647!important;';
+                        window.__piUploadRestore = () => {
+                          try { pinTarget.style.cssText = prevCss; } catch(_){}
+                          for (const [a, d] of hiddenAncs) { try { a.style.display = d; } catch(_){} }
+                          window.__piUploadRestore = null;
+                        };
+                        hitX = __ox + 40;
+                        hitY = __oy + 40;
+                      }
+                      const vvp = window.visualViewport;
+                      return JSON.stringify({
+                        triggered: true,
+                        topX: hitX,
+                        topY: hitY,
+                        vw: window.innerWidth || document.documentElement.clientWidth || 1280,
+                        vh: window.innerHeight || document.documentElement.clientHeight || 800,
+                        vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
+                        vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
+                        vpScale: vvp ? (vvp.scale || 1) : 1,
+                        canRetryInnerFile: Boolean(innerFile) && !${if (forcePinInnerInput) "true" else "false"} && !(pinTarget && isFileInput(pinTarget)),
+                        tagName: target.tagName || '',
+                        rebound: __rebound,
+                        frame: __frame || ''
+                      });
+                    })()
+                """.trimIndent()
+                return parseJson(evalJsSync(session, js, 5_000L))
             }
-            val consumed = consumedLatch.await(3_500L, TimeUnit.MILLISECONDS)
+
+            fun tapPrepared(prep: JSONObject) {
+                dispatchNativeWebViewTap(
+                    session = session,
+                    vpX = prep.optDouble("topX", 40.0),
+                    vpY = prep.optDouble("topY", 40.0),
+                    viewportWidth = prep.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0),
+                    viewportHeight = prep.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0),
+                    vpOffsetX = prep.optDouble("vpOffsetX", 0.0),
+                    vpOffsetY = prep.optDouble("vpOffsetY", 0.0),
+                    vpScale = prep.optDouble("vpScale", 1.0),
+                )
+            }
+
+            var consumed = false
+            try {
+                val prep = prepareUploadTarget(forcePinInnerInput = false)
+                if (!prep.optBoolean("triggered", false)) {
+                    return@withSessionLock prep.put("uploaded", false).put("ok", false)
+                }
+                tapPrepared(prep)
+                consumed = consumedLatch.await(1_800L, TimeUnit.MILLISECONDS)
+                if (!consumed && prep.optBoolean("canRetryInnerFile", false)) {
+                    val retryPrep = prepareUploadTarget(forcePinInnerInput = true)
+                    if (retryPrep.optBoolean("triggered", false)) {
+                        tapPrepared(retryPrep)
+                        consumed = consumedLatch.await(2_500L, TimeUnit.MILLISECONDS)
+                    }
+                }
+            } finally {
+                runCatching { evalJsSync(session, "window.__piUploadRestore&&window.__piUploadRestore();", 1_500L) }
+            }
+
             if (waitMs > 0L) awaitSessionPause(session, waitMs)
             waitRafSettle(session)
             val res = JSONObject().apply {
@@ -1616,7 +1674,7 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
                 put("files", resolvedMeta)
                 if (!consumed) {
                     put("reason", "file_chooser_not_triggered")
-                    put("hint", "点击目标元素后未触发系统文件选择器，请确认 ref/selector 指向的是 <input type=\"file\"> 或实际触发文件选择的上传按钮。")
+                    put("hint", "原生触摸点击后未触发系统文件选择器，请确认 ref/selector 指向的是 <input type=\"file\"> 或实际触发文件选择的上传按钮。")
                 }
             }
             attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, consumed)

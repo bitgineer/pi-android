@@ -613,56 +613,8 @@ internal object StudioStillAndPdfRenderer {
     }
 
 
-    internal data class StillFrameCapture(
-        val bitmap: Bitmap,
-        val captureMethod: String,
-        val recoveredFromBlackFrame: Boolean = false,
-    )
-
-    internal const val SOLID_BLACK_CHANNEL_THRESHOLD = 2
-
     /**
-     * Pure-JVM fast pixel sanity check: returns true when every sampled pixel is solid black
-     * (`R <= 2 && G <= 2 && B <= 2`, ignoring alpha) across the provided ARGB sample array.
-     */
-    internal fun isLikelySolidBlackPixels(argbSamples: IntArray): Boolean {
-        if (argbSamples.isEmpty()) return false
-        for (px in argbSamples) {
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            if (r > SOLID_BLACK_CHANNEL_THRESHOLD ||
-                g > SOLID_BLACK_CHANNEL_THRESHOLD ||
-                b > SOLID_BLACK_CHANNEL_THRESHOLD
-            ) {
-                return false
-            }
-        }
-        return true
-    }
-
-    /**
-     * Samples a 16×16 evenly distributed grid (256 pixels, <1ms) to detect un-composited
-     * solid-black hardware frames while avoiding full-bitmap pixel allocations.
-     */
-    internal fun isLikelySolidBlackBitmap(bmp: Bitmap): Boolean {
-        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return true
-        val cols = min(16, bmp.width)
-        val rows = min(16, bmp.height)
-        val samples = IntArray(cols * rows)
-        var idx = 0
-        for (r in 0 until rows) {
-            val y = ((r + 0.5) * bmp.height / rows).toInt().coerceIn(0, bmp.height - 1)
-            for (c in 0 until cols) {
-                val x = ((c + 0.5) * bmp.width / cols).toInt().coerceIn(0, bmp.width - 1)
-                samples[idx++] = bmp.getPixel(x, y)
-            }
-        }
-        return isLikelySolidBlackPixels(samples)
-    }
-
-    /**
-     * Direct, zero-MediaCodec, zero-Muxer frame-accurate still compositor:
+     * Direct, zero-MediaCodec, zero-Muxer frame-accurate still compositor (<300ms):
      * decodes active `<video>` / `<img>` clip(s) at `timeMs` matching Media3 `LAYOUT_SCALE_TO_FIT`,
      * and composites the true-alpha HyperFrames HTML overlay on top.
      */
@@ -671,123 +623,72 @@ internal object StudioStillAndPdfRenderer {
         compiled: PiStudioEngine.CompiledStudioJob,
         timeMs: Long,
     ): Bitmap {
-        var result: Bitmap? = null
-        renderDirectStillBatch(
-            context = context,
-            compiled = compiled,
-            timesMs = listOf(timeMs),
-        ) { _, _, capture ->
-            result = capture.bitmap
-        }
-        return result
-            ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
+        var out: Bitmap? = null
+        renderDirectStillBatch(context, compiled, listOf(timeMs)) { _, _, bmp -> out = bmp }
+        return out ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
     }
 
-    /**
-     * Single-session batch still compositor: keeps ONE warm WebView + VirtualDisplay + ImageReader
-     * (and reuses Media3 [FrameExtractor] per `<video>` clip) across all requested [timesMs],
-     * invoking [onFrame] immediately per timestamp so callers can encode and recycle each Bitmap
-     * with O(1) peak memory.
-     */
     internal fun renderDirectStillBatch(
         context: Context,
         compiled: PiStudioEngine.CompiledStudioJob,
         timesMs: List<Long>,
-        onFrame: (index: Int, timeMs: Long, capture: StillFrameCapture) -> Unit,
+        onFrame: (index: Int, timeMs: Long, bitmap: Bitmap) -> Unit,
     ) {
         if (timesMs.isEmpty()) return
         val ir = compiled.ir
         val hasHtml = ir.assembledHtml != null && ir.hasHtmlGraphics
         val hasVideo = ir.videoClips.isNotEmpty()
 
-        // Pure HTML (no <video>): capture directly in one warm WebView session on opaque canvas
         if (hasHtml && !hasVideo) {
             captureHtmlStillBatch(
-                context = context,
-                html = ir.assembledHtml,
-                baseDir = compiled.baseDir,
-                authoredW = ir.authoredWidth,
-                authoredH = ir.authoredHeight,
-                outW = ir.width,
-                outH = ir.height,
-                timesMs = timesMs,
-                transparentBg = false,
-                onFrame = onFrame,
+                context, ir.assembledHtml, compiled.baseDir,
+                ir.authoredWidth, ir.authoredHeight, ir.width, ir.height,
+                timesMs, transparentBg = false, onFrame = onFrame,
             )
             return
         }
 
-        val decodeAndComposite: (Int, Long, StillFrameCapture?) -> Unit = { idx, timeMs, overlayCapture ->
+        fun compositeFrame(idx: Int, timeMs: Long, overlayBmp: Bitmap?) {
             val canvasBmp = Bitmap.createBitmap(ir.width, ir.height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBmp)
             canvas.drawColor(ir.backgroundColorArgb)
             var delivered = false
             try {
                 if (hasVideo) {
-                    val activeClips = selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)
-                    for (clip in activeClips) {
+                    for (clip in selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)) {
                         val localMs = (timeMs - clip.timelineStartMs).coerceAtLeast(0L)
                         val srcTimeMs = clip.inMs + (localMs.toDouble() * clip.speed.toDouble()).roundToLong()
                         val effRect = clip.rect ?: StudioTimelineIr.NormalizedRect()
                         val targetW = (effRect.w * ir.width).roundToInt().coerceIn(64, ir.width)
                         val targetH = (effRect.h * ir.height).roundToInt().coerceIn(64, ir.height)
-                        val rawBmp = decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH)
-                        if (rawBmp != null) {
+                        decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH)?.let { raw ->
                             try {
-                                drawClipBitmapFitToCanvas(
-                                    canvas = canvas,
-                                    srcBmp = rawBmp,
-                                    canvasW = ir.width,
-                                    canvasH = ir.height,
-                                    rect = clip.rect,
-                                )
+                                drawClipBitmapFitToCanvas(canvas, raw, ir.width, ir.height, clip.rect)
                             } finally {
-                                runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
+                                runCatching { if (!raw.isRecycled) raw.recycle() }
                             }
                         }
                     }
                 }
-                if (overlayCapture != null) {
-                    canvas.drawBitmap(overlayCapture.bitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-                }
+                if (overlayBmp != null) canvas.drawBitmap(overlayBmp, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
                 delivered = true
-                onFrame(
-                    idx,
-                    timeMs,
-                    StillFrameCapture(
-                        bitmap = canvasBmp,
-                        captureMethod = overlayCapture?.captureMethod ?: "media3_direct",
-                        recoveredFromBlackFrame = overlayCapture?.recoveredFromBlackFrame == true,
-                    ),
-                )
+                onFrame(idx, timeMs, canvasBmp)
             } catch (t: Throwable) {
                 if (!delivered) runCatching { if (!canvasBmp.isRecycled) canvasBmp.recycle() }
                 throw t
             } finally {
-                overlayCapture?.bitmap?.let { bmp ->
-                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
-                }
+                if (overlayBmp != null) runCatching { if (!overlayBmp.isRecycled) overlayBmp.recycle() }
             }
         }
 
         if (hasHtml) {
             captureHtmlStillBatch(
-                context = context,
-                html = ir.assembledHtml,
-                baseDir = compiled.baseDir,
-                authoredW = ir.authoredWidth,
-                authoredH = ir.authoredHeight,
-                outW = ir.width,
-                outH = ir.height,
-                timesMs = timesMs,
-                transparentBg = true,
-            ) { idx, timeMs, overlayCapture ->
-                decodeAndComposite(idx, timeMs, overlayCapture)
-            }
+                context, ir.assembledHtml, compiled.baseDir,
+                ir.authoredWidth, ir.authoredHeight, ir.width, ir.height,
+                timesMs, transparentBg = true,
+            ) { idx, tMs, overlay -> compositeFrame(idx, tMs, overlay) }
         } else {
-            for ((idx, timeMs) in timesMs.withIndex()) {
-                decodeAndComposite(idx, timeMs, null)
-            }
+            timesMs.forEachIndexed { idx, tMs -> compositeFrame(idx, tMs, null) }
         }
     }
 
@@ -999,37 +900,48 @@ internal object StudioStillAndPdfRenderer {
         if (pixelStride == 4 && rowStride == rowBytes && buf.remaining() >= rowBytes * outH) {
             buf.rewind()
             outBmp.copyPixelsFromBuffer(buf)
-        } else {
-            // Row-by-row copy safely handles non-zero rowPadding on Qualcomm/Mali/Mediatek
-            // where the final row has no trailing padding in plane.buffer.
-            val packed = ByteArray(rowBytes * outH)
-            val rowBuf = ByteArray(rowStride.coerceAtLeast(rowBytes))
-            val limit = buf.limit()
-            for (row in 0 until outH) {
-                val srcOffset = row * rowStride
-                if (srcOffset >= limit) break
-                val readable = min(rowBytes, limit - srcOffset)
-                buf.position(srcOffset)
-                if (pixelStride == 4) {
-                    buf.get(packed, row * rowBytes, readable)
-                } else {
-                    val strideRead = min(rowStride, limit - srcOffset)
-                    buf.get(rowBuf, 0, strideRead)
-                    val dstBase = row * rowBytes
-                    for (col in 0 until outW) {
-                        val sIdx = col * pixelStride
-                        if (sIdx + 3 >= strideRead) break
-                        val dIdx = dstBase + col * 4
-                        packed[dIdx] = rowBuf[sIdx]
-                        packed[dIdx + 1] = rowBuf[sIdx + 1]
-                        packed[dIdx + 2] = rowBuf[sIdx + 2]
-                        packed[dIdx + 3] = rowBuf[sIdx + 3]
-                    }
+            return outBmp
+        }
+        val packed = ByteArray(rowBytes * outH)
+        val rowBuf = ByteArray(rowStride.coerceAtLeast(rowBytes))
+        val limit = buf.limit()
+        for (row in 0 until outH) {
+            val srcOffset = row * rowStride
+            if (srcOffset >= limit) break
+            val readable = min(rowBytes, limit - srcOffset)
+            buf.position(srcOffset)
+            if (pixelStride == 4) {
+                buf.get(packed, row * rowBytes, readable)
+            } else {
+                val strideRead = min(rowStride, limit - srcOffset)
+                buf.get(rowBuf, 0, strideRead)
+                val dstBase = row * rowBytes
+                for (col in 0 until outW) {
+                    val sIdx = col * pixelStride
+                    if (sIdx + 3 >= strideRead) break
+                    val dIdx = dstBase + col * 4
+                    packed[dIdx] = rowBuf[sIdx]
+                    packed[dIdx + 1] = rowBuf[sIdx + 1]
+                    packed[dIdx + 2] = rowBuf[sIdx + 2]
+                    packed[dIdx + 3] = rowBuf[sIdx + 3]
                 }
             }
-            outBmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
         }
+        outBmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
         return outBmp
+    }
+
+    private fun isSolidBlackBitmap(bmp: Bitmap): Boolean {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return true
+        for (r in 0 until 4) {
+            val y = ((r + 0.5) * bmp.height / 4).toInt().coerceIn(0, bmp.height - 1)
+            for (c in 0 until 4) {
+                val x = ((c + 0.5) * bmp.width / 4).toInt().coerceIn(0, bmp.width - 1)
+                val px = bmp.getPixel(x, y)
+                if (((px ushr 16) and 0xFF) > 2 || ((px ushr 8) and 0xFF) > 2 || (px and 0xFF) > 2) return false
+            }
+        }
+        return true
     }
 
     internal fun captureHtmlStillBitmap(
@@ -1043,34 +955,14 @@ internal object StudioStillAndPdfRenderer {
         timeMs: Long,
         transparentBg: Boolean = false,
     ): Bitmap {
-        var result: Bitmap? = null
+        var out: Bitmap? = null
         captureHtmlStillBatch(
-            context = context,
-            html = html,
-            baseDir = baseDir,
-            authoredW = authoredW,
-            authoredH = authoredH,
-            outW = outW,
-            outH = outH,
-            timesMs = listOf(timeMs),
-            transparentBg = transparentBg,
-        ) { _, _, capture ->
-            result = capture.bitmap
-        }
-        return result
-            ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
+            context, html, baseDir, authoredW, authoredH, outW, outH,
+            listOf(timeMs), transparentBg,
+        ) { _, _, bmp -> out = bmp }
+        return out ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
     }
 
-    /**
-     * Event-driven, compositor-synchronized HTML still capture supporting 1..N timestamps in a
-     * SINGLE warm WebView + VirtualDisplay + ImageReader session:
-     *  1. Arms `ImageReader.OnImageAvailableListener` ONLY after seek + `WebView.postVisualStateCallback`
-     *     so initial `Presentation.show()` black frames are drained and NEVER captured.
-     *  2. Uses `__piStudioNudgeCompositor()` to guarantee Chromium Viz emits a fresh SwapBuffers frame.
-     *  3. Verifies captured pixels against `__piStudioStageHasVisibleContent()` — automatically retries
-     *     GPU commit or falls back cleanly to `LAYER_TYPE_SOFTWARE` (with `will-change: auto`) so
-     *     heavy `filter` / `mix-blend-mode` / multi-image scenes NEVER silently output 13 KB black PNGs.
-     */
     internal fun captureHtmlStillBatch(
         context: Context,
         html: String,
@@ -1081,7 +973,7 @@ internal object StudioStillAndPdfRenderer {
         outH: Int,
         timesMs: List<Long>,
         transparentBg: Boolean = false,
-        onFrame: (index: Int, timeMs: Long, capture: StillFrameCapture) -> Unit,
+        onFrame: (index: Int, timeMs: Long, bitmap: Bitmap) -> Unit,
     ) {
         if (timesMs.isEmpty()) return
         PiWebViewBootstrap.ensureWholeDocumentDraw()
@@ -1091,7 +983,6 @@ internal object StudioStillAndPdfRenderer {
         val mainHandler = Handler(Looper.getMainLooper())
         val callbackToken = Any()
         val disposed = AtomicBoolean(false)
-        val renderProcessDead = AtomicBoolean(false)
         val capturedCwd = MediaPathResolver.currentRequestCwd()
         val readyLatch = CountDownLatch(1)
         val readyTriggered = AtomicBoolean(false)
@@ -1101,216 +992,113 @@ internal object StudioStillAndPdfRenderer {
         val vdRef = AtomicReference<VirtualDisplay?>(null)
         val readerRef = AtomicReference<ImageReader?>(null)
         val readerThreadRef = AtomicReference<HandlerThread?>(null)
-        val usePresentationRef = AtomicBoolean(false)
-        val visualStateSeq = AtomicLong(1L)
+        val useHardwareRef = AtomicBoolean(false)
+        val visualSeq = AtomicLong(1L)
 
-        // Synchronized ImageReader delivery channel (only copies pixels while captureArmed == true)
+        // Event-driven ImageReader gate: drains initial Presentation.show() black frames while unarmed
         val frameLock = Any()
         val captureArmed = AtomicBoolean(false)
         val latestFrameBmp = AtomicReference<Bitmap?>(null)
-        val frameWaitLatchRef = AtomicReference<CountDownLatch?>(null)
+        val frameLatchRef = AtomicReference<CountDownLatch?>(null)
 
-        val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(
-            html = html,
-            stripVideo = transparentBg,
-            stripAudio = true,
-        )
+        val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(html, stripVideo = transparentBg, stripAudio = true)
         val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
 
-        fun postMainDelayed(delayMs: Long, block: () -> Unit) {
+        fun postMain(delayMs: Long = 0L, block: () -> Unit) {
             if (disposed.get()) return
-            val msg = Message.obtain(mainHandler) {
-                if (!disposed.get()) block()
-            }
+            val msg = Message.obtain(mainHandler) { if (!disposed.get()) block() }
             msg.obj = callbackToken
             mainHandler.sendMessageDelayed(msg, delayMs.coerceAtLeast(0L))
         }
 
-        fun checkAlive() {
-            errRef.get()?.let {
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still"))
-            }
-            if (renderProcessDead.get()) {
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：WebView 渲染进程意外退出。", stage = "still"))
-            }
-        }
-
-        fun evalJsSync(wv: WebView, script: String, timeoutMs: Long = 5_000L): String? {
+        fun evalSync(wv: WebView, js: String, timeoutMs: Long = 5_000L): String? {
             val l = CountDownLatch(1)
-            val resRef = AtomicReference<String?>(null)
-            postMainDelayed(0L) {
-                if (renderProcessDead.get() || disposed.get()) {
-                    l.countDown()
-                    return@postMainDelayed
-                }
-                runCatching {
-                    wv.evaluateJavascript(script) { value ->
-                        resRef.set(value)
-                        l.countDown()
-                    }
-                }.onFailure { l.countDown() }
+            val res = AtomicReference<String?>(null)
+            postMain {
+                runCatching { wv.evaluateJavascript(js) { v -> res.set(v); l.countDown() } }
+                    .onFailure { l.countDown() }
             }
             l.await(timeoutMs, TimeUnit.MILLISECONDS)
-            return resRef.get()
+            return res.get()
         }
 
-        fun awaitVisualCommitSync(wv: WebView, nudge: Boolean, timeoutMs: Long = 1_500L) {
+        fun awaitCommit(wv: WebView, nudge: Boolean) {
             val l = CountDownLatch(1)
-            val completed = AtomicBoolean(false)
-            fun done() {
-                if (completed.compareAndSet(false, true)) l.countDown()
-            }
-            postMainDelayed(0L) {
-                if (renderProcessDead.get() || disposed.get()) {
-                    done()
-                    return@postMainDelayed
-                }
-                val startCommit: () -> Unit = {
-                    if (renderProcessDead.get() || disposed.get()) {
-                        done()
-                    } else {
-                        postMainDelayed(timeoutMs) { done() }
-                        runCatching {
-                            wv.postVisualStateCallback(
-                                visualStateSeq.incrementAndGet(),
-                                object : WebView.VisualStateCallback() {
-                                    override fun onComplete(requestId: Long) {
-                                        runCatching { wv.invalidate() }
-                                        done()
-                                    }
-                                },
-                            )
-                        }.onFailure {
-                            runCatching { wv.invalidate() }
-                            done()
-                        }
-                    }
+            val done = AtomicBoolean(false)
+            fun finish() { if (done.compareAndSet(false, true)) l.countDown() }
+            postMain {
+                val fireCommit = {
+                    postMain(1_500L) { finish() }
+                    runCatching {
+                        wv.postVisualStateCallback(visualSeq.incrementAndGet(), object : WebView.VisualStateCallback() {
+                            override fun onComplete(requestId: Long) {
+                                runCatching { wv.invalidate() }
+                                finish()
+                            }
+                        })
+                    }.onFailure { runCatching { wv.invalidate() }; finish() }
                 }
                 if (nudge) {
                     runCatching {
-                        wv.evaluateJavascript(
-                            "(function(){try{window.__piStudioNudgeCompositor&&window.__piStudioNudgeCompositor();}catch(e){}return '1';})()",
-                        ) { startCommit() }
-                    }.onFailure { startCommit() }
+                        wv.evaluateJavascript("window.__piStudioNudgeCompositor&&window.__piStudioNudgeCompositor();") { fireCommit() }
+                    }.onFailure { fireCommit() }
                 } else {
-                    startCommit()
+                    fireCommit()
                 }
             }
-            l.await(timeoutMs + 300L, TimeUnit.MILLISECONDS)
+            l.await(1_800L, TimeUnit.MILLISECONDS)
         }
 
-        fun seekAndAwaitDecode(wv: WebView, timeMs: Long) {
-            fun runOneSeekPass() {
-                val raw = evalJsSync(
-                    wv,
-                    "window.__piStudioSeek ? window.__piStudioSeek($timeMs, true) : '1';",
-                    timeoutMs = 5_000L,
-                )
-                val directive = StudioGpuEffects.parseSeekFrameDirective(raw, outH)
-                if (directive.statusCode == 2) {
-                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6_000L)
-                    while (!disposed.get() && !renderProcessDead.get() && System.nanoTime() < deadline) {
-                        val done = evalJsSync(wv, "window.__piStudioSeekPending === 0 ? '1' : '0'", 1_500L)
-                        if (done?.contains("1") == true) break
-                        Thread.sleep(20L)
-                    }
-                }
-            }
-            // Pass 1 reveals timed clips/stamps & triggers newly-revealed <img>.decode() + CSS animation creation.
-            runOneSeekPass()
-            // Pass 2 locks any animations created during pass 1 to exact `timeMs` without short-circuiting.
-            runOneSeekPass()
-        }
-
-        fun captureHardwareFrameSync(wv: WebView, waitTimeoutMs: Long): Bitmap? {
-            // Stage 1 (unarmed): flush & discard any in-flight pre-seek or initial Presentation.show() frames
-            // so OnImageAvailableListener can NEVER satisfy fLatch with a stale frame.
-            awaitVisualCommitSync(wv, nudge = false, timeoutMs = 1_500L)
-            synchronized(frameLock) {
-                latestFrameBmp.getAndSet(null)?.let { old ->
-                    if (!old.isRecycled) runCatching { old.recycle() }
-                }
-            }
-            val fLatch = CountDownLatch(1)
-            frameWaitLatchRef.set(fLatch)
+        fun grabHardwareFrame(wv: WebView, timeoutMs: Long): Bitmap? {
+            awaitCommit(wv, nudge = false)
+            synchronized(frameLock) { latestFrameBmp.getAndSet(null)?.let { if (!it.isRecycled) runCatching { it.recycle() } } }
+            val fl = CountDownLatch(1)
+            frameLatchRef.set(fl)
             captureArmed.set(true)
             try {
-                // Stage 2 (armed): nudge a guaranteed 1px invisible Viz damage rect and wait for commit,
-                // then flush Android RenderThread -> VirtualDisplay -> ImageReader.
-                awaitVisualCommitSync(wv, nudge = true, timeoutMs = 1_500L)
-                postMainDelayed(0L) { runCatching { wv.invalidate() } }
-                fLatch.await(waitTimeoutMs, TimeUnit.MILLISECONDS)
+                awaitCommit(wv, nudge = true)
+                fl.await(timeoutMs, TimeUnit.MILLISECONDS)
             } finally {
                 captureArmed.set(false)
-                frameWaitLatchRef.set(null)
+                frameLatchRef.set(null)
             }
-            return synchronized(frameLock) {
-                latestFrameBmp.getAndSet(null)
-            }
+            return synchronized(frameLock) { latestFrameBmp.getAndSet(null) }
         }
 
-        fun captureSoftwareDrawSync(wv: WebView, currentlyHardware: Boolean): Bitmap {
-            if (currentlyHardware) {
-                // Temporarily neutralize `will-change` (which mis-scales in Chromium SoftwareRenderer)
-                // and switch to LAYER_TYPE_SOFTWARE before drawing — NEVER call wv.draw() on LAYER_TYPE_HARDWARE!
-                evalJsSync(
-                    wv,
-                    "(function(){if(!document.getElementById('__pi_sw_fallback_css')){var s=document.createElement('style');s.id='__pi_sw_fallback_css';s.textContent='*,*::before,*::after{will-change:auto!important;}';(document.head||document.documentElement).appendChild(s);}return '1';})()",
-                    2_000L,
-                )
-                val swLatch = CountDownLatch(1)
-                postMainDelayed(0L) {
-                    runCatching {
-                        wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                        wv.invalidate()
-                    }
-                    swLatch.countDown()
-                }
-                swLatch.await(1_500L, TimeUnit.MILLISECONDS)
+        fun grabSoftwareFrame(wv: WebView, switchFromHw: Boolean): Bitmap {
+            if (switchFromHw) {
+                val sw = CountDownLatch(1)
+                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null); wv.invalidate() }; sw.countDown() }
+                sw.await(1_000L, TimeUnit.MILLISECONDS)
             }
-
-            awaitVisualCommitSync(wv, nudge = false, timeoutMs = 1_200L)
-            Thread.sleep(24L)
-
-            val drawLatch = CountDownLatch(1)
-            val bmpOut = AtomicReference<Bitmap?>(null)
+            awaitCommit(wv, nudge = false)
+            val l = CountDownLatch(1)
+            val out = AtomicReference<Bitmap?>(null)
             val drawErr = AtomicReference<Throwable?>(null)
-            postMainDelayed(0L) {
+            postMain {
                 try {
                     val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
-                    val canvas = Canvas(bmp)
-                    wv.draw(canvas)
-                    bmpOut.set(bmp)
+                    wv.draw(Canvas(bmp))
+                    out.set(bmp)
                 } catch (t: Throwable) {
                     drawErr.set(t)
                 } finally {
-                    drawLatch.countDown()
+                    l.countDown()
                 }
             }
-            drawLatch.await(5_000L, TimeUnit.MILLISECONDS)
-
-            if (currentlyHardware && !disposed.get() && !renderProcessDead.get()) {
-                val restoreLatch = CountDownLatch(1)
-                postMainDelayed(0L) {
-                    runCatching { wv.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
-                    restoreLatch.countDown()
-                }
-                restoreLatch.await(1_000L, TimeUnit.MILLISECONDS)
-                evalJsSync(
-                    wv,
-                    "(function(){var s=document.getElementById('__pi_sw_fallback_css');if(s&&s.parentNode)s.parentNode.removeChild(s);return '1';})()",
-                    1_500L,
-                )
+            l.await(5_000L, TimeUnit.MILLISECONDS)
+            if (switchFromHw && !disposed.get()) {
+                val restore = CountDownLatch(1)
+                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_HARDWARE, null) }; restore.countDown() }
+                restore.await(1_000L, TimeUnit.MILLISECONDS)
             }
-
             drawErr.get()?.let { throw it }
-            return bmpOut.get()
-                ?: throw IllegalStateException("Software fallback WebView draw timed out")
+            return out.get() ?: throw IllegalStateException("Software WebView draw timed out")
         }
 
         try {
-            postMainDelayed(0L) {
+            postMain {
                 try {
                     val activity = PiActivityTracker.currentActivity()
                     val dm = if (transparentBg) null else context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -1321,29 +1109,24 @@ internal object StudioStillAndPdfRenderer {
                     if (!transparentBg && activity != null && !activity.isFinishing && !activity.isDestroyed && dm != null) {
                         val r = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 3)
                         val imgThread = HandlerThread("PiStudioStillImg").apply { start() }
-                        val imgHandler = Handler(imgThread.looper)
                         r.setOnImageAvailableListener({ reader ->
                             val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                             try {
                                 if (disposed.get() || !captureArmed.get()) return@setOnImageAvailableListener
                                 val bmp = imageToArgbBitmap(img, outW, outH)
                                 synchronized(frameLock) {
-                                    val prev = latestFrameBmp.getAndSet(bmp)
-                                    if (prev != null && !prev.isRecycled) runCatching { prev.recycle() }
+                                    latestFrameBmp.getAndSet(bmp)?.let { old -> if (!old.isRecycled) runCatching { old.recycle() } }
                                 }
-                                frameWaitLatchRef.get()?.countDown()
+                                frameLatchRef.get()?.countDown()
                             } catch (_: Throwable) {
                             } finally {
                                 runCatching { img.close() }
                             }
-                        }, imgHandler)
+                        }, Handler(imgThread.looper))
 
                         val createdVd = dm.createVirtualDisplay(
                             "PiStudioStill_${System.nanoTime()}",
-                            outW,
-                            outH,
-                            160,
-                            r.surface,
+                            outW, outH, 160, r.surface,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
                         )
                         if (createdVd != null) {
@@ -1354,12 +1137,11 @@ internal object StudioStillAndPdfRenderer {
                             hostContext = activity.createDisplayContext(createdVd.display)
                             usePresentation = true
                         } else {
-                            runCatching { r.setOnImageAvailableListener(null, null) }
-                            runCatching { r.close() }
+                            runCatching { r.setOnImageAvailableListener(null, null); r.close() }
                             runCatching { imgThread.quitSafely() }
                         }
                     }
-                    usePresentationRef.set(usePresentation)
+                    useHardwareRef.set(usePresentation)
 
                     val wv = WebView(hostContext).apply {
                         setBackgroundColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
@@ -1373,65 +1155,39 @@ internal object StudioStillAndPdfRenderer {
                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         settings.textZoom = 100
                         settings.offscreenPreRaster = true
-                        setLayerType(
-                            if (usePresentation) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE,
-                            null,
-                        )
+                        setLayerType(if (usePresentation) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE, null)
                     }
                     wvRef.set(wv)
 
                     fun triggerAssetsReady() {
                         if (!readyTriggered.compareAndSet(false, true) || disposed.get()) return
                         wv.evaluateJavascript("(function(){try{window.__piStudioWaitReady&&window.__piStudioWaitReady();}catch(e){}})();") {
-                            var assetTries = 0
+                            var tries = 0
                             fun pollAssets() {
-                                if (disposed.get() || renderProcessDead.get()) {
-                                    readyLatch.countDown()
-                                    return
-                                }
-                                if (assetTries >= 220) {
-                                    readyLatch.countDown()
-                                    return
-                                }
-                                assetTries++
+                                if (disposed.get() || tries >= 200) { readyLatch.countDown(); return }
+                                tries++
                                 wv.evaluateJavascript("window.__piStudioAssetsReady === true ? '1' : '0'") { res ->
-                                    if (res?.contains("1") == true) {
-                                        readyLatch.countDown()
-                                    } else {
-                                        postMainDelayed(40L) { pollAssets() }
-                                    }
+                                    if (res?.contains("1") == true) readyLatch.countDown() else postMain(40L) { pollAssets() }
                                 }
                             }
-                            postMainDelayed(24L) { pollAssets() }
+                            postMain(24L) { pollAssets() }
                         }
                     }
 
                     wv.webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                            val req = request ?: return null
-                            return WebViewLocalMediaResponder.intercept(context, req, baseDir, allowLocalMedia = true, requestCwd = capturedCwd)
-                        }
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? =
+                            request?.let { WebViewLocalMediaResponder.intercept(context, it, baseDir, allowLocalMedia = true, requestCwd = capturedCwd) }
 
                         override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                            renderProcessDead.set(true)
                             errRef.compareAndSet(null, IllegalStateException("WebView render process exited during still capture"))
-                            if (view != null && wvRef.compareAndSet(view, null)) {
-                                runCatching { view.destroy() }
-                            }
-                            frameWaitLatchRef.get()?.countDown()
+                            if (view != null && wvRef.compareAndSet(view, null)) runCatching { view.destroy() }
+                            frameLatchRef.get()?.countDown()
                             readyLatch.countDown()
                             return true
                         }
 
-                        override fun onPageCommitVisible(view: WebView?, url: String?) {
-                            // Safety fallback ONLY if an external subresource stalls onPageFinished;
-                            // 5s avoids cutting off local stylesheet / @font-face loading on cold start.
-                            postMainDelayed(5000L) { triggerAssetsReady() }
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            triggerAssetsReady()
-                        }
+                        override fun onPageCommitVisible(view: WebView?, url: String?) { postMain(5000L) { triggerAssetsReady() } }
+                        override fun onPageFinished(view: WebView?, url: String?) { triggerAssetsReady() }
                     }
 
                     if (usePresentation && vd != null && activity != null) {
@@ -1446,40 +1202,24 @@ internal object StudioStillAndPdfRenderer {
                             pres.show()
                         } catch (_: Throwable) {
                             usePresentation = false
-                            usePresentationRef.set(false)
-                            runCatching { pres.dismiss() }
-                            presRef.set(null)
+                            useHardwareRef.set(false)
+                            runCatching { pres.dismiss() }; presRef.set(null)
                             runCatching { vdRef.getAndSet(null)?.release() }
-                            runCatching {
-                                readerRef.getAndSet(null)?.let {
-                                    it.setOnImageAvailableListener(null, null)
-                                    it.close()
-                                }
-                            }
+                            runCatching { readerRef.getAndSet(null)?.let { it.setOnImageAvailableListener(null, null); it.close() } }
                             runCatching { readerThreadRef.getAndSet(null)?.quitSafely() }
                             wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                             wv.setInitialScale(100)
-                            wv.measure(
-                                View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY),
-                                View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY),
-                            )
+                            wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
                             wv.layout(0, 0, outW, outH)
                         }
                     } else {
-                        wv.measure(
-                            View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY),
-                            View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY),
-                        )
+                        wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
                         wv.layout(0, 0, outW, outH)
                     }
 
                     val prepared = StudioGpuEffects.injectDeterministicClockShim(
-                        html = stripped,
-                        authoredW = authoredW,
-                        authoredH = authoredH,
-                        renderW = outW,
-                        renderH = outH,
-                        transparentBg = transparentBg,
+                        html = stripped, authoredW = authoredW, authoredH = authoredH,
+                        renderW = outW, renderH = outH, transparentBg = transparentBg,
                         disableWillChange = !usePresentation,
                     )
                     wv.loadDataWithBaseURL(baseUrl, prepared, "text/html", "UTF-8", null)
@@ -1492,92 +1232,52 @@ internal object StudioStillAndPdfRenderer {
             if (!readyLatch.await(18, TimeUnit.SECONDS)) {
                 throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧页面初始化超时（18s）。", stage = "still"))
             }
-            checkAlive()
-            val wv = wvRef.get()
-                ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧 WebView 不可用。", stage = "still"))
-            val useHardware = usePresentationRef.get() && !transparentBg && readerRef.get() != null
+            errRef.get()?.let {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still"))
+            }
+            val wv = wvRef.get() ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧 WebView 不可用。", stage = "still"))
+            val useHardware = useHardwareRef.get() && !transparentBg && readerRef.get() != null
 
             for ((idx, timeMs) in timesMs.withIndex()) {
-                checkAlive()
-                seekAndAwaitDecode(wv, timeMs)
-                checkAlive()
-
-                val capture: StillFrameCapture = if (useHardware) {
-                    var bmp = captureHardwareFrameSync(wv, waitTimeoutMs = if (idx == 0) 2_500L else 1_500L)
-                    var method = "virtual_display"
-                    var recovered = false
-
-                    val looksBlack = bmp == null || isLikelySolidBlackBitmap(bmp)
-                    if (looksBlack) {
-                        val stageHasVisible = evalJsSync(
-                            wv,
-                            "window.__piStudioStageHasVisibleContent ? window.__piStudioStageHasVisibleContent() : '1'",
-                            1_500L,
-                        )?.contains("1") != false
-
-                        if (bmp == null || stageHasVisible) {
-                            // Recovery #1: give heavy Skia shaders (filter / mix-blend-mode) & GPU texture
-                            // uploads one more committed frame window before falling back to software.
-                            bmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                            Thread.sleep(120L)
-                            val retryBmp = captureHardwareFrameSync(wv, waitTimeoutMs = 2_000L)
-                            if (retryBmp != null && !isLikelySolidBlackBitmap(retryBmp)) {
-                                bmp = retryBmp
-                                recovered = true
-                                method = "virtual_display_retry"
-                            } else {
-                                retryBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                                // Recovery #2: clean LAYER_TYPE_SOFTWARE draw (with will-change neutralized)
-                                bmp = captureSoftwareDrawSync(wv, currentlyHardware = true)
-                                recovered = true
-                                method = "software_recovery"
-                            }
+                errRef.get()?.let { throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still")) }
+                // 2-pass seek: pass 1 reveals timed clips & decodes newly-visible <img>; pass 2 locks CSS/GSAP animations.
+                repeat(2) {
+                    val raw = evalSync(wv, "window.__piStudioSeek ? window.__piStudioSeek($timeMs, true) : '1';")
+                    if (StudioGpuEffects.parseSeekFrameDirective(raw, outH).statusCode == 2) {
+                        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6_000L)
+                        while (!disposed.get() && errRef.get() == null && System.nanoTime() < deadline) {
+                            if (evalSync(wv, "window.__piStudioSeekPending === 0 ? '1' : '0'", 1_500L)?.contains("1") == true) break
+                            Thread.sleep(20L)
                         }
                     }
-
-                    StillFrameCapture(
-                        bitmap = bmp ?: captureSoftwareDrawSync(wv, currentlyHardware = true),
-                        captureMethod = method,
-                        recoveredFromBlackFrame = recovered,
-                    )
-                } else {
-                    val bmp = captureSoftwareDrawSync(wv, currentlyHardware = false)
-                    StillFrameCapture(
-                        bitmap = bmp,
-                        captureMethod = "software_canvas",
-                        recoveredFromBlackFrame = false,
-                    )
                 }
 
-                onFrame(idx, timeMs, capture)
+                val bmp = if (useHardware) {
+                    var hwBmp = grabHardwareFrame(wv, if (idx == 0) 2_500L else 1_500L)
+                    if (hwBmp == null || isSolidBlackBitmap(hwBmp)) {
+                        // One extra GPU commit window for cold-start Skia filter/mix-blend-mode shader compile
+                        hwBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                        Thread.sleep(120L)
+                        hwBmp = grabHardwareFrame(wv, 2_000L)
+                    }
+                    hwBmp ?: grabSoftwareFrame(wv, switchFromHw = true)
+                } else {
+                    grabSoftwareFrame(wv, switchFromHw = false)
+                }
+                onFrame(idx, timeMs, bmp)
             }
         } finally {
             disposed.set(true)
             captureArmed.set(false)
-            frameWaitLatchRef.getAndSet(null)?.countDown()
+            frameLatchRef.getAndSet(null)?.countDown()
             mainHandler.removeCallbacksAndMessages(callbackToken)
-            synchronized(frameLock) {
-                latestFrameBmp.getAndSet(null)?.let { old ->
-                    if (!old.isRecycled) runCatching { old.recycle() }
-                }
-            }
+            synchronized(frameLock) { latestFrameBmp.getAndSet(null)?.let { if (!it.isRecycled) runCatching { it.recycle() } } }
             val cleanLatch = CountDownLatch(1)
             mainHandler.post {
                 runCatching { presRef.getAndSet(null)?.dismiss() }
-                runCatching {
-                    wvRef.getAndSet(null)?.let { wv ->
-                        wv.stopLoading()
-                        wv.onPause()
-                        wv.destroy()
-                    }
-                }
+                runCatching { wvRef.getAndSet(null)?.let { it.stopLoading(); it.onPause(); it.destroy() } }
                 runCatching { vdRef.getAndSet(null)?.release() }
-                runCatching {
-                    readerRef.getAndSet(null)?.let { r ->
-                        r.setOnImageAvailableListener(null, null)
-                        r.close()
-                    }
-                }
+                runCatching { readerRef.getAndSet(null)?.let { it.setOnImageAvailableListener(null, null); it.close() } }
                 runCatching { readerThreadRef.getAndSet(null)?.quitSafely() }
                 cleanLatch.countDown()
             }

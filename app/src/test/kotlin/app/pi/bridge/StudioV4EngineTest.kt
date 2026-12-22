@@ -14,7 +14,6 @@ import app.pi.bridge.media.PiMuxerFactory
 import app.pi.bridge.studio.PiStudioEngine
 import app.pi.bridge.studio.StudioGpuEffects
 import app.pi.bridge.studio.StudioSmartPlanner
-import app.pi.bridge.studio.StudioStillAndPdfRenderer
 import app.pi.bridge.studio.StudioTimelineIr
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1805,48 +1804,7 @@ class StudioV4EngineTest {
     }
 
     @Test
-    fun `isLikelySolidBlackPixels distinguishes pure black GPU frames from dark or colored content`() {
-        val pureBlack = IntArray(256) { 0xFF000000.toInt() }
-        assertTrue(StudioStillAndPdfRenderer.isLikelySolidBlackPixels(pureBlack))
-
-        val nearBlackNoise = IntArray(256) { 0xFF010201.toInt() }
-        assertTrue(StudioStillAndPdfRenderer.isLikelySolidBlackPixels(nearBlackNoise))
-
-        val darkCharcoalUi = IntArray(256) { 0xFF000000.toInt() }.apply {
-            this[120] = 0xFF141820.toInt()
-        }
-        assertFalse(StudioStillAndPdfRenderer.isLikelySolidBlackPixels(darkCharcoalUi))
-
-        val singleAccentPixel = IntArray(256) { 0xFF000000.toInt() }.apply {
-            this[0] = 0xFF000003.toInt()
-        }
-        assertFalse(StudioStillAndPdfRenderer.isLikelySolidBlackPixels(singleAccentPixel))
-        assertFalse(StudioStillAndPdfRenderer.isLikelySolidBlackPixels(IntArray(0)))
-    }
-
-    @Test
-    fun `parseStillBatchTimesMs and formatStillBatchFileName handle single-session still batches cleanly`() {
-        assertNull(PiStudioEngine.parseStillBatchTimesMs(JSONObject().put("timeMs", 1500)))
-        assertNull(PiStudioEngine.parseStillBatchTimesMs(JSONObject().put("timesMs", JSONArray())))
-
-        val batchSpec = JSONObject().put(
-            "timesMs",
-            JSONArray().put(-50).put(0).put(1500).put(3250.4),
-        )
-        assertEquals(listOf(0L, 0L, 1500L, 3250L), PiStudioEngine.parseStillBatchTimesMs(batchSpec))
-
-        // Cap excessive batch sizes safely at 60 frames
-        val huge = JSONArray()
-        for (i in 0 until 80) huge.put(i * 500)
-        assertEquals(60, PiStudioEngine.parseStillBatchTimesMs(JSONObject().put("timesMs", huge))?.size)
-
-        assertEquals("frame-00-at-0s.png", PiStudioEngine.formatStillBatchFileName(0, 0L, "png"))
-        assertEquals("frame-03-at-1.5s.jpg", PiStudioEngine.formatStillBatchFileName(3, 1500L, "jpg"))
-        assertEquals("frame-12-at-12.345s.webp", PiStudioEngine.formatStillBatchFileName(12, 12_345L, "webp"))
-    }
-
-    @Test
-    fun `injectDeterministicClockShim includes eager image decode, CSS bg preload, compositor nudge, and visible stage probe`() {
+    fun `clock shim decodes complete images eagerly, nudges compositor, and honors forceRepaint`() {
         val shim = StudioGpuEffects.injectDeterministicClockShim(
             html = "<html><head></head><body><img src=\"card.png\"></body></html>",
             authoredW = 1080,
@@ -1855,17 +1813,10 @@ class StudioV4EngineTest {
             renderH = 1920,
             transparentBg = false,
         )
-        assertTrue(shim.contains("function decodeSingleImage("))
-        assertTrue(shim.contains("function collectCssBgImageDecodes("))
+        assertTrue(shim.contains("function __piDecodeImg("))
         assertTrue(shim.contains("window.__piStudioNudgeCompositor = function()"))
-        assertTrue(shim.contains("window.__piStudioStageHasVisibleContent = function()"))
         assertTrue(shim.contains("window.__piStudioSeek = function(ms, forceRepaint)"))
-        assertTrue(shim.contains("if (!forceRepaint && __piPaintedOnce"))
-        assertFalse(
-            "decodeSingleImage must NOT skip im.decode() when im.complete is already true",
-            shim.contains("if (!im.complete && typeof im.decode === 'function')"),
-        )
+        assertFalse(shim.contains("if (!im.complete && typeof im.decode === 'function')"))
     }
 }
-
 
