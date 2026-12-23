@@ -132,10 +132,19 @@ class DeviceBridgeHttpServer(
     private val controlPool = Executors.newFixedThreadPool(4) { runnable ->
         Thread(runnable, "pi-device-bridge-ctrl").apply { isDaemon = true }
     }
+    private val lightPool = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(
+            {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
+                runnable.run()
+            },
+            "pi-device-bridge-light",
+        ).apply { isDaemon = true }
+    }
     private val pool = Executors.newFixedThreadPool(6) { runnable ->
         Thread(
             {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE) }
                 runnable.run()
             },
             "pi-device-bridge",
@@ -177,6 +186,7 @@ class DeviceBridgeHttpServer(
         // constructs a fresh server instead), so a shut-down pool cannot be asked to
         // run anything: `acceptLoop`'s `catch (rejected)` would close the client.
         runCatching { controlPool.shutdownNow() }
+        runCatching { lightPool.shutdownNow() }
         runCatching { pool.shutdownNow() }
     }
 
@@ -203,6 +213,14 @@ class DeviceBridgeHttpServer(
             path == "/app/audit" ||
             path.startsWith("/app/jobs")
 
+    private fun isLightMediaPath(path: String): Boolean =
+        path == "/app/media/list" ||
+            path == "/app/media/albums" ||
+            path == "/app/media/stats" ||
+            path == "/app/media/thumbnail" ||
+            path == "/app/media/inspect" ||
+            path == "/app/media/exif"
+
     private fun dispatchClient(client: Socket) {
         val parsed = try {
             client.soTimeout = 20_000
@@ -214,8 +232,9 @@ class DeviceBridgeHttpServer(
         if (parsed == null || isControlPlanePath(parsed.path)) {
             handle(client, preParsed = parsed, hasPreParsed = true)
         } else {
+            val targetPool = if (isLightMediaPath(parsed.path)) lightPool else pool
             try {
-                pool.execute { handle(client, preParsed = parsed, hasPreParsed = true) }
+                targetPool.execute { handle(client, preParsed = parsed, hasPreParsed = true) }
             } catch (_: Exception) {
                 runCatching { client.close() }
             }

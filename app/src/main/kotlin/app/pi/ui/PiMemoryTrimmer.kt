@@ -6,6 +6,7 @@ import app.pi.bridge.DeviceShizuku
 import app.pi.bridge.HeadlessBrowserEngine
 import app.pi.bridge.PiAnimatedImages
 import app.pi.bridge.PiGuestImageTransformer
+import app.pi.bridge.media.MediaExecutionScheduler
 import app.pi.bridge.studio.PiStudioEngine
 import app.pi.ui.blocks.ParseCaches
 import app.pi.ui.blocks.PiImageCache
@@ -36,6 +37,7 @@ internal object PiMemoryTrimmer {
         clearPiCodeHighlightCache()
         RowHeightCache.shared.clear()
         PiRichBlockHeightCache.clear()
+        MediaExecutionScheduler.clearCaches(aggressive = false)
     }
 
     /**
@@ -51,6 +53,7 @@ internal object PiMemoryTrimmer {
             PiTreeParseCache.clear()
             clearPiMarkdownDocCache()
             clearPiCodeHighlightCache()
+            MediaExecutionScheduler.clearCaches(aggressive = false)
             runCatching { HeadlessBrowserEngine.trimMemory(aggressive = false) }
             runCatching { PiStudioEngine.trimMemory(PiApplication.context, aggressive = false) }
         }
@@ -68,6 +71,7 @@ internal object PiMemoryTrimmer {
             PiMathDrawCache.clear()
             RowHeightCache.shared.clear()
             PiRichBlockHeightCache.clear()
+            MediaExecutionScheduler.clearCaches(aggressive = true)
             app.pi.update.AppUpdater.clearCache()
             runCatching { HeadlessBrowserEngine.trimMemory(aggressive = true) }
             runCatching { PiStudioEngine.trimMemory(PiApplication.context, aggressive = true) }

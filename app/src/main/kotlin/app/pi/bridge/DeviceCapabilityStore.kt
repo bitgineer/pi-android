@@ -270,16 +270,27 @@ class DeviceCapabilityStore private constructor(context: Context) {
         }
     }
 
-    /** Subset of [mediaPermissionsToRequest] not yet granted by the user. */
-    fun missingMediaPermissions(): List<String> =
+    /**
+     * Subset of core media read permissions not yet granted by the user.
+     * When any core media permission is still missing on API 29+, piggybacks `ACCESS_MEDIA_LOCATION`
+     * into the same OS dialog (zero extra popups) without nagging users who already granted gallery read.
+     */
+    fun missingMediaPermissions(): List<String> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
-            emptyList()
-        } else {
-            mediaPermissionsToRequest().filterNot { granted(it) }
+            return emptyList()
         }
+        val core = coreMediaPermissionsToRequest()
+        val missingCore = core.filterNot { granted(it) }
+        if (missingCore.isEmpty()) return emptyList()
+        return buildList {
+            addAll(missingCore)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !granted(Manifest.permission.ACCESS_MEDIA_LOCATION)) {
+                add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+            }
+        }
+    }
 
-    /** Permissions to request when the user taps「授予媒体读取权限」. */
-    fun mediaPermissionsToRequest(): List<String> = buildList {
+    private fun coreMediaPermissionsToRequest(): List<String> = buildList {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.READ_MEDIA_IMAGES)
             add(Manifest.permission.READ_MEDIA_VIDEO)
@@ -289,6 +300,14 @@ class DeviceCapabilityStore private constructor(context: Context) {
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
                 add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
+        }
+    }
+
+    /** Permissions to request when the user taps「授予媒体读取权限」. */
+    fun mediaPermissionsToRequest(): List<String> = buildList {
+        addAll(coreMediaPermissionsToRequest())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            add(Manifest.permission.ACCESS_MEDIA_LOCATION)
         }
     }
 

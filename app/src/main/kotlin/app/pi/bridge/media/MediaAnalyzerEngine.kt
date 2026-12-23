@@ -2,33 +2,35 @@ package app.pi.bridge.media
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
-import android.os.Handler
-import android.os.HandlerThread
 import androidx.annotation.OptIn
 import androidx.media3.common.C
-import androidx.media3.common.MediaItem
+import androidx.media3.common.Effect
 import androidx.media3.common.GlTextureInfo
+import androidx.media3.common.MediaItem
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.GlRect
 import androidx.media3.common.util.Size as Media3Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.ByteBufferGlEffect
+import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.Presentation
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.inspector.MediaExtractorCompat
 import androidx.media3.inspector.frame.FrameExtractor
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultAssetLoaderFactory
@@ -44,15 +46,21 @@ import androidx.media3.transformer.Transformer
 import app.pi.bridge.DeviceActionException
 import app.pi.bridge.DeviceDenial
 import app.pi.bridge.MediaJobManager
+import app.pi.bridge.MediaLibraryEngine
 import app.pi.bridge.MediaPathResolver
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -62,46 +70,57 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Official Media3 1.11.1 perceptual analysis & lossless PCM/WAV engine:
+ * Official Media3 1.11.1 hardware perceptual analysis & lossless PCM/WAV engine:
  *  - [analyzeAudio] / [analyzeAudioSequences]: runs `ExperimentalAnalyzerModeFactory.buildAnalyzer()`
- *    with [AudioMetricsAnalyzerProcessor] (no video decode, no disk write) for ITU-R BS.1770-5 LUFS,
- *    LRA, 4× True-Peak dBTP, hysteresis silence/speech intervals, waveform, and FFT Spectral Flux BPM/beats.
+ *    with `sinkOnly` [AudioMetricsAnalyzerProcessor] (no video decode, no output copy, Hölder-gated
+ *    4x True-Peak, decimated FFT/VAD, fingerprint LRU cache & in-flight coalescing).
  *  - [exportCompositionToWav]: runs `ExperimentalAnalyzerModeFactory.buildAnalyzer()` with
  *    [WavSinkAudioProcessor] writing mixed & mastered 16-bit PCM directly into official `WavMuxer`.
- *  - [generateContactSheet]: uses official Media3 `FrameExtractor` (GPU HDR->SDR) + Android `Canvas`
- *    to render a single timestamped `columns × rows` contact sheet JPEG/WebP (streaming 1 tile at a time).
- *  - [detectSceneCuts]: samples frames via official `FrameExtractor` (streaming 1 frame at a time) and
- *    detects shot boundaries via 3D HSV color histogram Bhattacharyya distance + flash-frame rejection.
+ *  - [generateContactSheet] / [generateTimelineStrip]: 4-route intelligent hardware frame extraction
+ *    (system `loadThumbnail` cache, lock-free hardware `MMR` keyframe seek, single-pass hardware
+ *    sequential decode with [TargetTimestampsDropGlEffect], and FIFO-locked hardware `FrameExtractor`).
+ *  - [detectSceneCuts] / [scanVideo] / [analyzeVideoUnified]: single-pass hardware GPU pipelines
+ *    with official `FrameDropEffect` / [TargetTimestampsDropGlEffect] before `ByteBufferGlEffect`.
  */
 @OptIn(UnstableApi::class)
 object MediaAnalyzerEngine {
 
     private const val ANALYZE_TIMEOUT_SEC = 180L
-    private const val FRAME_TIMEOUT_SEC = 15L
+    private const val FRAME_TIMEOUT_SEC = 12L
     private const val MAX_BATCH_TILES = 64
+    private const val SINGLE_PASS_MAX_SPAN_MS = 90_000L
+    private const val DEFAULT_MAX_RETURNED_SHOTS = 60
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "avif")
     private const val COPY_BUFFER_BYTES = 64 * 1024
-
-    private val analyzerThread: HandlerThread by lazy {
-        HandlerThread("pi-media3-analyzer").apply { start() }
-    }
-
-    private val analyzerHandler: Handler by lazy {
-        Handler(analyzerThread.looper)
-    }
 
     private data class VideoTrackProbe(
         val hasVideo: Boolean,
         val durationMs: Long,
         val width: Int,
         val height: Int,
+        val isHdr: Boolean = false,
+        val mimeType: String? = null,
     )
+
+    internal data class KeyframeCoverage(
+        val uniqueSyncCount: Int,
+        val totalRequested: Int,
+        val sparseGop: Boolean,
+    )
+
+    /** Pure-JVM helper determining whether keyframe-only seeks collapse too many requested buckets. */
+    internal fun isSparseGop(uniqueSyncCount: Int, totalRequested: Int): Boolean {
+        if (totalRequested < 2) return false
+        val minDistinct = max(2, (totalRequested * 3 + 3) / 4)
+        return uniqueSyncCount < minDistinct
+    }
 
     // --------------------------------------------------- Audio Analysis ----
 
     /**
      * Analyzes a single audio or video file's audio track via official Media3
-     * `ExperimentalAnalyzerModeFactory` + [AudioMetricsAnalyzerProcessor].
+     * `ExperimentalAnalyzerModeFactory` + `sinkOnly` [AudioMetricsAnalyzerProcessor],
+     * with file-fingerprint LRU caching and in-flight coalescing.
      */
     fun analyzeAudio(
         context: Context,
@@ -120,37 +139,62 @@ object MediaAnalyzerEngine {
         val appContext = context.applicationContext
         validateClipRange(startMs, endMs)
         val uri = MediaPathResolver.resolveInputUri(appContext, source)
-        val itemBuilder = MediaItem.Builder().setUri(uri)
-        if (startMs >= 0L || endMs > 0L) {
-            val clip = MediaItem.ClippingConfiguration.Builder()
-            if (startMs >= 0L) clip.setStartPositionMs(startMs)
-            if (endMs > 0L) clip.setEndPositionMs(endMs)
-            itemBuilder.setClippingConfiguration(clip.build())
+
+        val fingerprint = MediaExecutionScheduler.computeSourceFingerprint(appContext, uri)
+        val cacheKey = if (fingerprint != null && cancelSignal == null && onCancelAction == null) {
+            "aud|$fingerprint|$startMs|$endMs|$silenceThresholdDb|$minSilenceMs|$paddingMs|$waveformBuckets|$computeBeats|$speechDetectionMode"
+        } else {
+            null
         }
-        val edited = EditedMediaItem.Builder(itemBuilder.build())
-            .setRemoveVideo(true)
-            .build()
-        val seq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
-            .addItem(edited)
-            .build()
-        return analyzeAudioSequences(
-            context = appContext,
-            sequences = listOf(seq),
-            extraAudioProcessors = emptyList(),
-            silenceThresholdDb = silenceThresholdDb,
-            minSilenceMs = minSilenceMs,
-            paddingMs = paddingMs,
-            waveformBuckets = waveformBuckets,
-            computeBeats = computeBeats,
-            speechDetectionMode = speechDetectionMode,
-            cancelSignal = cancelSignal,
-            onCancelAction = onCancelAction,
-        )
+        if (cacheKey != null) {
+            MediaExecutionScheduler.getCachedAudioReport(cacheKey)?.let { return it }
+        }
+
+        fun runFresh(): AudioAnalysisReport {
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (startMs >= 0L || endMs > 0L) {
+                val clip = MediaItem.ClippingConfiguration.Builder()
+                if (startMs >= 0L) clip.setStartPositionMs(startMs)
+                if (endMs > 0L) clip.setEndPositionMs(endMs)
+                itemBuilder.setClippingConfiguration(clip.build())
+            }
+            val edited = EditedMediaItem.Builder(itemBuilder.build())
+                .setRemoveVideo(true)
+                .build()
+            val seq = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+                .addItem(edited)
+                .build()
+            val report = analyzeAudioSequences(
+                context = appContext,
+                sequences = listOf(seq),
+                extraAudioProcessors = emptyList(),
+                silenceThresholdDb = silenceThresholdDb,
+                minSilenceMs = minSilenceMs,
+                paddingMs = paddingMs,
+                waveformBuckets = waveformBuckets,
+                computeBeats = computeBeats,
+                speechDetectionMode = speechDetectionMode,
+                cancelSignal = cancelSignal,
+                onCancelAction = onCancelAction,
+            )
+            if (cacheKey != null) {
+                MediaExecutionScheduler.putCachedAudioReport(cacheKey, report)
+            }
+            return report
+        }
+
+        return if (cacheKey != null) {
+            MediaExecutionScheduler.coalesce(cacheKey) {
+                MediaExecutionScheduler.getCachedAudioReport(cacheKey) ?: runFresh()
+            }
+        } else {
+            runFresh()
+        }
     }
 
     /**
-     * Batch audio analysis over multiple sources with per-item error isolation so a single
-     * silent or video-only file never aborts the whole batch.
+     * Batch audio analysis over multiple sources (up to 2-way parallel across dual analyzer loopers)
+     * with per-item error isolation so a single silent or video-only file never aborts the batch.
      */
     fun analyzeAudioBatch(
         context: Context,
@@ -173,54 +217,71 @@ object MediaAnalyzerEngine {
         maxTimelinePoints: Int? = null,
     ): JSONObject {
         val appContext = context.applicationContext
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val futures = ArrayList<Future<Pair<Boolean, JSONObject>>>(sources.size)
+        for (src in sources) {
+            futures.add(
+                MediaExecutionScheduler.submitLight(
+                    Callable {
+                        MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                            try {
+                                val report = analyzeAudio(
+                                    context = appContext,
+                                    source = src,
+                                    startMs = startMs,
+                                    endMs = endMs,
+                                    silenceThresholdDb = silenceThresholdDb,
+                                    minSilenceMs = minSilenceMs,
+                                    paddingMs = paddingMs,
+                                    waveformBuckets = waveformBuckets,
+                                    computeBeats = computeBeats,
+                                    speechDetectionMode = speechDetectionMode,
+                                )
+                                val itemJson = report.toJson(
+                                    summary = summary,
+                                    maxBeats = maxBeats,
+                                    maxOnsets = maxOnsets,
+                                    includeBeats = includeBeats,
+                                    includeOnsets = includeOnsets,
+                                    includeWaveform = includeWaveform,
+                                    includeTimeline = includeTimeline,
+                                    maxTimelinePoints = maxTimelinePoints,
+                                ).put("ok", true).put("source", src)
+                                if (startMs >= 0L) {
+                                    itemJson.put("startMs", startMs)
+                                    itemJson.put("windowOffsetMs", startMs)
+                                }
+                                if (endMs > 0L) itemJson.put("endMs", endMs)
+                                true to itemJson
+                            } catch (err: Exception) {
+                                val msg = if (err is DeviceActionException) err.denial.toMessage() else (err.message ?: err::class.java.simpleName)
+                                false to JSONObject()
+                                    .put("ok", false)
+                                    .put("source", src)
+                                    .put("error", msg)
+                            }
+                        }
+                    },
+                ),
+            )
+        }
         val itemsArr = JSONArray()
         var succeeded = 0
         var failed = 0
-        for (src in sources) {
-            try {
-                val report = analyzeAudio(
-                    context = appContext,
-                    source = src,
-                    startMs = startMs,
-                    endMs = endMs,
-                    silenceThresholdDb = silenceThresholdDb,
-                    minSilenceMs = minSilenceMs,
-                    paddingMs = paddingMs,
-                    waveformBuckets = waveformBuckets,
-                    computeBeats = computeBeats,
-                    speechDetectionMode = speechDetectionMode,
-                )
-                val itemJson = report.toJson(
-                    summary = summary,
-                    maxBeats = maxBeats,
-                    maxOnsets = maxOnsets,
-                    includeBeats = includeBeats,
-                    includeOnsets = includeOnsets,
-                    includeWaveform = includeWaveform,
-                    includeTimeline = includeTimeline,
-                    maxTimelinePoints = maxTimelinePoints,
-                ).put("ok", true).put("source", src)
-                if (startMs >= 0L) {
-                    itemJson.put("startMs", startMs)
-                    itemJson.put("windowOffsetMs", startMs)
-                }
-                if (endMs > 0L) itemJson.put("endMs", endMs)
-                itemsArr.put(itemJson)
-                succeeded++
-            } catch (err: Exception) {
-                val msg = if (err is DeviceActionException) err.denial.toMessage() else (err.message ?: err::class.java.simpleName)
-                itemsArr.put(
-                    JSONObject()
-                        .put("ok", false)
-                        .put("source", src)
-                        .put("error", msg),
-                )
-                failed++
+        for (i in sources.indices) {
+            val (ok, obj) = try {
+                futures[i].get(ANALYZE_TIMEOUT_SEC + 10L, TimeUnit.SECONDS)
+            } catch (err: Throwable) {
+                runCatching { futures[i].cancel(true) }
+                false to JSONObject().put("ok", false).put("source", sources[i]).put("error", err.message ?: err::class.java.simpleName)
             }
+            itemsArr.put(obj)
+            if (ok) succeeded++ else failed++
         }
         return JSONObject()
             .put("mode", "batch")
             .put("total", sources.size)
+            .put("count", sources.size)
             .put("succeeded", succeeded)
             .put("failed", failed)
             .put("items", itemsArr)
@@ -252,6 +313,7 @@ object MediaAnalyzerEngine {
             waveformBuckets = waveformBuckets,
             computeBeats = computeBeats,
             speechDetectionMode = speechDetectionMode,
+            sinkOnly = true,
         )
         val allProcessors = ArrayList<androidx.media3.common.audio.AudioProcessor>(extraAudioProcessors.size + 1).apply {
             addAll(extraAudioProcessors)
@@ -265,6 +327,7 @@ object MediaAnalyzerEngine {
             appContext = appContext,
             composition = comp,
             label = "音频分析",
+            videoPass = false,
             cancelSignal = cancelSignal,
             onCancelAction = onCancelAction,
         )
@@ -297,6 +360,7 @@ object MediaAnalyzerEngine {
                 appContext = appContext,
                 composition = comp,
                 label = "WAV 导出",
+                videoPass = false,
                 job = job,
                 onCancelAction = onCancelAction,
             )
@@ -321,153 +385,165 @@ object MediaAnalyzerEngine {
         appContext: Context,
         composition: Composition,
         label: String,
+        videoPass: Boolean = true,
         job: MediaJobManager.JobHandle? = null,
         cancelSignal: AtomicBoolean? = null,
         onCancelAction: (((() -> Unit)?) -> Unit)? = null,
     ) {
-        val latch = CountDownLatch(1)
-        val failureRef = AtomicReference<Throwable?>(null)
-        val activeRef = AtomicReference<Transformer?>(null)
-        val pollRef = AtomicReference<Runnable?>(null)
-        val dummyFile = File(appContext.cacheDir, "pi-analyzer-${UUID.randomUUID()}.tmp")
+        fun executeOnLooper(slot: MediaExecutionScheduler.AnalyzerLooperSlot) {
+            val analyzerThread = slot.thread
+            val analyzerHandler = slot.handler
+            val latch = CountDownLatch(1)
+            val failureRef = AtomicReference<Throwable?>(null)
+            val activeRef = AtomicReference<Transformer?>(null)
+            val pollRef = AtomicReference<Runnable?>(null)
+            val dummyFile = File(appContext.cacheDir, "pi-analyzer-${UUID.randomUUID()}.tmp")
 
-        fun isCancelledNow(): Boolean = (job?.isCancelled == true) || (cancelSignal?.get() == true)
+            fun isCancelledNow(): Boolean = (job?.isCancelled == true) || (cancelSignal?.get() == true)
 
-        fun cancelOnAnalyzerThread(waitMs: Long = 0L) {
-            val done = if (waitMs > 0L && Thread.currentThread() !== analyzerThread) CountDownLatch(1) else null
-            val action = Runnable {
-                try {
-                    pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
-                    activeRef.getAndSet(null)?.let { runCatching { it.cancel() } }
-                    latch.countDown()
-                } finally {
-                    done?.countDown()
+            fun cancelOnAnalyzerThread(waitMs: Long = 0L) {
+                val done = if (waitMs > 0L && Thread.currentThread() !== analyzerThread) CountDownLatch(1) else null
+                val action = Runnable {
+                    try {
+                        pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
+                        activeRef.getAndSet(null)?.let { runCatching { it.cancel() } }
+                        latch.countDown()
+                    } finally {
+                        done?.countDown()
+                    }
+                }
+                if (Thread.currentThread() === analyzerThread) {
+                    action.run()
+                } else {
+                    analyzerHandler.post(action)
+                    if (done != null) {
+                        runCatching { done.await(waitMs, TimeUnit.MILLISECONDS) }
+                    }
                 }
             }
-            if (Thread.currentThread() === analyzerThread) {
-                action.run()
-            } else {
-                analyzerHandler.post(action)
-                if (done != null) {
-                    runCatching { done.await(waitMs, TimeUnit.MILLISECONDS) }
-                }
-            }
-        }
 
-        val cancelNow: () -> Unit = { cancelOnAnalyzerThread(waitMs = 0L) }
+            val cancelNow: () -> Unit = { cancelOnAnalyzerThread(waitMs = 0L) }
 
-        if (onCancelAction != null) {
-            onCancelAction(cancelNow)
-        } else if (job != null) {
-            job.addCancelHook(cancelNow)
-        }
-
-        try {
-            if (isCancelledNow()) {
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已取消。"))
+            if (onCancelAction != null) {
+                onCancelAction(cancelNow)
+            } else if (job != null) {
+                job.addCancelHook(cancelNow)
             }
 
-            analyzerHandler.post {
+            try {
                 if (isCancelledNow()) {
-                    latch.countDown()
-                    return@post
+                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已取消。"))
                 }
-                try {
-                    val decoderFactory = DefaultDecoderFactory.Builder(appContext)
-                        .setEnableDecoderFallback(true)
-                        .setShouldConfigureOperatingRate(true)
-                        .build()
-                    val assetLoaderFactory = DefaultAssetLoaderFactory(
-                        appContext,
-                        decoderFactory,
-                        Clock.DEFAULT,
-                        /* logSessionId= */ null,
-                    )
-                    val base = Transformer.Builder(appContext)
-                        .setAssetLoaderFactory(assetLoaderFactory)
-                        .setLooper(analyzerThread.looper)
-                        .build()
-                    val analyzer = ExperimentalAnalyzerModeFactory.buildAnalyzer(appContext, base)
-                        .buildUpon()
-                        .addListener(
-                            object : Transformer.Listener {
-                                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                                    pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
-                                    activeRef.set(null)
-                                    latch.countDown()
-                                }
 
-                                override fun onError(
-                                    composition: Composition,
-                                    exportResult: ExportResult,
-                                    exportException: ExportException,
-                                ) {
-                                    pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
-                                    activeRef.set(null)
-                                    failureRef.set(exportException)
-                                    latch.countDown()
-                                }
-                            },
-                        )
-                        .build()
-                    activeRef.set(analyzer)
+                analyzerHandler.post {
                     if (isCancelledNow()) {
-                        activeRef.set(null)
                         latch.countDown()
                         return@post
                     }
-                    analyzer.start(composition, dummyFile.absolutePath)
+                    try {
+                        val decoderFactory = DefaultDecoderFactory.Builder(appContext)
+                            .setEnableDecoderFallback(true)
+                            .setShouldConfigureOperatingRate(true)
+                            .build()
+                        val assetLoaderFactory = DefaultAssetLoaderFactory(
+                            appContext,
+                            decoderFactory,
+                            Clock.DEFAULT,
+                            /* logSessionId= */ null,
+                        )
+                        val base = Transformer.Builder(appContext)
+                            .setAssetLoaderFactory(assetLoaderFactory)
+                            .setLooper(slot.looper)
+                            .build()
+                        val analyzer = ExperimentalAnalyzerModeFactory.buildAnalyzer(appContext, base)
+                            .buildUpon()
+                            .addListener(
+                                object : Transformer.Listener {
+                                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                        pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
+                                        activeRef.set(null)
+                                        latch.countDown()
+                                    }
 
-                    if (job != null) {
-                        val holder = ProgressHolder()
-                        val poll = object : Runnable {
-                            override fun run() {
-                                val t = activeRef.get() ?: return
-                                if (isCancelledNow() || latch.count == 0L) return
-                                val st = runCatching { t.getProgress(holder) }
-                                    .getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
-                                if (st == Transformer.PROGRESS_STATE_AVAILABLE) {
-                                    job.updateProgress(holder.progress.coerceIn(1, 98), "encoding")
-                                }
-                                analyzerHandler.postDelayed(this, 300L)
-                            }
+                                    override fun onError(
+                                        composition: Composition,
+                                        exportResult: ExportResult,
+                                        exportException: ExportException,
+                                    ) {
+                                        pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
+                                        activeRef.set(null)
+                                        failureRef.set(exportException)
+                                        latch.countDown()
+                                    }
+                                },
+                            )
+                            .build()
+                        activeRef.set(analyzer)
+                        if (isCancelledNow()) {
+                            activeRef.set(null)
+                            latch.countDown()
+                            return@post
                         }
-                        pollRef.set(poll)
-                        analyzerHandler.postDelayed(poll, 300L)
-                    }
-                } catch (err: Throwable) {
-                    pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
-                    activeRef.set(null)
-                    failureRef.set(err)
-                    latch.countDown()
-                }
-            }
+                        analyzer.start(composition, dummyFile.absolutePath)
 
-            val completed = try {
-                latch.await(ANALYZE_TIMEOUT_SEC, TimeUnit.SECONDS)
-            } catch (ie: InterruptedException) {
-                cancelOnAnalyzerThread(waitMs = 3_000L)
-                Thread.currentThread().interrupt()
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已中断。"))
+                        if (job != null) {
+                            val holder = ProgressHolder()
+                            val poll = object : Runnable {
+                                override fun run() {
+                                    val t = activeRef.get() ?: return
+                                    if (isCancelledNow() || latch.count == 0L) return
+                                    val st = runCatching { t.getProgress(holder) }
+                                        .getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
+                                    if (st == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                        job.updateProgress(holder.progress.coerceIn(1, 98), "encoding")
+                                    }
+                                    analyzerHandler.postDelayed(this, 300L)
+                                }
+                            }
+                            pollRef.set(poll)
+                            analyzerHandler.postDelayed(poll, 300L)
+                        }
+                    } catch (err: Throwable) {
+                        pollRef.getAndSet(null)?.let { analyzerHandler.removeCallbacks(it) }
+                        activeRef.set(null)
+                        failureRef.set(err)
+                        latch.countDown()
+                    }
+                }
+
+                val completed = try {
+                    latch.await(ANALYZE_TIMEOUT_SEC, TimeUnit.SECONDS)
+                } catch (ie: InterruptedException) {
+                    cancelOnAnalyzerThread(waitMs = 3_000L)
+                    Thread.currentThread().interrupt()
+                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已中断。"))
+                }
+                if (!completed) {
+                    cancelOnAnalyzerThread(waitMs = 3_000L)
+                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 超时（>${ANALYZE_TIMEOUT_SEC}s）。"))
+                }
+                if (isCancelledNow()) {
+                    cancelOnAnalyzerThread(waitMs = 3_000L)
+                    throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已取消。"))
+                }
+                failureRef.get()?.let { err ->
+                    throw DeviceActionException(
+                        DeviceDenial(DeviceDenial.ERROR, "$label 失败：${err.message ?: err::class.java.simpleName}"),
+                    )
+                }
+            } finally {
+                onCancelAction?.invoke(null)
+                pollRef.getAndSet(null)?.let { r -> analyzerHandler.post { analyzerHandler.removeCallbacks(r) } }
+                runCatching { if (dummyFile.exists()) dummyFile.delete() }
             }
-            if (!completed) {
-                cancelOnAnalyzerThread(waitMs = 3_000L)
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 超时（>${ANALYZE_TIMEOUT_SEC}s）。"))
+        }
+
+        if (videoPass) {
+            MediaExecutionScheduler.withVideoDecodeSlot(appContext) {
+                MediaExecutionScheduler.withAnalyzerLooper { slot -> executeOnLooper(slot) }
             }
-            if (isCancelledNow()) {
-                // Ensure analyzer.cancel() has completed on analyzerThread before caller cleans up files.
-                cancelOnAnalyzerThread(waitMs = 3_000L)
-                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "$label 已取消。"))
-            }
-            failureRef.get()?.let { err ->
-                throw DeviceActionException(
-                    DeviceDenial(DeviceDenial.ERROR, "$label 失败：${err.message ?: err::class.java.simpleName}"),
-                )
-            }
-        } finally {
-            onCancelAction?.invoke(null)
-            pollRef.getAndSet(null)?.let { r -> analyzerHandler.post { analyzerHandler.removeCallbacks(r) } }
-            runCatching { if (dummyFile.exists()) dummyFile.delete() }
+        } else {
+            MediaExecutionScheduler.withAnalyzerLooper { slot -> executeOnLooper(slot) }
         }
     }
 
@@ -488,7 +564,7 @@ object MediaAnalyzerEngine {
         endMs: Long = -1L,
         timestampsMs: List<Long> = emptyList(),
         showTimestamps: Boolean = true,
-        exact: Boolean = true,
+        exact: Boolean = false,
         format: String = "jpg",
         quality: Int = 86,
         outputPath: String? = null,
@@ -582,16 +658,15 @@ object MediaAnalyzerEngine {
 
         val tilesJson = JSONArray()
         try {
-            val decodedActualTimes = ArrayList<Long>(clampedTimes.size)
-            var decodedCount = forEachDecodedFrame(
+            val decodedCount = forEachDecodedFrame(
                 appContext = appContext,
                 uri = uri,
                 timestampsMs = clampedTimes,
                 dstW = safeTileW,
                 dstH = safeTileH,
                 exact = exact,
+                probe = probe,
             ) { idx, actualMs, bmp ->
-                decodedActualTimes.add(actualMs)
                 val col = idx % safeCols
                 val row = idx / safeCols
                 val left = gapPx + col * (safeTileW + gapPx)
@@ -620,50 +695,6 @@ object MediaAnalyzerEngine {
                         .put("col", col)
                         .put("row", row),
                 )
-            }
-
-            // If caller asked for exact=false on a long-GOP video (e.g. 1 keyframe at t=0),
-            // every tile collapses to the exact same sync frame. Auto-retry with exact=true!
-            if (!exact && decodedActualTimes.size >= 2 && decodedActualTimes.distinct().size <= 1 && clampedTimes.distinct().size >= 2) {
-                canvas.drawColor(Color.rgb(16, 17, 20))
-                while (tilesJson.length() > 0) tilesJson.remove(tilesJson.length() - 1)
-                decodedCount = forEachDecodedFrame(
-                    appContext = appContext,
-                    uri = uri,
-                    timestampsMs = clampedTimes,
-                    dstW = safeTileW,
-                    dstH = safeTileH,
-                    exact = true,
-                ) { idx, actualMs, bmp ->
-                    val col = idx % safeCols
-                    val row = idx / safeCols
-                    val left = gapPx + col * (safeTileW + gapPx)
-                    val top = gapPx + row * (safeTileH + gapPx)
-                    val dstRect = RectF(left.toFloat(), top.toFloat(), (left + safeTileW).toFloat(), (top + safeTileH).toFloat())
-                    canvas.drawBitmap(bmp, null, dstRect, tilePaint)
-
-                    if (showTimestamps) {
-                        val labelText = formatShortClock(actualMs)
-                        val tw = badgeTextPaint.measureText(labelText)
-                        val fm = badgeTextPaint.fontMetrics
-                        val padX = 5f
-                        val padY = 2.5f
-                        val bx = left + 5f
-                        val by = top + 5f
-                        val bw = tw + padX * 2f
-                        val bh = (fm.descent - fm.ascent) + padY * 2f
-                        canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 4f, 4f, badgeBgPaint)
-                        canvas.drawText(labelText, bx + padX, by + padY - fm.ascent, badgeTextPaint)
-                    }
-                    tilesJson.put(
-                        JSONObject()
-                            .put("index", idx)
-                            .put("requestedMs", clampedTimes.getOrNull(idx) ?: actualMs)
-                            .put("timestampMs", actualMs)
-                            .put("col", col)
-                            .put("row", row),
-                    )
-                }
             }
             if (decodedCount <= 0) {
                 throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "未能从该视频中解码出任何有效画面帧。"))
@@ -700,13 +731,36 @@ object MediaAnalyzerEngine {
         }
     }
 
+    private data class DecodedBatchTile(
+        val tileIndex: Int,
+        val bitmap: Bitmap,
+        val badgeText: String?,
+    )
+
+    private data class BatchSourceResult(
+        val displayIndex: Int,
+        val label: String,
+        val rawSource: String,
+        val canonicalPath: String?,
+        val isImage: Boolean,
+        val durationMs: Long,
+        val mediaW: Int,
+        val mediaH: Int,
+        val firstTileIdx: Int,
+        val firstCol: Int,
+        val firstRow: Int,
+        val tiles: List<DecodedBatchTile>,
+        val sampledTimestamps: List<Long>,
+        val error: String?,
+    )
+
     /**
      * Builds a numbered hardware-accelerated contact sheet across multiple videos/images (`1..64`),
-     * optionally sampling `1..4` evenly spaced frames per video (strip layout when `framesPerSource > 1`).
+     * decoding tiles in bounded 4-way parallel waves on [MediaExecutionScheduler.lightPool].
      *
      * Fast path for `content://` + `framesPerSource == 1` reads Android's pre-cached hardware
      * `ContentResolver.loadThumbnail` + `MediaStore` metadata without spinning up a video decoder.
-     * Each decoded tile is recycled immediately after drawing so peak RAM stays O(1) tile + 1 sheet.
+     * Each decoded tile is recycled immediately after drawing so peak RAM stays <= 4 tiles + 1 sheet.
      */
     fun generateBatchContactSheet(
         context: Context,
@@ -724,6 +778,7 @@ object MediaAnalyzerEngine {
             throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "contact_sheet(sources) 至少需要 1 个有效路径或 URI。"))
         }
         val appContext = context.applicationContext
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
         val safeFps = framesPerSource.coerceIn(1, 4)
         val maxSources = (MAX_BATCH_TILES / safeFps).coerceAtLeast(1)
         val effectiveSources = cleaned.take(maxSources)
@@ -765,105 +820,204 @@ object MediaAnalyzerEngine {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
 
+        fun decodeOneSource(srcIdx: Int, rawSource: String): BatchSourceResult {
+            val displayIndex = srcIdx + 1
+            val label = String.format(Locale.US, "#%02d", displayIndex)
+            val firstTileIdx = srcIdx * safeFps
+            val firstCol = firstTileIdx % safeCols
+            val firstRow = firstTileIdx / safeCols
+
+            val resolved = runCatching { MediaPathResolver.resolveInputUri(appContext, rawSource) }
+            if (resolved.isFailure) {
+                return BatchSourceResult(
+                    displayIndex = displayIndex,
+                    label = label,
+                    rawSource = rawSource,
+                    canonicalPath = null,
+                    isImage = false,
+                    durationMs = 0L,
+                    mediaW = 0,
+                    mediaH = 0,
+                    firstTileIdx = firstTileIdx,
+                    firstCol = firstCol,
+                    firstRow = firstRow,
+                    tiles = emptyList(),
+                    sampledTimestamps = emptyList(),
+                    error = resolved.exceptionOrNull()?.message ?: "无法解析媒体路径",
+                )
+            }
+
+            val uri = resolved.getOrThrow()
+            val filePath = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
+            val canonicalPath = if (filePath != null) {
+                MediaPathResolver.toGuestPath(appContext, File(filePath))
+            } else {
+                uri.toString()
+            }
+            val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
+            val isImage = isLikelyImageSource(rawSource, mime)
+
+            var durationMs = 0L
+            var mediaW = 0
+            var mediaH = 0
+            val tiles = ArrayList<DecodedBatchTile>(safeFps)
+            val sampledTimestamps = ArrayList<Long>(safeFps)
+            var sourceError: String? = null
+
+            if (isImage) {
+                val bmp = runCatching { loadImageTileBitmap(appContext, rawSource, uri, safeTileSize) }.getOrNull()
+                if (bmp != null) {
+                    mediaW = bmp.width
+                    mediaH = bmp.height
+                    tiles.add(DecodedBatchTile(firstTileIdx, bmp, if (showTimestamps) label else null))
+                } else {
+                    sourceError = "无法解码图片缩略图"
+                }
+            } else {
+                if (safeFps == 1 && uri.scheme == "content") {
+                    val meta = queryContentVideoMeta(appContext, uri)
+                    durationMs = meta.durationMs
+                    mediaW = meta.width
+                    mediaH = meta.height
+                    val cachedThumb = loadSystemContentThumbnail(appContext, uri, safeTileSize)
+                    if (cachedThumb != null) {
+                        if (mediaW <= 0) mediaW = cachedThumb.width
+                        if (mediaH <= 0) mediaH = cachedThumb.height
+                        val badge = if (showTimestamps) formatBatchBadgeLabel(displayIndex, durationMs, isVideo = true) else null
+                        tiles.add(DecodedBatchTile(firstTileIdx, cachedThumb, badge))
+                    }
+                }
+
+                if (tiles.isEmpty()) {
+                    val mmr = MediaMetadataRetriever()
+                    try {
+                        mmr.setDataSource(appContext, uri)
+                        durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: durationMs
+                        val rawW = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                        val rawH = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                        val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                        if (rawW > 0 && rawH > 0) {
+                            mediaW = if (rot % 180 != 0) rawH else rawW
+                            mediaH = if (rot % 180 != 0) rawW else rawH
+                        }
+                        val targetTs = computeBatchSampleTimestamps(durationMs, safeFps)
+                        for ((frameOffset, tsMs) in targetTs.withIndex()) {
+                            val tileIdx = firstTileIdx + frameOffset
+                            var bmp = extractScaledMmrFrame(mmr, tsMs, safeTileSize)
+                            if (bmp == null && frameOffset == 0 && uri.scheme == "file" && !uri.path.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                bmp = uri.path?.let { path ->
+                                    runCatching {
+                                        ThumbnailUtils.createVideoThumbnail(File(path), Size(safeTileSize, safeTileSize), null)
+                                    }.getOrNull()
+                                }
+                            }
+                            if (bmp != null) {
+                                val badgeMs = if (safeFps > 1) tsMs else durationMs
+                                val badge = if (showTimestamps) formatBatchBadgeLabel(displayIndex, badgeMs, isVideo = true) else null
+                                tiles.add(DecodedBatchTile(tileIdx, bmp, badge))
+                                sampledTimestamps.add(tsMs)
+                            }
+                        }
+                        if (tiles.isEmpty()) {
+                            sourceError = "未能解码视频缩略帧"
+                        }
+                    } catch (err: Throwable) {
+                        sourceError = err.message ?: err::class.java.simpleName
+                    } finally {
+                        runCatching { mmr.release() }
+                    }
+                }
+            }
+
+            return BatchSourceResult(
+                displayIndex = displayIndex,
+                label = label,
+                rawSource = rawSource,
+                canonicalPath = canonicalPath,
+                isImage = isImage,
+                durationMs = durationMs,
+                mediaW = mediaW,
+                mediaH = mediaH,
+                firstTileIdx = firstTileIdx,
+                firstCol = firstCol,
+                firstRow = firstRow,
+                tiles = tiles,
+                sampledTimestamps = sampledTimestamps,
+                error = sourceError,
+            )
+        }
+
         val itemsJson = JSONArray()
         var decodedTiles = 0
         var failedSources = 0
+        val waveSize = 4
 
         try {
-            for ((srcIdx, rawSource) in effectiveSources.withIndex()) {
-                val displayIndex = srcIdx + 1
-                val label = String.format(Locale.US, "#%02d", displayIndex)
-                val firstTileIdx = srcIdx * safeFps
-                val firstCol = firstTileIdx % safeCols
-                val firstRow = firstTileIdx / safeCols
-
-                val resolved = runCatching { MediaPathResolver.resolveInputUri(appContext, rawSource) }
-                if (resolved.isFailure) {
-                    failedSources++
-                    drawBatchPlaceholderTile(
-                        canvas = canvas,
-                        tileIndex = firstTileIdx,
-                        safeCols = safeCols,
-                        tileSize = safeTileSize,
-                        gapPx = gapPx,
-                        bgPaint = errorBgPaint,
-                        badgeBgPaint = badgeBgPaint,
-                        badgeTextPaint = badgeTextPaint,
-                        badgeText = "$label ERR",
-                    )
-                    itemsJson.put(
-                        JSONObject()
-                            .put("index", displayIndex)
-                            .put("label", label)
-                            .put("source", rawSource)
-                            .put("col", firstCol)
-                            .put("row", firstRow)
-                            .put("error", resolved.exceptionOrNull()?.message ?: "无法解析媒体路径"),
-                    )
-                    continue
-                }
-
-                val uri = resolved.getOrThrow()
-                val filePath = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
-                val canonicalPath = if (filePath != null) {
-                    MediaPathResolver.toGuestPath(appContext, File(filePath))
+            var waveStart = 0
+            while (waveStart < effectiveSources.size) {
+                val waveEnd = min(effectiveSources.size, waveStart + waveSize)
+                val waveCount = waveEnd - waveStart
+                val waveResults: List<BatchSourceResult> = if (waveCount <= 1) {
+                    listOf(decodeOneSource(waveStart, effectiveSources[waveStart]))
                 } else {
-                    uri.toString()
-                }
-                val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
-                val isImage = isLikelyImageSource(rawSource, mime)
-
-                var durationMs = 0L
-                var mediaW = 0
-                var mediaH = 0
-                val sampledTimestamps = JSONArray()
-                var sourceDecoded = 0
-                var sourceError: String? = null
-
-                if (isImage) {
-                    val bmp = runCatching { loadImageTileBitmap(appContext, rawSource, uri, safeTileSize) }.getOrNull()
-                    if (bmp != null) {
-                        try {
-                            mediaW = bmp.width
-                            mediaH = bmp.height
-                            drawBatchBitmapTile(
-                                canvas = canvas,
-                                bmp = bmp,
-                                tileIndex = firstTileIdx,
-                                safeCols = safeCols,
-                                tileSize = safeTileSize,
-                                gapPx = gapPx,
-                                tileBgPaint = tileBgPaint,
-                                tilePaint = tilePaint,
-                                badgeBgPaint = badgeBgPaint,
-                                badgeTextPaint = badgeTextPaint,
-                                badgeText = if (showTimestamps) label else null,
-                            )
-                            sourceDecoded++
-                            decodedTiles++
-                        } finally {
-                            runCatching { if (!bmp.isRecycled) bmp.recycle() }
-                        }
-                    } else {
-                        sourceError = "无法解码图片缩略图"
+                    val futures = (waveStart until waveEnd).map { idx ->
+                        val rawSrc = effectiveSources[idx]
+                        MediaExecutionScheduler.submitLight(
+                            Callable {
+                                MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                                    decodeOneSource(idx, rawSrc)
+                                }
+                            },
+                        )
                     }
-                } else {
-                    // Video source
-                    if (safeFps == 1 && uri.scheme == "content") {
-                        val meta = queryContentVideoMeta(appContext, uri)
-                        durationMs = meta.durationMs
-                        mediaW = meta.width
-                        mediaH = meta.height
-                        val cachedThumb = loadSystemContentThumbnail(appContext, uri, safeTileSize)
-                        if (cachedThumb != null) {
+                    futures.mapIndexed { offset, fut ->
+                        val srcIdx = waveStart + offset
+                        try {
+                            fut.get(FRAME_TIMEOUT_SEC * 2L, TimeUnit.SECONDS)
+                        } catch (err: Throwable) {
+                            runCatching { fut.cancel(true) }
+                            val firstTileIdx = srcIdx * safeFps
+                            BatchSourceResult(
+                                displayIndex = srcIdx + 1,
+                                label = String.format(Locale.US, "#%02d", srcIdx + 1),
+                                rawSource = effectiveSources[srcIdx],
+                                canonicalPath = null,
+                                isImage = false,
+                                durationMs = 0L,
+                                mediaW = 0,
+                                mediaH = 0,
+                                firstTileIdx = firstTileIdx,
+                                firstCol = firstTileIdx % safeCols,
+                                firstRow = firstTileIdx / safeCols,
+                                tiles = emptyList(),
+                                sampledTimestamps = emptyList(),
+                                error = err.message ?: err::class.java.simpleName,
+                            )
+                        }
+                    }
+                }
+
+                for (res in waveResults) {
+                    if (res.tiles.isEmpty()) {
+                        failedSources++
+                        drawBatchPlaceholderTile(
+                            canvas = canvas,
+                            tileIndex = res.firstTileIdx,
+                            safeCols = safeCols,
+                            tileSize = safeTileSize,
+                            gapPx = gapPx,
+                            bgPaint = errorBgPaint,
+                            badgeBgPaint = badgeBgPaint,
+                            badgeTextPaint = badgeTextPaint,
+                            badgeText = "${res.label} ERR",
+                        )
+                    } else {
+                        for (tile in res.tiles) {
                             try {
-                                if (mediaW <= 0) mediaW = cachedThumb.width
-                                if (mediaH <= 0) mediaH = cachedThumb.height
-                                val badge = if (showTimestamps) formatBatchBadgeLabel(displayIndex, durationMs, isVideo = true) else null
                                 drawBatchBitmapTile(
                                     canvas = canvas,
-                                    bmp = cachedThumb,
-                                    tileIndex = firstTileIdx,
+                                    bmp = tile.bitmap,
+                                    tileIndex = tile.tileIndex,
                                     safeCols = safeCols,
                                     tileSize = safeTileSize,
                                     gapPx = gapPx,
@@ -871,108 +1025,33 @@ object MediaAnalyzerEngine {
                                     tilePaint = tilePaint,
                                     badgeBgPaint = badgeBgPaint,
                                     badgeTextPaint = badgeTextPaint,
-                                    badgeText = badge,
+                                    badgeText = tile.badgeText,
                                 )
-                                sourceDecoded++
                                 decodedTiles++
                             } finally {
-                                runCatching { if (!cachedThumb.isRecycled) cachedThumb.recycle() }
+                                runCatching { if (!tile.bitmap.isRecycled) tile.bitmap.recycle() }
                             }
                         }
                     }
 
-                    if (sourceDecoded == 0) {
-                        // Hardware MediaMetadataRetriever single-open path (handles local files,
-                        // multi-frame strips, and content:// fallback cleanly).
-                        val mmr = MediaMetadataRetriever()
-                        try {
-                            mmr.setDataSource(appContext, uri)
-                            durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: durationMs
-                            val rawW = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                            val rawH = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                            val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                            if (rawW > 0 && rawH > 0) {
-                                mediaW = if (rot % 180 != 0) rawH else rawW
-                                mediaH = if (rot % 180 != 0) rawW else rawH
-                            }
-                            val targetTs = computeBatchSampleTimestamps(durationMs, safeFps)
-                            for ((frameOffset, tsMs) in targetTs.withIndex()) {
-                                val tileIdx = firstTileIdx + frameOffset
-                                var bmp = extractScaledMmrFrame(mmr, tsMs, safeTileSize)
-                                if (bmp == null && frameOffset == 0 && uri.scheme == "file" && !uri.path.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    bmp = uri.path?.let { path ->
-                                        runCatching {
-                                            ThumbnailUtils.createVideoThumbnail(File(path), Size(safeTileSize, safeTileSize), null)
-                                        }.getOrNull()
-                                    }
-                                }
-                                if (bmp != null) {
-                                    try {
-                                        val badgeMs = if (safeFps > 1) tsMs else durationMs
-                                        val badge = if (showTimestamps) formatBatchBadgeLabel(displayIndex, badgeMs, isVideo = true) else null
-                                        drawBatchBitmapTile(
-                                            canvas = canvas,
-                                            bmp = bmp,
-                                            tileIndex = tileIdx,
-                                            safeCols = safeCols,
-                                            tileSize = safeTileSize,
-                                            gapPx = gapPx,
-                                            tileBgPaint = tileBgPaint,
-                                            tilePaint = tilePaint,
-                                            badgeBgPaint = badgeBgPaint,
-                                            badgeTextPaint = badgeTextPaint,
-                                            badgeText = badge,
-                                        )
-                                        sampledTimestamps.put(tsMs)
-                                        sourceDecoded++
-                                        decodedTiles++
-                                    } finally {
-                                        runCatching { if (!bmp.isRecycled) bmp.recycle() }
-                                    }
-                                }
-                            }
-                            if (sourceDecoded == 0) {
-                                sourceError = "未能解码视频缩略帧"
-                            }
-                        } catch (err: Throwable) {
-                            sourceError = err.message ?: err::class.java.simpleName
-                        } finally {
-                            runCatching { mmr.release() }
-                        }
-                    }
-                }
-
-                if (sourceDecoded == 0) {
-                    failedSources++
-                    drawBatchPlaceholderTile(
-                        canvas = canvas,
-                        tileIndex = firstTileIdx,
-                        safeCols = safeCols,
-                        tileSize = safeTileSize,
-                        gapPx = gapPx,
-                        bgPaint = errorBgPaint,
-                        badgeBgPaint = badgeBgPaint,
-                        badgeTextPaint = badgeTextPaint,
-                        badgeText = "$label ERR",
+                    itemsJson.put(
+                        JSONObject().apply {
+                            put("index", res.displayIndex)
+                            put("label", res.label)
+                            put("source", res.rawSource)
+                            if (res.canonicalPath != null) put("path", res.canonicalPath)
+                            put("kind", if (res.isImage) "image" else "video")
+                            if (res.durationMs > 0L) put("durationMs", res.durationMs)
+                            if (res.mediaW > 0) put("width", res.mediaW)
+                            if (res.mediaH > 0) put("height", res.mediaH)
+                            put("col", res.firstCol)
+                            put("row", res.firstRow)
+                            if (res.sampledTimestamps.isNotEmpty()) put("timestampsMs", JSONArray(res.sampledTimestamps))
+                            if (res.error != null) put("error", res.error)
+                        },
                     )
                 }
-
-                itemsJson.put(
-                    JSONObject().apply {
-                        put("index", displayIndex)
-                        put("label", label)
-                        put("source", rawSource)
-                        put("path", canonicalPath)
-                        put("kind", if (isImage) "image" else "video")
-                        if (durationMs > 0L) put("durationMs", durationMs)
-                        if (mediaW > 0) put("width", mediaW)
-                        if (mediaH > 0) put("height", mediaH)
-                        put("col", firstCol)
-                        put("row", firstRow)
-                        if (sampledTimestamps.length() > 0) put("timestampsMs", sampledTimestamps)
-                        if (sourceError != null) put("error", sourceError)
-                    },
-                )
+                waveStart = waveEnd
             }
 
             if (decodedTiles <= 0) {
@@ -1196,10 +1275,13 @@ object MediaAnalyzerEngine {
     // ------------------------------------------------- Scene Cut Detection ----
 
     /**
-     * Detects automatic shot boundaries using official Media3 `FrameExtractor` low-res GPU decoding +
-     * 3D HSV color histogram Bhattacharyya distance + flash-frame rejection.
-     * Streams 1 low-res frame at a time and immediately recycles each Bitmap.
-     * Optionally generates a representative contact sheet with one midpoint thumbnail per detected shot.
+     * Detects automatic shot boundaries using single-pass hardware Media3
+     * `ExperimentalAnalyzerModeFactory` + official `FrameDropEffect` + `ByteBufferGlEffect`
+     * + 3D HSV color histogram Bhattacharyya distance + flash-frame rejection.
+     *
+     * When [generateSheet] is true, compact JPEG thumbnails (~4-6 KB each) are captured during
+     * the SAME single hardware decode pass and stitched directly into the midpoint contact sheet
+     * with ZERO second-pass decoding.
      */
     fun detectSceneCuts(
         context: Context,
@@ -1216,248 +1298,501 @@ object MediaAnalyzerEngine {
         format: String = "jpg",
         quality: Int = 86,
         outputPath: String? = null,
+        maxReturnedShots: Int = DEFAULT_MAX_RETURNED_SHOTS,
     ): JSONObject {
         val appContext = context.applicationContext
         val uri = MediaPathResolver.resolveInputUri(appContext, source)
-        val probe = probeVideoTrack(appContext, uri)
-        if (!probe.hasVideo || probe.durationMs <= 0L) {
-            throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "无法获取有效视频轨或时长，无法执行分镜切点检测。"))
-        }
-        val durationMs = probe.durationMs
-        val srcW = probe.width
-        val srcH = probe.height
 
-        val cap = maxSamples.coerceIn(12, 360)
-        val stepMs = if (sampleIntervalMs > 0L) {
-            sampleIntervalMs.coerceIn(100L, 10_000L)
+        val fingerprint = MediaExecutionScheduler.computeSourceFingerprint(appContext, uri)
+        val cacheKey = if (fingerprint != null && !generateSheet) {
+            "cuts|$fingerprint|$sampleIntervalMs|$threshold|$minShotDurationMs|$maxSamples|$exact|$maxReturnedShots"
         } else {
-            // Auto-choose ~333ms..2000ms step so we inspect the whole video smoothly within `cap` frames
-            max(333L, durationMs / cap)
+            null
+        }
+        if (cacheKey != null) {
+            MediaExecutionScheduler.getCachedSceneCuts(cacheKey)?.let { cached ->
+                cached.put("source", source)
+                cached.put("cacheHit", true)
+                return cached
+            }
         }
 
-        val sampleTimes = ArrayList<Long>()
-        var t = 0L
-        while (t < durationMs && sampleTimes.size < cap) {
-            sampleTimes.add(t)
-            t += stepMs
-        }
-        val samplingTruncated = t < durationMs && sampleTimes.size >= cap
-        if (sampleTimes.isEmpty()) sampleTimes.add(0L)
+        fun runDetection(): JSONObject {
+            val probe = probeVideoTrack(appContext, uri)
+            if (!probe.hasVideo || probe.durationMs <= 0L) {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "无法获取有效视频轨或时长，无法执行分镜切点检测。"))
+            }
+            val durationMs = probe.durationMs
+            val srcW = probe.width
+            val srcH = probe.height
 
-        // Low-res 160px GPU decode is super fast & completely immune to pixel-level codec noise
-        val aspect = if (srcW > 0 && srcH > 0) srcW.toFloat() / srcH.toFloat() else 16f / 9f
-        val dstW = 160
-        val dstH = roundToEven((dstW / aspect).roundToInt().coerceIn(64, 160))
-
-        val timestamps = ArrayList<Long>(sampleTimes.size)
-        val histograms = ArrayList<DoubleArray>(sampleTimes.size)
-        val lumas = ArrayList<Double>(sampleTimes.size)
-        var pixelScratch = IntArray(dstW * dstH)
-
-        fun runSinglePassGpuAnalyzer(): Int {
-            timestamps.clear()
-            histograms.clear()
-            lumas.clear()
-            val stepUs = stepMs * 1000L
-            val processor = object : ByteBufferGlEffect.Processor<Unit> {
-                private var fullRect = GlRect(1, 1)
-                private var lastSampledUs = Long.MIN_VALUE
-
-                override fun configure(inputWidth: Int, inputHeight: Int): Media3Size {
-                    fullRect = GlRect(inputWidth, inputHeight)
-                    val inAspect = if (inputWidth > 0 && inputHeight > 0) inputWidth.toFloat() / inputHeight.toFloat() else aspect
-                    val outW = dstW
-                    val outH = roundToEven((outW / inAspect).roundToInt().coerceIn(64, 160))
-                    return Media3Size(outW, outH)
-                }
-
-                override fun getScaledRegion(presentationTimeUs: Long): GlRect = fullRect
-
-                override fun processImage(image: ByteBufferGlEffect.Image, presentationTimeUs: Long): ListenableFuture<Unit> {
-                    if (timestamps.size >= cap) return Futures.immediateFuture(Unit)
-                    if (lastSampledUs != Long.MIN_VALUE && (presentationTimeUs - lastSampledUs) < (stepUs - 2_000L)) {
-                        return Futures.immediateFuture(Unit)
-                    }
-                    lastSampledUs = presentationTimeUs
-                    val pxCount = image.width * image.height
-                    if (pxCount <= 0) return Futures.immediateFuture(Unit)
-                    val (hist, luma) = AudioDspMath.computeHsvHistogramRgba(image.pixelBuffer, pxCount)
-                    timestamps.add((presentationTimeUs / 1000L).coerceAtLeast(0L))
-                    histograms.add(hist)
-                    lumas.add(luma)
-                    return Futures.immediateFuture(Unit)
-                }
-
-                override fun finishProcessingAndBlend(outputFrame: GlTextureInfo, presentationTimeUs: Long, result: Unit) = Unit
-
-                override fun release() = Unit
+            val cap = maxSamples.coerceIn(12, 360)
+            val stepMs = if (sampleIntervalMs > 0L) {
+                sampleIntervalMs.coerceIn(100L, 10_000L)
+            } else {
+                // Auto-choose ~333ms..2000ms step so we inspect the whole video smoothly within `cap` frames
+                max(333L, durationMs / cap)
             }
 
-            val itemBuilder = MediaItem.Builder().setUri(uri)
-            if (samplingTruncated) {
-                val clipEndMs = min(durationMs, cap.toLong() * stepMs + stepMs)
-                if (clipEndMs in 100L until durationMs) {
-                    itemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setEndPositionMs(clipEndMs)
-                            .build(),
+            val sampleTimes = ArrayList<Long>()
+            var t = 0L
+            while (t < durationMs && sampleTimes.size < cap) {
+                sampleTimes.add(t)
+                t += stepMs
+            }
+            val samplingTruncated = t < durationMs && sampleTimes.size >= cap
+            if (sampleTimes.isEmpty()) sampleTimes.add(0L)
+
+            val aspect = if (srcW > 0 && srcH > 0) srcW.toFloat() / srcH.toFloat() else 16f / 9f
+            val histDstW = 160
+            val histDstH = roundToEven((histDstW / aspect).roundToInt().coerceIn(64, 160))
+            // When generating a shot contact sheet in the SAME single pass, decode directly at tileWidth (<=320px).
+            val passDstW = if (generateSheet) roundToEven(tileWidth.coerceIn(160, 320)) else histDstW
+            val passDstH = if (generateSheet) {
+                roundToEven((passDstW / aspect).roundToInt().coerceIn(80, 320))
+            } else {
+                histDstH
+            }
+
+            val timestamps = ArrayList<Long>(sampleTimes.size)
+            val histograms = ArrayList<DoubleArray>(sampleTimes.size)
+            val lumas = ArrayList<Double>(sampleTimes.size)
+            val capturedJpegs = if (generateSheet) ArrayList<ByteArray?>(sampleTimes.size) else null
+            var pixelScratch = IntArray(histDstW * histDstH)
+
+            fun runSinglePassGpuAnalyzer(): Int {
+                timestamps.clear()
+                histograms.clear()
+                lumas.clear()
+                capturedJpegs?.clear()
+                val stepUs = stepMs * 1000L
+                val processor = object : ByteBufferGlEffect.Processor<Unit> {
+                    private var fullRect = GlRect(1, 1)
+                    private var lastSampledUs = Long.MIN_VALUE
+
+                    override fun configure(inputWidth: Int, inputHeight: Int): Media3Size {
+                        fullRect = GlRect(inputWidth, inputHeight)
+                        val inAspect = if (inputWidth > 0 && inputHeight > 0) inputWidth.toFloat() / inputHeight.toFloat() else aspect
+                        val outW = passDstW
+                        val outH = roundToEven((outW / inAspect).roundToInt().coerceIn(64, if (generateSheet) 320 else 160))
+                        return Media3Size(outW, outH)
+                    }
+
+                    override fun getScaledRegion(presentationTimeUs: Long): GlRect = fullRect
+
+                    override fun processImage(image: ByteBufferGlEffect.Image, presentationTimeUs: Long): ListenableFuture<Unit> {
+                        if (timestamps.size >= cap) return Futures.immediateFuture(Unit)
+                        if (lastSampledUs != Long.MIN_VALUE && (presentationTimeUs - lastSampledUs) < (stepUs - 2_000L)) {
+                            return Futures.immediateFuture(Unit)
+                        }
+                        lastSampledUs = presentationTimeUs
+                        val pxCount = image.width * image.height
+                        if (pxCount <= 0) return Futures.immediateFuture(Unit)
+                        val (hist, luma) = AudioDspMath.computeHsvHistogramRgba(image.pixelBuffer, pxCount)
+                        timestamps.add((presentationTimeUs / 1000L).coerceAtLeast(0L))
+                        histograms.add(hist)
+                        lumas.add(luma)
+                        if (capturedJpegs != null) {
+                            val jpegBytes = runCatching {
+                                val bmp = image.copyToBitmap()
+                                try {
+                                    ByteArrayOutputStream(8192).use { bos ->
+                                        bmp.compress(Bitmap.CompressFormat.JPEG, 80, bos)
+                                        bos.toByteArray()
+                                    }
+                                } finally {
+                                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                                }
+                            }.getOrNull()
+                            capturedJpegs.add(jpegBytes)
+                        }
+                        return Futures.immediateFuture(Unit)
+                    }
+
+                    override fun finishProcessingAndBlend(outputFrame: GlTextureInfo, presentationTimeUs: Long, result: Unit) = Unit
+
+                    override fun release() = Unit
+                }
+
+                val itemBuilder = MediaItem.Builder().setUri(uri)
+                if (samplingTruncated) {
+                    val clipEndMs = min(durationMs, cap.toLong() * stepMs + stepMs)
+                    if (clipEndMs in 100L until durationMs) {
+                        itemBuilder.setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setEndPositionMs(clipEndMs)
+                                .build(),
+                        )
+                    }
+                }
+                // Prepend official Media3 FrameDropEffect BEFORE ByteBufferGlEffect so 95%+ of
+                // decoded GPU frames are dropped with zero FBO downscale or CPU readback!
+                val targetFps = (1000f / stepMs.coerceAtLeast(33L).toFloat()).coerceIn(0.25f, 30f)
+                val videoEffects: List<Effect> = listOf(
+                    FrameDropEffect.createDefaultFrameDropEffect(targetFps),
+                    ByteBufferGlEffect(processor),
+                )
+                val edited = EditedMediaItem.Builder(itemBuilder.build())
+                    .setRemoveAudio(true)
+                    .setEffects(Effects(emptyList(), videoEffects))
+                    .build()
+                val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
+                    .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                    .build()
+
+                runAnalyzerComposition(
+                    appContext = appContext,
+                    composition = comp,
+                    label = "分镜切点 GPU 扫描",
+                    videoPass = true,
+                )
+                return timestamps.size
+            }
+
+            fun runSamplingPass(timesToSample: List<Long>, useExact: Boolean): Int {
+                timestamps.clear()
+                histograms.clear()
+                lumas.clear()
+                capturedJpegs?.clear()
+                return forEachDecodedFrame(
+                    appContext = appContext,
+                    uri = uri,
+                    timestampsMs = timesToSample,
+                    dstW = passDstW,
+                    dstH = passDstH,
+                    exact = useExact,
+                    probe = probe,
+                ) { _, actualMs, bmp ->
+                    val need = bmp.width * bmp.height
+                    if (pixelScratch.size != need) pixelScratch = IntArray(need)
+                    bmp.getPixels(pixelScratch, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                    val (hist, luma) = AudioDspMath.computeHsvHistogram(pixelScratch)
+                    timestamps.add(actualMs)
+                    histograms.add(hist)
+                    lumas.add(luma)
+                    if (capturedJpegs != null) {
+                        val jpegBytes = runCatching {
+                            ByteArrayOutputStream(8192).use { bos ->
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 80, bos)
+                                bos.toByteArray()
+                            }
+                        }.getOrNull()
+                        capturedJpegs.add(jpegBytes)
+                    }
+                }
+            }
+
+            var usedExact = exact ?: true
+            var decodedCount = 0
+
+            if (exact != false) {
+                decodedCount = runCatching { runSinglePassGpuAnalyzer() }.getOrDefault(0)
+                if (decodedCount > 0) {
+                    usedExact = true
+                }
+            }
+
+            if (decodedCount <= 0) {
+                val initialExact = exact ?: false
+                usedExact = initialExact
+                decodedCount = runSamplingPass(sampleTimes, initialExact)
+            }
+
+            if (decodedCount <= 0) {
+                throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "未能从该视频解码出有效画面帧，无法检测分镜切点。"))
+            }
+
+            val shots = AudioDspMath.detectSceneShots(
+                timestampsMs = timestamps,
+                histograms = histograms,
+                meanLumas = lumas,
+                totalDurationMs = durationMs,
+                threshold = threshold.coerceIn(0.10, 0.90),
+                minShotDurationMs = minShotDurationMs.coerceIn(200L, 10_000L),
+            )
+
+            val shotCap = maxReturnedShots.coerceIn(10, 240)
+            val shotsTruncated = shots.size > shotCap
+            val cutsMs = JSONArray()
+            val shotsJson = JSONArray()
+            for (shot in shots) {
+                if (shot.index > 0) cutsMs.put(shot.startMs)
+                if (shotsJson.length() < shotCap) {
+                    shotsJson.put(
+                        JSONObject()
+                            .put("index", shot.index)
+                            .put("startMs", shot.startMs)
+                            .put("endMs", shot.endMs)
+                            .put("durationMs", shot.durationMs)
+                            .put("score", shot.score),
                     )
                 }
             }
-            val edited = EditedMediaItem.Builder(itemBuilder.build())
-                .setRemoveAudio(true)
-                .setEffects(Effects(emptyList(), listOf(ByteBufferGlEffect(processor))))
-                .build()
-            val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
-                .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
-                .build()
 
-            runAnalyzerComposition(
-                appContext = appContext,
-                composition = comp,
-                label = "分镜切点 GPU 扫描",
-            )
-            return timestamps.size
-        }
-
-        fun runSamplingPass(timesToSample: List<Long>, useExact: Boolean): Int {
-            timestamps.clear()
-            histograms.clear()
-            lumas.clear()
-            return forEachDecodedFrame(
-                appContext = appContext,
-                uri = uri,
-                timestampsMs = timesToSample,
-                dstW = dstW,
-                dstH = dstH,
-                exact = useExact,
-            ) { _, actualMs, bmp ->
-                val need = bmp.width * bmp.height
-                if (pixelScratch.size != need) pixelScratch = IntArray(need)
-                bmp.getPixels(pixelScratch, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                val (hist, luma) = AudioDspMath.computeHsvHistogram(pixelScratch)
-                timestamps.add(actualMs)
-                histograms.add(hist)
-                lumas.add(luma)
+            val result = JSONObject().apply {
+                put("source", source)
+                put("durationMs", durationMs)
+                put("sampledFrames", timestamps.size)
+                put("uniqueSampledFrames", timestamps.distinct().size)
+                put("requestedSamples", sampleTimes.size)
+                put("sampleIntervalMs", stepMs)
+                put("truncated", samplingTruncated)
+                put("exact", usedExact)
+                put("threshold", threshold)
+                put("totalShots", shots.size)
+                if (shotsTruncated) put("shotsTruncated", true)
+                put("cutCount", cutsMs.length())
+                put("cutsMs", cutsMs)
+                put("shots", shotsJson)
             }
-        }
 
-        var usedExact = exact ?: true
-        var decodedCount = 0
-
-        // Primary path (when caller didn't explicitly request keyframe-only exact=false):
-        // Single-pass Media3 ExperimentalAnalyzerModeFactory + ByteBufferGlEffect hardware stream scan
-        // (zero random seeks, zero GOP keyframe collapse, native GPU downscale + HDR->SDR tone-map).
-        if (exact != false) {
-            decodedCount = runCatching { runSinglePassGpuAnalyzer() }.getOrDefault(0)
-            if (decodedCount > 0) {
-                usedExact = true
+            if (generateSheet && shots.isNotEmpty()) {
+                val midpoints = shots.take(25).map { s -> (s.startMs + s.endMs) / 2L }
+                val cols = if (columns > 0) columns.coerceIn(1, 8) else min(4, midpoints.size).coerceAtLeast(1)
+                val sheetJson = if (capturedJpegs != null && capturedJpegs.any { it != null }) {
+                    stitchCapturedJpegsSheet(
+                        appContext = appContext,
+                        source = source,
+                        durationMs = durationMs,
+                        aspect = aspect,
+                        sampleTimestamps = timestamps,
+                        capturedJpegs = capturedJpegs,
+                        targetMidpoints = midpoints,
+                        columns = cols,
+                        tileWidth = tileWidth,
+                        showTimestamps = showTimestamps,
+                        format = format,
+                        quality = quality,
+                        outputPath = outputPath,
+                    )
+                } else {
+                    val rows = ceil(midpoints.size.toDouble() / cols.toDouble()).toInt().coerceAtLeast(1)
+                    generateContactSheet(
+                        context = appContext,
+                        source = source,
+                        columns = cols,
+                        rows = rows,
+                        tileWidth = tileWidth,
+                        timestampsMs = midpoints,
+                        showTimestamps = showTimestamps,
+                        exact = false,
+                        format = format,
+                        quality = quality,
+                        outputPath = outputPath,
+                    )
+                }
+                capturedJpegs?.clear()
+                result.put("contactSheet", sheetJson)
+                result.put("path", sheetJson.optString("path"))
+                result.put("hostPath", sheetJson.optString("hostPath"))
             }
+
+            if (cacheKey != null) {
+                MediaExecutionScheduler.putCachedSceneCuts(cacheKey, result)
+            }
+            return result
         }
 
-        if (decodedCount <= 0) {
-            val initialExact = exact ?: false
-            usedExact = initialExact
-            decodedCount = runSamplingPass(sampleTimes, initialExact)
+        return if (cacheKey != null) {
+            MediaExecutionScheduler.coalesce(cacheKey) {
+                MediaExecutionScheduler.getCachedSceneCuts(cacheKey)?.apply {
+                    put("source", source)
+                    put("cacheHit", true)
+                } ?: runDetection()
+            }
+        } else {
+            runDetection()
+        }
+    }
 
-            // If fast keyframe-only sampling collapsed onto very few unique keyframes (sparse GOP),
-            // automatically retry with exact frame decoding (capped at 96 samples) so cuts aren't missed.
-            if (exact == null && !initialExact && sampleTimes.size >= 8) {
-                val uniquePtsCount = timestamps.distinct().size
-                val minDesiredUnique = min(8, max(4, sampleTimes.size / 4))
-                if (uniquePtsCount < minDesiredUnique) {
-                    val exactSamples = if (sampleTimes.size <= 96) {
-                        sampleTimes
-                    } else {
-                        val stride = sampleTimes.size.toDouble() / 96.0
-                        List(96) { i -> sampleTimes[(i * stride).toInt().coerceIn(0, sampleTimes.lastIndex)] }
+    /**
+     * Stitches shot midpoint thumbnails directly from in-memory JPEG frames captured during Pass-1
+     * (~30ms CPU Canvas stitch, ZERO Pass-2 video decoding).
+     */
+    private fun stitchCapturedJpegsSheet(
+        appContext: Context,
+        source: String,
+        durationMs: Long,
+        aspect: Float,
+        sampleTimestamps: List<Long>,
+        capturedJpegs: List<ByteArray?>,
+        targetMidpoints: List<Long>,
+        columns: Int,
+        tileWidth: Int,
+        showTimestamps: Boolean,
+        format: String,
+        quality: Int,
+        outputPath: String?,
+    ): JSONObject {
+        val safeCols = columns.coerceIn(1, 8)
+        val actualRows = ceil(targetMidpoints.size.toDouble() / safeCols.toDouble()).toInt().coerceAtLeast(1)
+        val reqTileW = roundToEven(tileWidth.coerceIn(120, 640))
+        val rawTileH = (reqTileW / aspect).roundToInt()
+        val (safeTileW, safeTileH) = when {
+            rawTileH > 640 -> roundToEven((640 * aspect).roundToInt().coerceIn(80, 640)) to 640
+            rawTileH < 80 -> roundToEven((80 * aspect).roundToInt().coerceIn(80, 640)) to 80
+            else -> reqTileW to roundToEven(rawTileH)
+        }
+        val (ext, compressFmt, q) = resolveImageFormat(format, quality)
+        val outFile = MediaPathResolver.resolveOutputFile(
+            appContext,
+            outputPath,
+            "scene_cuts_sheet_${UUID.randomUUID().toString().take(8)}.$ext",
+        )
+        val gapPx = 6
+        val sheetW = safeCols * safeTileW + (safeCols + 1) * gapPx
+        val sheetH = actualRows * safeTileH + (actualRows + 1) * gapPx
+        val sheet = Bitmap.createBitmap(sheetW, sheetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(sheet)
+        canvas.drawColor(Color.rgb(16, 17, 20))
+        val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 10, 11, 14) }
+        val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(235, 255, 255, 255)
+            textSize = (safeTileH * 0.068f).coerceIn(10f, 14f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val tilesJson = JSONArray()
+        try {
+            for ((idx, targetMs) in targetMidpoints.withIndex()) {
+                val nearestIdx = findNearestValidSampleIndex(sampleTimestamps, capturedJpegs, targetMs)
+                if (nearestIdx < 0) continue
+                val bytes = capturedJpegs[nearestIdx] ?: continue
+                val actualMs = sampleTimestamps[nearestIdx]
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+                try {
+                    val col = idx % safeCols
+                    val row = idx / safeCols
+                    val left = gapPx + col * (safeTileW + gapPx)
+                    val top = gapPx + row * (safeTileH + gapPx)
+                    val dstRect = RectF(left.toFloat(), top.toFloat(), (left + safeTileW).toFloat(), (top + safeTileH).toFloat())
+                    canvas.drawBitmap(bmp, null, dstRect, tilePaint)
+                    if (showTimestamps) {
+                        val labelText = formatShortClock(actualMs)
+                        val tw = badgeTextPaint.measureText(labelText)
+                        val fm = badgeTextPaint.fontMetrics
+                        val padX = 5f
+                        val padY = 2.5f
+                        val bx = left + 5f
+                        val by = top + 5f
+                        val bw = tw + padX * 2f
+                        val bh = (fm.descent - fm.ascent) + padY * 2f
+                        canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 4f, 4f, badgeBgPaint)
+                        canvas.drawText(labelText, bx + padX, by + padY - fm.ascent, badgeTextPaint)
                     }
-                    val retryDecoded = runSamplingPass(exactSamples, useExact = true)
-                    if (retryDecoded > 0) {
-                        decodedCount = retryDecoded
-                        usedExact = true
-                    }
+                    tilesJson.put(
+                        JSONObject()
+                            .put("index", idx)
+                            .put("requestedMs", targetMs)
+                            .put("timestampMs", actualMs)
+                            .put("col", col)
+                            .put("row", row),
+                    )
+                } finally {
+                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
                 }
             }
+            BufferedOutputStream(FileOutputStream(outFile), COPY_BUFFER_BYTES).use { stream ->
+                sheet.compress(compressFmt, q, stream)
+            }
+        } catch (err: Throwable) {
+            runCatching { if (outFile.exists()) outFile.delete() }
+            throw err
+        } finally {
+            runCatching { if (!sheet.isRecycled) sheet.recycle() }
         }
-
-        if (decodedCount <= 0) {
-            throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "未能从该视频解码出有效画面帧，无法检测分镜切点。"))
-        }
-
-        val shots = AudioDspMath.detectSceneShots(
-            timestampsMs = timestamps,
-            histograms = histograms,
-            meanLumas = lumas,
-            totalDurationMs = durationMs,
-            threshold = threshold.coerceIn(0.10, 0.90),
-            minShotDurationMs = minShotDurationMs.coerceIn(200L, 10_000L),
-        )
-
-        val cutsMs = JSONArray()
-        val shotsJson = JSONArray()
-        for (shot in shots) {
-            if (shot.index > 0) cutsMs.put(shot.startMs)
-            shotsJson.put(
-                JSONObject()
-                    .put("index", shot.index)
-                    .put("startMs", shot.startMs)
-                    .put("endMs", shot.endMs)
-                    .put("durationMs", shot.durationMs)
-                    .put("score", shot.score),
-            )
-        }
-
-        val result = JSONObject().apply {
+        return JSONObject().apply {
             put("source", source)
+            put("path", MediaPathResolver.toGuestPath(appContext, outFile))
+            put("hostPath", outFile.absolutePath)
+            put("bytes", outFile.length())
+            put("width", sheetW)
+            put("height", sheetH)
+            put("columns", safeCols)
+            put("rows", actualRows)
+            put("frameCount", tilesJson.length())
+            put("requestedFrameCount", targetMidpoints.size)
+            put("showTimestamps", showTimestamps)
             put("durationMs", durationMs)
-            put("sampledFrames", timestamps.size)
-            put("uniqueSampledFrames", timestamps.distinct().size)
-            put("requestedSamples", sampleTimes.size)
-            put("sampleIntervalMs", stepMs)
-            put("truncated", samplingTruncated)
-            put("exact", usedExact)
-            put("threshold", threshold)
-            put("cutCount", cutsMs.length())
-            put("cutsMs", cutsMs)
-            put("shots", shotsJson)
+            put("singlePass", true)
+            put("tiles", tilesJson)
         }
+    }
 
-        if (generateSheet && shots.isNotEmpty()) {
-            val midpoints = shots.take(25).map { s -> (s.startMs + s.endMs) / 2L }
-            val cols = if (columns > 0) columns.coerceIn(1, 8) else min(4, midpoints.size).coerceAtLeast(1)
-            val rows = ceil(midpoints.size.toDouble() / cols.toDouble()).toInt().coerceAtLeast(1)
-            val sheetJson = generateContactSheet(
-                context = appContext,
-                source = source,
-                columns = cols,
-                rows = rows,
-                tileWidth = tileWidth,
-                timestampsMs = midpoints,
-                showTimestamps = showTimestamps,
-                exact = true,
-                format = format,
-                quality = quality,
-                outputPath = outputPath,
-            )
-            result.put("contactSheet", sheetJson)
-            result.put("path", sheetJson.optString("path"))
-            result.put("hostPath", sheetJson.optString("hostPath"))
+    private fun findNearestValidSampleIndex(
+        sampleTimestamps: List<Long>,
+        capturedJpegs: List<ByteArray?>,
+        targetMs: Long,
+    ): Int {
+        var bestIdx = -1
+        var bestDist = Long.MAX_VALUE
+        val limit = min(sampleTimestamps.size, capturedJpegs.size)
+        for (i in 0 until limit) {
+            if (capturedJpegs[i] == null) continue
+            val d = kotlin.math.abs(sampleTimestamps[i] - targetMs)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
         }
-
-        return result
+        return bestIdx
     }
 
     // --------------------------------------------------- Internal Helpers ----
 
     /**
-     * Streams frames one by one through official Media3 [FrameExtractor] with per-frame fault
-     * isolation and automatic platform [MediaMetadataRetriever] gap-fill for any failed timestamps.
-     *
-     * IMPORTANT: Never calls `Bitmap.recycle()` on Bitmaps returned by Media3 `FrameExtractor` —
-     * Media3's `FrameExtractorInternal` caches `lastSeekDedupeFrame` across consecutive seeks that
-     * snap to the same keyframe, so recycling a returned Bitmap corrupts subsequent seeks with
-     * `IllegalStateException: trying to use a recycled bitmap`.
+     * Reads container sync-sample timestamps via official Media3 [MediaExtractorCompat] in <5ms
+     * (ZERO frame decoding) to decide whether keyframe-only seeks cover enough distinct buckets
+     * or if a long-GOP video should route straight to single-pass hardware sequential decode.
+     */
+    private fun probeKeyframeCoverage(
+        appContext: Context,
+        uri: Uri,
+        timestampsMs: List<Long>,
+    ): KeyframeCoverage {
+        val total = timestampsMs.distinct().size
+        if (total < 2) return KeyframeCoverage(total, total, false)
+        val extractor = MediaExtractorCompat(appContext)
+        return try {
+            extractor.setDataSource(uri, 0L)
+            var videoTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    videoTrack = i
+                    break
+                }
+            }
+            if (videoTrack < 0) return KeyframeCoverage(total, total, false)
+            extractor.selectTrack(videoTrack)
+            val syncTimes = HashSet<Long>(total)
+            for (tsMs in timestampsMs) {
+                extractor.seekTo(tsMs.coerceAtLeast(0L) * 1000L, MediaExtractorCompat.SEEK_TO_CLOSEST_SYNC)
+                val sampleUs = extractor.sampleTime
+                if (sampleUs >= 0L) syncTimes.add(sampleUs / 1000L)
+            }
+            val unique = syncTimes.size
+            KeyframeCoverage(unique, total, isSparseGop(unique, total))
+        } catch (_: Throwable) {
+            KeyframeCoverage(total, total, false)
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * 4-route hardware-accelerated frame extraction engine:
+     *  - **Route B (Fast HW Keyframe Seek)**: `!exact` with healthy GOP density ->
+     *    SDR uses lock-free independent hardware `MediaMetadataRetriever(OPTION_CLOSEST_SYNC)`
+     *    (zero singleton lock, true multi-video parallelism); HDR uses FIFO-locked hardware
+     *    `FrameExtractor(MediaCodecSelector.DEFAULT, CLOSEST_SYNC)` for accurate BT.709 tone-map.
+     *  - **Route C (Single-Pass HW Sequential Decode)**: `exact` (or sparse GOP) with span <= 90s ->
+     *    1 hardware `ExperimentalAnalyzerModeFactory` pass + [TargetTimestampsDropGlEffect] +
+     *    `ByteBufferGlEffect` (zero flushes, zero singleton contention, 300-600fps HW decode).
+     *  - **Route D (FIFO-Locked HW `FrameExtractor`)**: single frame or >90s exact seeks ->
+     *    holds [MediaExecutionScheduler.withFrameExtractorLock] for the full video batch,
+     *    uses `MediaCodecSelector.DEFAULT` with automatic per-MIME `PREFER_SOFTWARE` fallback
+     *    ONLY on OEM codec error, and fast `OPTION_CLOSEST_SYNC` gap-fill on timeout.
      */
     private fun forEachDecodedFrame(
         appContext: Context,
@@ -1466,100 +1801,363 @@ object MediaAnalyzerEngine {
         dstW: Int,
         dstH: Int,
         exact: Boolean,
+        probe: VideoTrackProbe? = null,
         onFrame: (index: Int, actualMs: Long, bitmap: Bitmap) -> Unit,
     ): Int {
+        if (timestampsMs.isEmpty()) return 0
         val evenW = roundToEven(dstW)
         val evenH = roundToEven(dstH)
-        var emitted = 0
+        val effectiveProbe = probe ?: probeVideoTrack(appContext, uri)
+        val clamped = timestampsMs.map { it.coerceAtLeast(0L) }
 
-        val extractor: FrameExtractor? = runCatching {
+        val coverage = if (!exact && clamped.size >= 2) {
+            probeKeyframeCoverage(appContext, uri, clamped)
+        } else {
+            KeyframeCoverage(clamped.size, clamped.size, false)
+        }
+        val needExactDecode = exact || coverage.sparseGop
+
+        // Route B: Fast hardware keyframe seek (SDR lock-free parallel MMR; HDR locked HW FrameExtractor).
+        if (!needExactDecode && !effectiveProbe.isHdr) {
+            val emitted = extractViaHardwareMmrSync(
+                appContext = appContext,
+                uri = uri,
+                timestampsMs = clamped,
+                evenW = evenW,
+                evenH = evenH,
+                onFrame = onFrame,
+            )
+            if (emitted > 0) return emitted
+        }
+
+        // Route C: Single-pass hardware sequential decode for exact or sparse-GOP short/medium spans (<=90s).
+        val minTs = clamped.minOrNull() ?: 0L
+        val maxTs = clamped.maxOrNull() ?: 0L
+        val spanMs = (maxTs - minTs).coerceAtLeast(0L)
+        if (needExactDecode && clamped.size >= 2 && spanMs <= SINGLE_PASS_MAX_SPAN_MS && effectiveProbe.durationMs > 0L) {
+            val singlePassEmitted = runCatching {
+                extractViaSinglePassGpu(
+                    appContext = appContext,
+                    uri = uri,
+                    timestampsMs = clamped,
+                    durationMs = effectiveProbe.durationMs,
+                    evenW = evenW,
+                    evenH = evenH,
+                    onFrame = onFrame,
+                )
+            }.getOrDefault(0)
+            if (singlePassEmitted >= clamped.size || (singlePassEmitted > 0 && singlePassEmitted >= (clamped.size + 1) / 2)) {
+                return singlePassEmitted
+            }
+        }
+
+        // Route D: FIFO-locked hardware Media3 FrameExtractor (DEFAULT -> auto PREFER_SOFTWARE fallback).
+        return extractViaLockedFrameExtractor(
+            appContext = appContext,
+            uri = uri,
+            timestampsMs = clamped,
+            evenW = evenW,
+            evenH = evenH,
+            exact = needExactDecode,
+            mimeHint = effectiveProbe.mimeType,
+            onFrame = onFrame,
+        )
+    }
+
+    /** Route B (SDR): Independent per-call hardware `MediaMetadataRetriever(OPTION_CLOSEST_SYNC)`. */
+    private fun extractViaHardwareMmrSync(
+        appContext: Context,
+        uri: Uri,
+        timestampsMs: List<Long>,
+        evenW: Int,
+        evenH: Int,
+        onFrame: (index: Int, actualMs: Long, bitmap: Bitmap) -> Unit,
+    ): Int {
+        var emitted = 0
+        val mmr = MediaMetadataRetriever()
+        var syncExtractor: android.media.MediaExtractor? = null
+        try {
+            mmr.setDataSource(appContext, uri)
+            syncExtractor = runCatching {
+                android.media.MediaExtractor().apply {
+                    setDataSource(appContext, uri, null)
+                    for (i in 0 until trackCount) {
+                        val mime = getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                        if (mime.startsWith("video/")) {
+                            selectTrack(i)
+                            break
+                        }
+                    }
+                }
+            }.getOrNull()
+
+            for ((idx, ts) in timestampsMs.withIndex()) {
+                val bmp = runCatching {
+                    when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                            val params = MediaMetadataRetriever.BitmapParams().apply {
+                                preferredConfig = Bitmap.Config.ARGB_8888
+                            }
+                            mmr.getScaledFrameAtTime(ts * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, evenW, evenH, params)
+                        }
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 ->
+                            mmr.getScaledFrameAtTime(ts * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, evenW, evenH)
+                        else ->
+                            mmr.getFrameAtTime(ts * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }
+                }.getOrNull() ?: continue
+                try {
+                    val actualMs = syncExtractor?.let { ex ->
+                        runCatching {
+                            ex.seekTo(ts * 1000L, android.media.MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                            val us = ex.sampleTime
+                            if (us >= 0L) us / 1000L else ts
+                        }.getOrDefault(ts)
+                    } ?: ts
+                    onFrame(idx, actualMs, bmp)
+                    emitted++
+                } finally {
+                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                }
+            }
+        } catch (_: Throwable) {
+            return emitted
+        } finally {
+            runCatching { mmr.release() }
+            runCatching { syncExtractor?.release() }
+        }
+        return emitted
+    }
+
+    /**
+     * Route C: Single-pass sequential hardware decode using Media3 `ExperimentalAnalyzerModeFactory`
+     * + [TargetTimestampsDropGlEffect] + `ByteBufferGlEffect`.
+     * Decodes at full SoC hardware speed (300-600fps) with zero flushes and GPU->CPU readback ONLY
+     * on the matched target frames.
+     */
+    private fun extractViaSinglePassGpu(
+        appContext: Context,
+        uri: Uri,
+        timestampsMs: List<Long>,
+        durationMs: Long,
+        evenW: Int,
+        evenH: Int,
+        onFrame: (index: Int, actualMs: Long, bitmap: Bitmap) -> Unit,
+    ): Int {
+        // Pair each caller index with its effective target timestamp; clamp tail targets slightly
+        // inside durationMs so the last decoded video frame cleanly triggers the match.
+        val safeEndClamp = (durationMs - 40L).coerceAtLeast(0L)
+        data class TargetSlot(val origIdx: Int, val targetUs: Long)
+        val sortedSlots = timestampsMs.mapIndexed { idx, ms ->
+            val clampedMs = if (durationMs > 80L) ms.coerceIn(0L, safeEndClamp) else ms.coerceAtLeast(0L)
+            TargetSlot(idx, clampedMs * 1000L)
+        }.sortedBy { it.targetUs }
+
+        val minTargetMs = (sortedSlots.first().targetUs / 1000L).coerceAtLeast(0L)
+        val maxTargetMs = (sortedSlots.last().targetUs / 1000L).coerceAtLeast(minTargetMs)
+        val clipStartMs = if (minTargetMs > 3_000L) (minTargetMs - 600L).coerceAtLeast(0L) else 0L
+        val clipEndMs = min(durationMs, maxTargetMs + 600L)
+        val clipStartUs = clipStartMs * 1000L
+
+        val relativeTargetsUs = LongArray(sortedSlots.size) { i ->
+            (sortedSlots[i].targetUs - clipStartUs).coerceAtLeast(0L)
+        }
+        val capturedByOrigIdx = arrayOfNulls<Pair<Long, Bitmap>>(timestampsMs.size)
+        var nextSlot = 0
+
+        val processor = object : ByteBufferGlEffect.Processor<Unit> {
+            private var fullRect = GlRect(1, 1)
+
+            override fun configure(inputWidth: Int, inputHeight: Int): Media3Size {
+                fullRect = GlRect(inputWidth, inputHeight)
+                return Media3Size(evenW, evenH)
+            }
+
+            override fun getScaledRegion(presentationTimeUs: Long): GlRect = fullRect
+
+            override fun processImage(image: ByteBufferGlEffect.Image, presentationTimeUs: Long): ListenableFuture<Unit> {
+                if (nextSlot >= sortedSlots.size) return Futures.immediateFuture(Unit)
+                val absPtsUs = presentationTimeUs + clipStartUs
+                val matchStart = nextSlot
+                while (nextSlot < sortedSlots.size && absPtsUs + TargetTimestampMatcher.DEFAULT_TOLERANCE_US >= sortedSlots[nextSlot].targetUs) {
+                    nextSlot++
+                }
+                if (nextSlot > matchStart) {
+                    val bmp = runCatching { image.copyToBitmap() }.getOrNull()
+                    if (bmp != null) {
+                        val actualMs = (absPtsUs / 1000L).coerceAtLeast(0L)
+                        for (k in matchStart until nextSlot) {
+                            val orig = sortedSlots[k].origIdx
+                            val copyForSlot = if (k == matchStart) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
+                            if (copyForSlot != null) {
+                                capturedByOrigIdx[orig] = actualMs to copyForSlot
+                            }
+                        }
+                    }
+                }
+                return Futures.immediateFuture(Unit)
+            }
+
+            override fun finishProcessingAndBlend(outputFrame: GlTextureInfo, presentationTimeUs: Long, result: Unit) = Unit
+
+            override fun release() = Unit
+        }
+
+        val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (clipStartMs > 0L || (clipEndMs in 100L until durationMs)) {
+            val clipCfg = MediaItem.ClippingConfiguration.Builder().apply {
+                if (clipStartMs > 0L) setStartPositionMs(clipStartMs)
+                if (clipEndMs in 100L until durationMs) setEndPositionMs(clipEndMs)
+            }.build()
+            itemBuilder.setClippingConfiguration(clipCfg)
+        }
+
+        val videoEffects: List<Effect> = listOf(
+            TargetTimestampsDropGlEffect(sortedTargetsUs = relativeTargetsUs),
+            ByteBufferGlEffect(processor),
+        )
+        val edited = EditedMediaItem.Builder(itemBuilder.build())
+            .setRemoveAudio(true)
+            .setEffects(Effects(emptyList(), videoEffects))
+            .build()
+        val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
+            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+            .build()
+
+        try {
+            runAnalyzerComposition(
+                appContext = appContext,
+                composition = comp,
+                label = "单遍硬件抽帧",
+                videoPass = true,
+            )
+            val capturedCount = capturedByOrigIdx.count { it != null }
+            val minAcceptable = (timestampsMs.size + 1) / 2
+            if (capturedCount < timestampsMs.size && capturedCount < minAcceptable) {
+                return 0
+            }
+            var emitted = 0
+            for (i in capturedByOrigIdx.indices) {
+                val entry = capturedByOrigIdx[i] ?: continue
+                capturedByOrigIdx[i] = null
+                try {
+                    onFrame(i, entry.first, entry.second)
+                    emitted++
+                } finally {
+                    runCatching { if (!entry.second.isRecycled) entry.second.recycle() }
+                }
+            }
+            return emitted
+        } finally {
+            for (i in capturedByOrigIdx.indices) {
+                val entry = capturedByOrigIdx[i]
+                if (entry != null) {
+                    capturedByOrigIdx[i] = null
+                    runCatching { if (!entry.second.isRecycled) entry.second.recycle() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Route D: FIFO-locked official Media3 [FrameExtractor] configured with
+     * `MediaCodecSelector.DEFAULT` (hardware first!) and automatic single-video retry on
+     * `MediaCodecSelector.PREFER_SOFTWARE` ONLY when an OEM hardware decoder throws a seek error.
+     *
+     * IMPORTANT: Never recycles `FrameExtractor`-owned Bitmaps (Media3 caches `lastSeekDedupeFrame`).
+     */
+    private fun extractViaLockedFrameExtractor(
+        appContext: Context,
+        uri: Uri,
+        timestampsMs: List<Long>,
+        evenW: Int,
+        evenH: Int,
+        exact: Boolean,
+        mimeHint: String?,
+        onFrame: (index: Int, actualMs: Long, bitmap: Bitmap) -> Unit,
+    ): Int {
+        fun buildExtractor(useSoftware: Boolean): FrameExtractor? = runCatching {
             FrameExtractor.Builder(appContext, MediaItem.fromUri(uri))
+                .setMediaCodecSelector(if (useSoftware) MediaCodecSelector.PREFER_SOFTWARE else MediaCodecSelector.DEFAULT)
                 .setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
                 .setEffects(listOf(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT)))
                 .build()
         }.getOrNull()
 
-        var lazyMmr: MediaMetadataRetriever? = null
-        var mmrInitFailed = false
-        var lazySyncExtractor: android.media.MediaExtractor? = null
-        var syncExtractorInitFailed = false
+        return MediaExecutionScheduler.withVideoDecodeSlot(appContext) {
+            MediaExecutionScheduler.withFrameExtractorLock {
+                var emitted = 0
+                var usingSoftware = MediaExecutionScheduler.isHwFrameExtractorMimeBlacklisted(mimeHint)
+                var extractor: FrameExtractor? = buildExtractor(usingSoftware)
+                var lazyMmr: MediaMetadataRetriever? = null
+                var mmrInitFailed = false
 
-        fun resolveSyncPtsMs(requestedMs: Long): Long {
-            if (exact) return requestedMs
-            if (!syncExtractorInitFailed && lazySyncExtractor == null) {
-                lazySyncExtractor = runCatching {
-                    android.media.MediaExtractor().apply {
-                        setDataSource(appContext, uri, null)
-                        for (i in 0 until trackCount) {
-                            val mime = getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME).orEmpty()
-                            if (mime.startsWith("video/")) {
-                                selectTrack(i)
-                                break
+                try {
+                    for ((idx, ts) in timestampsMs.withIndex()) {
+                        var decodedByMedia3 = false
+                        var attempts = 0
+                        while (!decodedByMedia3 && attempts < 2) {
+                            attempts++
+                            val active = extractor
+                            if (active != null) {
+                                val future = runCatching { active.getFrame(ts) }.getOrNull()
+                                if (future != null) {
+                                    try {
+                                        val frame = future.get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
+                                        val bmp = frame.bitmap
+                                        if (!bmp.isRecycled) {
+                                            onFrame(idx, frame.presentationTimeMs.coerceAtLeast(0L), bmp)
+                                            emitted++
+                                            decodedByMedia3 = true
+                                        }
+                                    } catch (_: Throwable) {
+                                        runCatching { future.cancel(true) }
+                                        if (!usingSoftware) {
+                                            // OEM hardware decoder failed during FrameExtractor seek (b/350498258):
+                                            // blacklist MIME and transparently retry with software selector.
+                                            MediaExecutionScheduler.markHwFrameExtractorMimeUnsupported(mimeHint)
+                                            runCatching { active.close() }
+                                            usingSoftware = true
+                                            extractor = buildExtractor(useSoftware = true)
+                                            continue
+                                        }
+                                    }
+                                }
                             }
+                            break
                         }
-                    }
-                }.onFailure { syncExtractorInitFailed = true }.getOrNull()
-            }
-            val ex = lazySyncExtractor ?: return requestedMs
-            return runCatching {
-                ex.seekTo(requestedMs * 1000L, android.media.MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                val us = ex.sampleTime
-                if (us >= 0L) us / 1000L else requestedMs
-            }.getOrDefault(requestedMs)
-        }
+                        if (decodedByMedia3) continue
 
-        try {
-            val mmrOpt = if (exact) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            for ((idx, rawTs) in timestampsMs.withIndex()) {
-                val ts = rawTs.coerceAtLeast(0L)
-                var decodedByMedia3 = false
-                if (extractor != null) {
-                    val future = runCatching { extractor.getFrame(ts) }.getOrNull()
-                    if (future != null) {
-                        try {
-                            val frame = future.get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
-                            val bmp = frame.bitmap
-                            if (!bmp.isRecycled) {
-                                onFrame(idx, frame.presentationTimeMs.coerceAtLeast(0L), bmp)
+                        // Fast OPTION_CLOSEST_SYNC gap-fill on timeout/failure (never OPTION_CLOSEST avalanche).
+                        if (!mmrInitFailed && lazyMmr == null) {
+                            lazyMmr = runCatching {
+                                MediaMetadataRetriever().apply { setDataSource(appContext, uri) }
+                            }.onFailure { mmrInitFailed = true }.getOrNull()
+                        }
+                        val mmr = lazyMmr ?: continue
+                        val bmp = runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                mmr.getScaledFrameAtTime(ts * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, evenW, evenH)
+                            } else {
+                                mmr.getFrameAtTime(ts * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            }
+                        }.getOrNull()
+                        if (bmp != null) {
+                            try {
+                                onFrame(idx, ts, bmp)
                                 emitted++
-                                decodedByMedia3 = true
+                            } finally {
+                                runCatching { if (!bmp.isRecycled) bmp.recycle() }
                             }
-                        } catch (_: Throwable) {
-                            runCatching { future.cancel(true) }
                         }
                     }
+                } finally {
+                    runCatching { extractor?.close() }
+                    runCatching { lazyMmr?.release() }
                 }
-                if (decodedByMedia3) continue
-
-                // In-place chronological MMR fallback so callers always receive frames in ascending index order.
-                if (!mmrInitFailed && lazyMmr == null) {
-                    lazyMmr = runCatching {
-                        MediaMetadataRetriever().apply { setDataSource(appContext, uri) }
-                    }.onFailure { mmrInitFailed = true }.getOrNull()
-                }
-                val mmr = lazyMmr ?: continue
-                val bmp = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        mmr.getScaledFrameAtTime(ts * 1000L, mmrOpt, evenW, evenH)
-                    } else {
-                        mmr.getFrameAtTime(ts * 1000L, mmrOpt)
-                    }
-                }.getOrNull()
-                if (bmp != null) {
-                    try {
-                        onFrame(idx, resolveSyncPtsMs(ts), bmp)
-                        emitted++
-                    } finally {
-                        runCatching { if (!bmp.isRecycled) bmp.recycle() }
-                    }
-                }
+                emitted
             }
-        } finally {
-            runCatching { extractor?.close() }
-            runCatching { lazyMmr?.release() }
-            runCatching { lazySyncExtractor?.release() }
         }
-        return emitted
     }
 
     private fun probeVideoTrack(context: Context, uri: Uri): VideoTrackProbe {
@@ -1573,7 +2171,14 @@ object MediaAnalyzerEngine {
             val hasVideo = hasVideoMeta.equals("yes", ignoreCase = true) || (w > 0 && h > 0)
             val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val (effW, effH) = if (rot % 180 != 0) h to w else w to h
-            VideoTrackProbe(hasVideo = hasVideo, durationMs = dur, width = effW, height = effH)
+            val transfer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull()
+            } else {
+                null
+            }
+            val isHdr = transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG
+            val mime = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+            VideoTrackProbe(hasVideo = hasVideo, durationMs = dur, width = effW, height = effH, isHdr = isHdr, mimeType = mime)
         } catch (_: Throwable) {
             VideoTrackProbe(hasVideo = false, durationMs = 0L, width = 0, height = 0)
         } finally {
@@ -1771,9 +2376,16 @@ object MediaAnalyzerEngine {
             }.build()
             itemBuilder.setClippingConfiguration(clipCfg)
         }
+        val videoEffects = ArrayList<Effect>(2).apply {
+            if (stepMs >= 50L) {
+                val targetFps = (1000f / stepMs.toFloat()).coerceIn(0.25f, 25f)
+                add(FrameDropEffect.createDefaultFrameDropEffect(targetFps))
+            }
+            add(ByteBufferGlEffect(processor))
+        }
         val edited = EditedMediaItem.Builder(itemBuilder.build())
             .setRemoveAudio(true)
-            .setEffects(Effects(emptyList(), listOf(ByteBufferGlEffect(processor))))
+            .setEffects(Effects(emptyList(), videoEffects))
             .build()
         val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
             .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
@@ -1784,6 +2396,7 @@ object MediaAnalyzerEngine {
             appContext = appContext,
             composition = comp,
             label = "视频全帧扫描",
+            videoPass = true,
         )
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
 
@@ -2024,7 +2637,7 @@ object MediaAnalyzerEngine {
         columns: Int = 0,
         showTimestamps: Boolean = true,
         measureLuma: Boolean = false,
-        exact: Boolean = true,
+        exact: Boolean = false,
         format: String = "jpg",
         quality: Int = 88,
         outputPath: String? = null,
@@ -2125,6 +2738,7 @@ object MediaAnalyzerEngine {
                 dstW = safeTileW,
                 dstH = safeTileH,
                 exact = exact,
+                probe = probe,
             ) { idx, actualMs, bmp ->
                 val lumaObj = if (measureLuma) computeSimpleBitmapLuma(bmp) else null
                 val col = decodedCount % cols
@@ -2175,6 +2789,424 @@ object MediaAnalyzerEngine {
                 put("beatAligned", beatAligned)
                 put("tiles", tileMeta)
                 if (warnings.isNotEmpty()) put("warnings", JSONArray(warnings))
+            }
+        } catch (err: Throwable) {
+            runCatching { if (outFile.exists()) outFile.delete() }
+            throw err
+        } finally {
+            runCatching { if (!sheet.isRecycled) sheet.recycle() }
+        }
+    }
+
+    /**
+     * One-shot unified hardware video analysis (`action = "analyze"`):
+     *  - Runs `inspect` metadata probe (cached)
+     *  - Runs **ONE single hardware video decode pass** via `ExperimentalAnalyzerModeFactory` +
+     *    [TargetTimestampsDropGlEffect] (union of `strip` targets + `scene_cuts` interval) so
+     *    BOTH the timeline strip image AND HSV shot cuts are produced without decoding twice
+     *  - Runs `analyze_audio` **in parallel** on the second analyzer looper (LUFS, True-Peak,
+     *    BPM, VAD speech/silence ranges)
+     *
+     * Eliminates the anti-pattern of calling `strip`, `scene_cuts`, and `analyze_audio` in
+     * parallel on the same video (which used to decode the same video 3+ times).
+     */
+    fun analyzeVideoUnified(
+        context: Context,
+        source: String,
+        include: Set<String> = setOf("inspect", "strip", "scene_cuts", "audio"),
+        buckets: Int = 12,
+        tileWidth: Int = 240,
+        columns: Int = 0,
+        showTimestamps: Boolean = true,
+        threshold: Double = 0.36,
+        minShotDurationMs: Long = 800L,
+        maxSamples: Int = 180,
+        computeBeats: Boolean = true,
+        speechDetectionMode: String = "auto",
+        format: String = "jpg",
+        quality: Int = 86,
+        outputPath: String? = null,
+    ): JSONObject {
+        val appContext = context.applicationContext
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val uri = MediaPathResolver.resolveInputUri(appContext, source)
+        val startedNs = System.nanoTime()
+
+        val wantInspect = "inspect" in include || include.isEmpty()
+        val wantStrip = "strip" in include || include.isEmpty()
+        val wantCuts = "scene_cuts" in include || include.isEmpty()
+        val wantAudio = "audio" in include || include.isEmpty()
+
+        val warnings = ArrayList<String>()
+
+        // Kick off inspect on lightPool and audio analysis on jobPool (keeps lightPool free for fast gallery queries!).
+        val inspectFuture: Future<JSONObject?>? = if (wantInspect) {
+            MediaExecutionScheduler.submitLight(
+                Callable {
+                    MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                        runCatching { MediaLibraryEngine.inspect(appContext, source) }.getOrNull()
+                    }
+                },
+            )
+        } else {
+            null
+        }
+
+        val audioFuture: Future<Pair<JSONObject?, String?>>? = if (wantAudio) {
+            MediaExecutionScheduler.jobPool.submit(
+                Callable {
+                    MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                        try {
+                            val report = analyzeAudio(
+                                context = appContext,
+                                source = source,
+                                computeBeats = computeBeats,
+                                speechDetectionMode = speechDetectionMode,
+                            )
+                            report.toJson(summary = true) to null
+                        } catch (err: Throwable) {
+                            null to (err.message ?: err::class.java.simpleName)
+                        }
+                    }
+                },
+            )
+        } else {
+            null
+        }
+
+        val probe = probeVideoTrack(appContext, uri)
+        val durationMs = probe.durationMs
+        var stripJson: JSONObject? = null
+        var sceneCutsJson: JSONObject? = null
+
+        if ((wantStrip || wantCuts) && probe.hasVideo && durationMs > 0L) {
+            val stripTargets = if (wantStrip) uniformStripTimestamps(durationMs, buckets.coerceIn(2, 48)) else emptyList()
+            val cap = maxSamples.coerceIn(12, 360)
+            val stepMs = max(333L, durationMs / cap)
+            val aspect = if (probe.width > 0 && probe.height > 0) probe.width.toFloat() / probe.height.toFloat() else 16f / 9f
+            val reqTileW = roundToEven(tileWidth.coerceIn(120, 360))
+            val rawTileH = (reqTileW / aspect).roundToInt()
+            val (safeTileW, safeTileH) = when {
+                rawTileH > 360 -> roundToEven((360 * aspect).roundToInt().coerceIn(80, 360)) to 360
+                rawTileH < 80 -> roundToEven((80 * aspect).roundToInt().coerceIn(80, 360)) to 80
+                else -> reqTileW to roundToEven(rawTileH)
+            }
+
+            if (wantStrip && wantCuts) {
+                // TRUE SINGLE HARDWARE VIDEO PASS: produces BOTH timeline strip AND HSV scene cuts!
+                val safeEndClamp = (durationMs - 40L).coerceAtLeast(0L)
+                val stripTargetsUs = LongArray(stripTargets.size) { i ->
+                    (if (durationMs > 80L) stripTargets[i].coerceIn(0L, safeEndClamp) else stripTargets[i]) * 1000L
+                }
+                val stripBitmaps = arrayOfNulls<Pair<Long, Bitmap>>(stripTargets.size)
+                var stripCursor = 0
+                val sceneTimestamps = ArrayList<Long>(cap)
+                val sceneHistograms = ArrayList<DoubleArray>(cap)
+                val sceneLumas = ArrayList<Double>(cap)
+                val stepUs = stepMs * 1000L
+                var lastSceneUs = Long.MIN_VALUE
+
+                val processor = object : ByteBufferGlEffect.Processor<Unit> {
+                    private var fullRect = GlRect(1, 1)
+
+                    override fun configure(inputWidth: Int, inputHeight: Int): Media3Size {
+                        fullRect = GlRect(inputWidth, inputHeight)
+                        return Media3Size(safeTileW, safeTileH)
+                    }
+
+                    override fun getScaledRegion(presentationTimeUs: Long): GlRect = fullRect
+
+                    override fun processImage(image: ByteBufferGlEffect.Image, presentationTimeUs: Long): ListenableFuture<Unit> {
+                        val ptsMs = (presentationTimeUs / 1000L).coerceAtLeast(0L)
+                        // 1. Capture any strip targets reached by this frame
+                        val matchStart = stripCursor
+                        while (stripCursor < stripTargetsUs.size &&
+                            presentationTimeUs + TargetTimestampMatcher.DEFAULT_TOLERANCE_US >= stripTargetsUs[stripCursor]
+                        ) {
+                            stripCursor++
+                        }
+                        if (stripCursor > matchStart) {
+                            val bmp = runCatching { image.copyToBitmap() }.getOrNull()
+                            if (bmp != null) {
+                                for (k in matchStart until stripCursor) {
+                                    val copyForSlot = if (k == matchStart) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    if (copyForSlot != null) {
+                                        stripBitmaps[k] = ptsMs to copyForSlot
+                                    }
+                                }
+                            }
+                        }
+                        // 2. Sample HSV histogram for scene cuts at stepMs cadence
+                        if (sceneTimestamps.size < cap &&
+                            (lastSceneUs == Long.MIN_VALUE || (presentationTimeUs - lastSceneUs) >= (stepUs - 2_000L))
+                        ) {
+                            lastSceneUs = presentationTimeUs
+                            val pxCount = image.width * image.height
+                            if (pxCount > 0) {
+                                val (hist, luma) = AudioDspMath.computeHsvHistogramRgba(image.pixelBuffer, pxCount)
+                                sceneTimestamps.add(ptsMs)
+                                sceneHistograms.add(hist)
+                                sceneLumas.add(luma)
+                            }
+                        }
+                        return Futures.immediateFuture(Unit)
+                    }
+
+                    override fun finishProcessingAndBlend(outputFrame: GlTextureInfo, presentationTimeUs: Long, result: Unit) = Unit
+                    override fun release() = Unit
+                }
+
+                val videoEffects: List<Effect> = listOf(
+                    TargetTimestampsDropGlEffect(
+                        sortedTargetsUs = stripTargetsUs,
+                        minIntervalUs = stepUs,
+                    ),
+                    ByteBufferGlEffect(processor),
+                )
+                val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+                    .setRemoveAudio(true)
+                    .setEffects(Effects(emptyList(), videoEffects))
+                    .build()
+                val comp = Composition.Builder(listOf(EditedMediaItemSequence.Builder(edited).build()))
+                    .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                    .build()
+
+                val singlePassOk = runCatching {
+                    runAnalyzerComposition(
+                        appContext = appContext,
+                        composition = comp,
+                        label = "一站式单遍硬件视频剖析",
+                        videoPass = true,
+                    )
+                    true
+                }.getOrDefault(false)
+
+                try {
+                    if (singlePassOk && stripBitmaps.any { it != null }) {
+                        stripJson = renderStripFromBitmaps(
+                            appContext = appContext,
+                            source = source,
+                            targetTimes = stripTargets,
+                            captured = stripBitmaps,
+                            safeTileW = safeTileW,
+                            safeTileH = safeTileH,
+                            columns = columns,
+                            showTimestamps = showTimestamps,
+                            format = format,
+                            quality = quality,
+                            outputPath = outputPath,
+                        )
+                    } else {
+                        stripJson = runCatching {
+                            generateTimelineStrip(
+                                context = appContext,
+                                source = source,
+                                buckets = buckets,
+                                tileWidth = tileWidth,
+                                columns = columns,
+                                showTimestamps = showTimestamps,
+                                exact = false,
+                                format = format,
+                                quality = quality,
+                                outputPath = outputPath,
+                            )
+                        }.onFailure { warnings.add("strip 生成失败：${it.message}") }.getOrNull()
+                    }
+                } finally {
+                    for (i in stripBitmaps.indices) {
+                        stripBitmaps[i]?.second?.let { b -> runCatching { if (!b.isRecycled) b.recycle() } }
+                        stripBitmaps[i] = null
+                    }
+                }
+
+                if (singlePassOk && sceneTimestamps.isNotEmpty()) {
+                    val shots = AudioDspMath.detectSceneShots(
+                        timestampsMs = sceneTimestamps,
+                        histograms = sceneHistograms,
+                        meanLumas = sceneLumas,
+                        totalDurationMs = durationMs,
+                        threshold = threshold.coerceIn(0.10, 0.90),
+                        minShotDurationMs = minShotDurationMs.coerceIn(200L, 10_000L),
+                    )
+                    val shotCap = DEFAULT_MAX_RETURNED_SHOTS
+                    val cutsMs = JSONArray()
+                    val shotsJson = JSONArray()
+                    for (s in shots) {
+                        if (s.index > 0) cutsMs.put(s.startMs)
+                        if (shotsJson.length() < shotCap) {
+                            shotsJson.put(
+                                JSONObject()
+                                    .put("index", s.index)
+                                    .put("startMs", s.startMs)
+                                    .put("endMs", s.endMs)
+                                    .put("durationMs", s.durationMs)
+                                    .put("score", s.score),
+                            )
+                        }
+                    }
+                    sceneCutsJson = JSONObject().apply {
+                        put("sampledFrames", sceneTimestamps.size)
+                        put("sampleIntervalMs", stepMs)
+                        put("totalShots", shots.size)
+                        if (shots.size > shotCap) put("shotsTruncated", true)
+                        put("cutCount", cutsMs.length())
+                        put("cutsMs", cutsMs)
+                        put("shots", shotsJson)
+                    }
+                } else {
+                    sceneCutsJson = runCatching {
+                        detectSceneCuts(
+                            context = appContext,
+                            source = source,
+                            threshold = threshold,
+                            minShotDurationMs = minShotDurationMs,
+                            maxSamples = maxSamples,
+                            generateSheet = false,
+                        )
+                    }.onFailure { warnings.add("scene_cuts 失败：${it.message}") }.getOrNull()
+                }
+            } else if (wantStrip) {
+                stripJson = generateTimelineStrip(
+                    context = appContext,
+                    source = source,
+                    buckets = buckets,
+                    tileWidth = tileWidth,
+                    columns = columns,
+                    showTimestamps = showTimestamps,
+                    exact = false,
+                    format = format,
+                    quality = quality,
+                    outputPath = outputPath,
+                )
+            } else if (wantCuts) {
+                sceneCutsJson = detectSceneCuts(
+                    context = appContext,
+                    source = source,
+                    threshold = threshold,
+                    minShotDurationMs = minShotDurationMs,
+                    maxSamples = maxSamples,
+                    generateSheet = false,
+                )
+            }
+        } else if (wantStrip || wantCuts) {
+            warnings.add("该素材无有效视频轨，已跳过视频时间轴与分镜检测。")
+        }
+
+        val inspectObj = inspectFuture?.let { fut ->
+            runCatching { fut.get(30L, TimeUnit.SECONDS) }.onFailure { fut.cancel(true) }.getOrNull()
+        }
+        val audioPair = audioFuture?.let { fut ->
+            try {
+                fut.get(ANALYZE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            } catch (err: Throwable) {
+                runCatching { fut.cancel(true) }
+                null to (err.message ?: err::class.java.simpleName)
+            }
+        }
+        val audioJson = audioPair?.first
+        if (audioPair?.second != null) {
+            warnings.add("音频分析未产出结果（可能无音轨）：${audioPair.second}")
+        }
+
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+        return JSONObject().apply {
+            put("source", source)
+            put("mode", "unified_analyze")
+            put("singleVideoPass", wantStrip && wantCuts)
+            put("durationMs", durationMs)
+            put("elapsedMs", elapsedMs)
+            if (inspectObj != null) put("inspect", inspectObj)
+            if (stripJson != null) {
+                put("strip", stripJson)
+                put("path", stripJson.optString("path"))
+                put("hostPath", stripJson.optString("hostPath"))
+            }
+            if (sceneCutsJson != null) put("sceneCuts", sceneCutsJson)
+            if (audioJson != null) put("audio", audioJson)
+            if (warnings.isNotEmpty()) put("warnings", JSONArray(warnings))
+        }
+    }
+
+    private fun renderStripFromBitmaps(
+        appContext: Context,
+        source: String,
+        targetTimes: List<Long>,
+        captured: Array<Pair<Long, Bitmap>?>,
+        safeTileW: Int,
+        safeTileH: Int,
+        columns: Int,
+        showTimestamps: Boolean,
+        format: String,
+        quality: Int,
+        outputPath: String?,
+    ): JSONObject {
+        val validCount = captured.count { it != null }.coerceAtLeast(1)
+        val cols = computeBalancedStripColumns(validCount, columns)
+        val rows = ceil(validCount.toDouble() / cols.toDouble()).toInt().coerceAtLeast(1)
+        val pad = 4
+        val totalW = cols * safeTileW + (cols + 1) * pad
+        val totalH = rows * safeTileH + (rows + 1) * pad
+        val (safeExt, compressFmt, q) = resolveImageFormat(format, quality)
+        val outFile = MediaPathResolver.resolveOutputFile(
+            appContext,
+            outputPath,
+            "analyze_strip_${UUID.randomUUID().toString().take(8)}.$safeExt",
+        )
+        val sheet = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(sheet)
+        canvas.drawColor(Color.rgb(16, 16, 18))
+        val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 0, 0, 0) }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = (safeTileW * 0.085f).coerceIn(13f, 22f)
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+        val fm = textPaint.fontMetrics
+        val tileMeta = JSONArray()
+        var decodedCount = 0
+        try {
+            for (idx in captured.indices) {
+                val entry = captured[idx] ?: continue
+                val (actualMs, bmp) = entry
+                val col = decodedCount % cols
+                val row = decodedCount / cols
+                val left = pad + col * (safeTileW + pad)
+                val top = pad + row * (safeTileH + pad)
+                canvas.drawBitmap(bmp, null, Rect(left, top, left + safeTileW, top + safeTileH), tilePaint)
+                if (showTimestamps) {
+                    val label = String.format(Locale.US, "#%d %.2fs", decodedCount + 1, actualMs / 1000.0)
+                    val tw = textPaint.measureText(label)
+                    val ph = (fm.descent - fm.ascent) + 8f
+                    val rect = RectF(left + 6f, top + 6f, left + 6f + tw + 12f, top + 6f + ph)
+                    canvas.drawRoundRect(rect, 5f, 5f, pillPaint)
+                    canvas.drawText(label, rect.left + 6f, rect.top + 4f - fm.ascent, textPaint)
+                }
+                tileMeta.put(
+                    JSONObject()
+                        .put("requestedMs", targetTimes.getOrNull(idx) ?: actualMs)
+                        .put("actualMs", actualMs),
+                )
+                decodedCount++
+            }
+            outFile.parentFile?.mkdirs()
+            BufferedOutputStream(FileOutputStream(outFile)).use { bos ->
+                sheet.compress(compressFmt, q, bos)
+            }
+            val finalRows = ceil(decodedCount.toDouble() / cols.toDouble()).toInt().coerceAtLeast(1)
+            return JSONObject().apply {
+                put("source", source)
+                put("path", MediaPathResolver.toGuestPath(appContext, outFile))
+                put("hostPath", outFile.absolutePath)
+                put("bytes", outFile.length())
+                put("width", totalW)
+                put("height", totalH)
+                put("columns", cols)
+                put("rows", finalRows)
+                put("count", decodedCount)
+                put("singlePass", true)
+                put("tiles", tileMeta)
             }
         } catch (err: Throwable) {
             runCatching { if (outFile.exists()) outFile.delete() }

@@ -13,17 +13,21 @@ You have two native tools plus the `pimedia` CLI (installed on `PATH` in both Ub
 
 ## 1. `media_library` — Zero-Dependency Gallery, Inspection & Analysis
 All actions work on MediaStore `content://` URIs, `/sdcard/...`, `~/...`, and workspace-relative paths:
-- `list` — Query photos/videos/audio with SQL filters (`kind`, `album`, `query`, `minDurationMs`, `maxDurationMs`, `minWidth`, `afterSec`, `beforeSec`, `sortBy`, `limit`). Pass `limit: 0` for all matches.
-- `albums` — List gallery folders with item counts.
-- `inspect` (alias `probe`) — Exact resolution, fps, codec, bitrate, duration, rotation, color transfer, audio sample rate, and EXIF/XMP metadata (single or batch `sources`).
-- `frames` — Extract exact or keyframe still PNG/JPEG frames from videos **or** static images (`timestampsMs`, `count`, `exact: true`).
-- `strip` — Generate a balanced timestamped timeline contact strip (`buckets`, `columns`, `beatAligned`, `outputDir`).
-- `contact_sheet` — Build a multi-source visual overview sheet (`sources`, `framesPerSource`, `columns`).
-- `scene_cuts` — HSV Bhattacharyya shot boundary & flash-rejected cut detection with optional contact sheet.
-- `scan` — Hardware GPU brightness/motion/sharpness curve over a video (optional `region: { x, y, w, h }` in either normalized `[0..1]` or pixel coordinates).
-- `analyze_audio` — ITU-R BS.1770-5 LUFS loudness, 4x True-Peak, speech-over-music-aware VAD silence/speech intervals (`speechRanges`, `hasSpeechOverMusic`), waveform peaks, bounded `timeline` curve (`maxTimelinePoints`), and Spectral-Flux BPM/beats (supports single `source` or batch `sources[]`).
-- `exif` — Read, update (with full UTF-8/CJK/Emoji XMP support on JPEG/PNG/WebP), or strip metadata.
-- `import` / `save` — Copy gallery items into workspace or export finished renders back into Android Gallery (`album`, `overwrite: true` by default replaces an existing app-owned entry with the same name cleanly instead of creating `name (1).mp4` duplicates).
+- `browse` — One-shot visual gallery browser: runs SQL filtering + 4-way parallel hardware thumbnail sheet (`type`, `album`, `query`, `favoriteOnly`, `minDurationMs`, `afterSec`, `beforeSec`, `limit` def 16). Prefer this with `inlineImage: true` over calling `strip` on multiple videos!
+- `list` — Fast single-table SQL query over photos/videos/audio (`type`: `all|image|video|audio`, `album`, `query`, `minDurationMs`, `maxDurationMs`, `minWidth`, `afterSec`, `beforeSec`, `favoriteOnly`, `sinceGeneration`, `volume`, `sortBy`, `limit` 1..200 + `offset` pagination). Emits `displayWidth`/`displayHeight`, `orientation`, `bucketId`, `relativePath`, `isFavorite`, `captureFrameRate`, `bitrate`, `mediaVersion`, and `generation`.
+- `stats` — Cached MediaStore gallery totals (image/video/audio/favorite/album counts, total size, durations, mounted volumes, and `mediaVersion`/`generation`).
+- `albums` — Cached gallery folders with item counts, `bucketId`, and `relativePath`.
+- `thumbnail` — Instant hardware-cached gallery thumbnails (`source` or batch `sources[]`, `maxWidth`, `inlineImage: true`) via Android `ContentResolver.loadThumbnail()`.
+- `inspect` — Exact resolution, display dimensions, fps, `captureFrameRate`, codec, bitrate, duration, rotation, HDR `ColorInfo`, video/photo GPS (when `ACCESS_MEDIA_LOCATION` is held), audio ID3 tags, and EXIF/XMP metadata (single `source` or 4-way parallel batch `sources[]`, fingerprint-cached).
+- `analyze` — **Single hardware-pass** full video dossier (`include`: `["inspect","strip","scene_cuts","audio"]`, `inlineImage: true`). Computes metadata, timeline strip, HSV scene cuts, and BS.1770-5 audio metrics simultaneously without decoding the video 3 times.
+- `frames` — Extract keyframe or exact still PNG/JPEG/WebP frames from videos **or** static images (`timestampsMs`, `intervalMs`, `exact`, `maxWidth`, or batch `sources[]`/`items[]`).
+- `strip` — Generate a balanced timestamped timeline contact strip (`buckets`, `columns`, `beatAligned`, `exact` def `false`, `outputDir`). Avoid issuing parallel `strip` calls across multiple clips — use `browse` or `contact_sheet(sources=[...])` instead.
+- `contact_sheet` — Build a multi-source visual overview sheet (`sources`, `framesPerSource`, `columns`, 4-way parallel hardware thumbnails) or single-video grid.
+- `scene_cuts` — Hardware `FrameDropEffect` + HSV Bhattacharyya shot boundary detection with optional zero-second-pass midpoint contact sheet (`contactSheet: true`).
+- `scan` — Hardware GPU brightness/motion/sharpness anomaly scan over a video (optional `region: { x, y, w, h }` in normalized `[0..1]` or pixel coordinates; `stepMs: 0` scans every frame).
+- `analyze_audio` — ITU-R BS.1770-5 LUFS loudness, 4x True-Peak, speech-over-music-aware VAD (`speechRanges`, `hasSpeechOverMusic`), waveform peaks, bounded `timeline` curve (`maxTimelinePoints`), and Spectral-Flux BPM/beats (single `source` or 2-way parallel batch `sources[]`, fingerprint-cached).
+- `exif` — Read, update (with full UTF-8/CJK/Emoji XMP support on JPEG/PNG/WebP), or strip metadata (`stripAll: true`, `inPlace: true`).
+- `import` / `save` — Copy gallery items into workspace or export finished renders back into Android Gallery (`album`, `overwrite: true` by default replaces an existing app-owned entry cleanly instead of creating `name (1).mp4` duplicates).
 
 ## 2. `studio` — 3-Tier Media3 Hardware + HyperFrames Studio
 Unified engine for **both** HyperFrames HTML/CSS/SVG/WebGL projects **and** declarative Media3 Timeline JSON:
@@ -45,12 +49,12 @@ Run directly from bash for scripting, project scaffolding, offline HyperFrames r
 - `pimedia catalog --query "<intent>" [--tag <tag>] [--type component|block|example] --json`
 - `pimedia add <name> [destDir] --json` — Installs any of the **456 bundled offline** components/blocks/examples in ~25 ms (no internet required).
 - `pimedia themes` / `pimedia theme <bold|editorial|neutral> [destDir]`
-- `pimedia sfx list` / `pimedia sfx path <name>` — 19 bundled offline MP3 sound effects.
+- `pimedia sfx list` / `pimedia sfx path <name>` — Bundled offline MP3 sound effects.
 - `pimedia check|still|preview|render|pdf <projectDir|index.html|timeline.json>` (supports multi-timestamp `pimedia still --at 0.5s,1.5s,3.0s -o stillsDir`, `--target-size-mb <N>`, and `--vars '{...}'`; `render`/`preview`/`still` surface any deprecation `warnings` & `issues` directly in the response).
-- `pimedia media list|albums|probe|frames|strip|contact-sheet|scene-cuts|scan|analyze-audio|exif|import|save`
+- `pimedia media browse|list|stats|albums|thumbnail|probe|analyze|frames|strip|contact-sheet|scene-cuts|scan|analyze-audio|exif|import|save`
 
 ## Related Skills
 - `/hyperframes` — Authoring deterministic HTML/CSS/SVG/GSAP/Lottie/Canvas/WebGL videos, craft & review guides, frame presets, themes, runtimes.
 - `/hyperframes-registry` — Searching & wiring the 456 bundled offline HyperFrames blocks, components, and examples.
-- `/media-audio-sfx` — 19 bundled offline SFX, BGM/mixing/ducking, loudness/BPM analysis, and CSS/SVG visual look recipes.
+- `/media-audio-sfx` — Bundled offline SFX, BGM/mixing/ducking, loudness/BPM analysis, and CSS/SVG visual look recipes.
 - `/reverse-any-video` — Frame-by-frame analysis and recreation of reference videos using `media_library` + `studio`.

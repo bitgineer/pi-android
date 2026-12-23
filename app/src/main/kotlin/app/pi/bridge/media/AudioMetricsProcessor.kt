@@ -284,6 +284,7 @@ class AudioMetricsAnalyzerProcessor(
     private val waveformBuckets: Int = 96,
     private val computeBeats: Boolean = true,
     private val speechDetectionMode: String = "auto",
+    private val sinkOnly: Boolean = false,
 ) : BasePcmAudioProcessor() {
 
     private var loudnessMeter: AudioDspMath.ItuBs1770LoudnessMeter? = null
@@ -291,6 +292,8 @@ class AudioMetricsAnalyzerProcessor(
     private var silenceDetector: AudioDspMath.SilenceSpeechDetector? = null
     private var beatDetector: AudioDspMath.SpectralFluxBeatDetector? = null
     private var frameScratch = DoubleArray(2)
+    private var shortChunk = ShortArray(4096)
+    private var floatChunk = FloatArray(4096)
 
     private var totalFrames = 0L
     private var maxSamplePeak = 0.0
@@ -335,47 +338,118 @@ class AudioMetricsAnalyzerProcessor(
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
-        val frameBytes = channels * bytesPerSample()
+        val chCount = channels
+        val bps = bytesPerSample()
+        val frameBytes = chCount * bps
         val frames = remaining / frameBytes
         if (frames <= 0) return
+        val consumeBytes = frames * frameBytes
 
-        val out = replaceOutputBuffer(frames * frameBytes)
+        // In sinkOnly mode (ExperimentalAnalyzerModeFactory DroppingEncoder), consume the input
+        // buffer directly without allocating or copying output samples. In passthrough mode,
+        // bulk-copy raw bytes via native ByteBuffer.put() instead of per-sample Double->Short math.
+        val startPos = inputBuffer.position()
+        if (!sinkOnly) {
+            val out = replaceOutputBuffer(consumeBytes)
+            val slice = inputBuffer.duplicate()
+            slice.limit(startPos + consumeBytes)
+            out.put(slice)
+            out.flip()
+        }
+
         val lMeter = loudnessMeter
         val sDet = silenceDetector
         val bDet = beatDetector
+        val invCh = 1.0 / chCount.toDouble()
+        val sampleCount = frames * chCount
+        val scratch = frameScratch
+        val tpArray = truePeaks
 
-        for (f in 0 until frames) {
-            var monoSum = 0.0
-            for (ch in 0 until channels) {
-                val s = readNormalizedSample(inputBuffer)
-                writeNormalizedSample(out, s)
-                frameScratch[ch] = s
-                val a = abs(s)
-                if (a > maxSamplePeak) maxSamplePeak = a
-                val tp = truePeaks[ch].processSamplePeak(s)
-                if (tp > maxTruePeak) maxTruePeak = tp
-                val sq = s * s
-                totalSumSq += sq
-                totalSamples++
-                curHopSumSq += sq
-                curHopDcSum += s
-                if (a > curHopPeak) curHopPeak = a
-                if (a >= 0.999) curHopClipped++
-                curHopSamples++
-                monoSum += s
+        if (isFloatPcm) {
+            val fb = inputBuffer.asFloatBuffer()
+            var offset = 0
+            while (offset < sampleCount) {
+                val maxFramesChunk = (floatChunk.size / chCount).coerceAtLeast(1)
+                val chunkFrames = minOf(maxFramesChunk, (sampleCount - offset) / chCount)
+                val chunkSamples = chunkFrames * chCount
+                fb.get(floatChunk, 0, chunkSamples)
+                var idx = 0
+                for (f in 0 until chunkFrames) {
+                    var monoSum = 0.0
+                    for (ch in 0 until chCount) {
+                        val raw = floatChunk[idx++].toDouble()
+                        val s = if (raw.isNaN() || raw.isInfinite()) 0.0 else raw.coerceIn(-16.0, 16.0)
+                        scratch[ch] = s
+                        val a = abs(s)
+                        if (a > maxSamplePeak) maxSamplePeak = a
+                        val tp = tpArray[ch].processSamplePeakGated(s, maxTruePeak)
+                        if (tp > maxTruePeak) maxTruePeak = tp
+                        val sq = s * s
+                        totalSumSq += sq
+                        totalSamples++
+                        curHopSumSq += sq
+                        curHopDcSum += s
+                        if (a > curHopPeak) curHopPeak = a
+                        if (a >= 0.999) curHopClipped++
+                        curHopSamples++
+                        monoSum += s
+                    }
+                    val mono = monoSum * invCh
+                    lMeter?.pushFrame(scratch)
+                    sDet?.pushMonoSample(mono)
+                    bDet?.pushMonoSample(mono)
+                    totalFrames++
+                    curHopFrames++
+                    if (curHopFrames >= hopSizeFrames) {
+                        flushTimelineHop()
+                    }
+                }
+                offset += chunkSamples
             }
-            val mono = monoSum / channels.toDouble()
-            lMeter?.pushFrame(frameScratch)
-            sDet?.pushMonoSample(mono)
-            bDet?.pushMonoSample(mono)
-            totalFrames++
-            curHopFrames++
-            if (curHopFrames >= hopSizeFrames) {
-                flushTimelineHop()
+        } else {
+            val sb = inputBuffer.asShortBuffer()
+            var offset = 0
+            val inv32768 = 1.0 / 32768.0
+            while (offset < sampleCount) {
+                val maxFramesChunk = (shortChunk.size / chCount).coerceAtLeast(1)
+                val chunkFrames = minOf(maxFramesChunk, (sampleCount - offset) / chCount)
+                val chunkSamples = chunkFrames * chCount
+                sb.get(shortChunk, 0, chunkSamples)
+                var idx = 0
+                for (f in 0 until chunkFrames) {
+                    var monoSum = 0.0
+                    for (ch in 0 until chCount) {
+                        val s = shortChunk[idx++].toDouble() * inv32768
+                        scratch[ch] = s
+                        val a = abs(s)
+                        if (a > maxSamplePeak) maxSamplePeak = a
+                        val tp = tpArray[ch].processSamplePeakGated(s, maxTruePeak)
+                        if (tp > maxTruePeak) maxTruePeak = tp
+                        val sq = s * s
+                        totalSumSq += sq
+                        totalSamples++
+                        curHopSumSq += sq
+                        curHopDcSum += s
+                        if (a > curHopPeak) curHopPeak = a
+                        if (a >= 0.999) curHopClipped++
+                        curHopSamples++
+                        monoSum += s
+                    }
+                    val mono = monoSum * invCh
+                    lMeter?.pushFrame(scratch)
+                    sDet?.pushMonoSample(mono)
+                    bDet?.pushMonoSample(mono)
+                    totalFrames++
+                    curHopFrames++
+                    if (curHopFrames >= hopSizeFrames) {
+                        flushTimelineHop()
+                    }
+                }
+                offset += chunkSamples
             }
         }
+        inputBuffer.position(startPos + consumeBytes)
         processedFrames += frames
-        out.flip()
     }
 
     private fun flushTimelineHop() {

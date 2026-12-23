@@ -2,18 +2,21 @@
  * Built-in Pi extension (`builtin:pi-android-bridge`) — Media Architecture v4.
  *
  * 4 focused native Android tools across 4 opt-in capability groups:
- *  - `media_library`    [direct]   MediaStore list (with duration/width/date SQL filters)/albums, batch inspect, EXIF/XMP edit/strip, frames (video+image), timeline strip, contact_sheet, scene_cuts, GPU scan, BS.1770-5 analyze_audio, import, save
- *  - `studio`           [direct]   3-Tier Media3 1.11 hardware pipeline + HyperFrames WebView OES (check / still / preview / render / pdf / cache_clear): lossless passthrough, hardware decode/mix/encode, HTML/CSS/SVG/WebGL OES overlay, in-pipeline verifyFrames
- *  - `android_shizuku`  [direct]   Full Android shell via official Shizuku UserService (ADB/root, packages, props)
- *  - `web_browser`      [direct]   Dual-mode Chromium WebView browser (headless background + interactive foreground takeover, open, eval, click, type, scroll, extract, screenshot, pdf, network, cookies, request_user, close)
+ *  - `media_library`    [direct]   MediaStore list/browse/stats/albums/thumbnails, batch inspect, EXIF/XMP edit/strip, frames, strip, unified single-pass analyze, contact_sheet, scene_cuts, GPU scan, BS.1770-5 analyze_audio, import, save
+ *  - `studio`           [direct]   3-Tier Media3 1.11 hardware pipeline + HyperFrames WebView OES (check / still / preview / render / pdf / cache_clear)
+ *  - `android_shizuku`  [direct]   Full Android shell via official Shizuku UserService (ADB/root, packages, props, settings, appops, permissions, services)
+ *  - `web_browser`      [direct]   Dual-mode Chromium WebView browser (headless background + interactive foreground takeover)
  *
- * Also exposes the 5 bundled media skills via `resources_discover` (zero recursive PRoot crawl)
- * ONLY when at least one media/studio capability is active.
+ * Also exposes the capability-bound bundled media skills via `resources_discover` (zero recursive PRoot crawl).
  */
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
+	formatSize,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -83,12 +86,35 @@ const MEDIA_NAMESPACE = {
 
 const MediaOutputSchema = Type.Object(
 	{
+		mode: Type.Optional(Type.String()),
 		path: Type.Optional(Type.String()),
 		hostPath: Type.Optional(Type.String()),
 		bytes: Type.Optional(Type.Number()),
 		count: Type.Optional(Type.Number()),
+		totalCount: Type.Optional(Type.Number()),
+		imageCount: Type.Optional(Type.Number()),
+		videoCount: Type.Optional(Type.Number()),
+		audioCount: Type.Optional(Type.Number()),
+		favoriteCount: Type.Optional(Type.Number()),
+		albumCount: Type.Optional(Type.Number()),
+		totalSizeBytes: Type.Optional(Type.Number()),
+		durationMs: Type.Optional(Type.Number()),
+		mediaVersion: Type.Optional(Type.String()),
+		generation: Type.Optional(Type.Number()),
+		partialAccess: Type.Optional(Type.Boolean()),
 		items: Type.Optional(Type.Array(Type.Any())),
+		albums: Type.Optional(Type.Array(Type.Any())),
 		frames: Type.Optional(Type.Array(Type.Any())),
+		thumbnails: Type.Optional(Type.Array(Type.Any())),
+		shots: Type.Optional(Type.Array(Type.Any())),
+		cutsMs: Type.Optional(Type.Array(Type.Number())),
+		inspect: Type.Optional(Type.Any()),
+		strip: Type.Optional(Type.Any()),
+		sceneCuts: Type.Optional(Type.Any()),
+		audio: Type.Optional(Type.Any()),
+		integratedLufs: Type.Optional(Type.Number()),
+		bpm: Type.Optional(Type.Number()),
+		exif: Type.Optional(Type.Any()),
 		warnings: Type.Optional(Type.Array(Type.String())),
 	},
 	{ additionalProperties: true },
@@ -176,12 +202,37 @@ const WebOutputSchema = Type.Object(
 	{ additionalProperties: true },
 );
 
-const MediaLibraryParams = Type.Object(
+const FrameItemSpec = Type.Object({
+	source: Type.String({ description: "Video/image path or content:// URI" }),
+	timestampsMs: Type.Optional(Type.Array(Type.Number(), { description: "Target frame timestamps in ms" })),
+	intervalMs: Type.Optional(Type.Number({ description: "Uniform sample interval in ms" })),
+	exact: Type.Optional(Type.Boolean({ description: "Frame-accurate decode instead of nearest sync frame" })),
+	maxWidth: Type.Optional(Type.Number({ description: "Max output width in px (128..3840)" })),
+	format: Type.Optional(StringEnum(["jpg", "png", "webp"] as const)),
+	quality: Type.Optional(Type.Number({ description: "Encoder quality 1..100" })),
+	thumbnail: Type.Optional(Type.Boolean({ description: "Extract single representative thumbnail" })),
+});
+
+const ScanRegionSpec = Type.Object(
 	{
-		action: StringEnum([
+		x: Type.Number({ description: "Left coordinate in [0..1] or pixels" }),
+		y: Type.Number({ description: "Top coordinate in [0..1] or pixels" }),
+		w: Type.Number({ description: "Region width in [0..1] or pixels" }),
+		h: Type.Number({ description: "Region height in [0..1] or pixels" }),
+	},
+	{ description: "scan: crop box {x,y,w,h} in normalized [0..1] or pixels (omit for full frame)" },
+);
+
+const MediaLibraryParams = Type.Object({
+	action: StringEnum(
+		[
 			"list",
+			"browse",
+			"thumbnail",
+			"stats",
 			"albums",
 			"inspect",
+			"analyze",
 			"exif",
 			"frames",
 			"strip",
@@ -191,76 +242,84 @@ const MediaLibraryParams = Type.Object(
 			"scan",
 			"import",
 			"save",
-		] as const),
-		source: Type.Optional(Type.String({ description: "path or content:// URI" })),
-		sources: Type.Optional(Type.Array(Type.String(), { description: "batch inspect/frames/contact_sheet/analyze_audio" })),
-		items: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()), { description: "frames: [{source,timestampsMs?,exact?,maxWidth?}]" })),
-		type: Type.Optional(StringEnum(["all", "video", "image", "audio"] as const)),
-		query: Type.Optional(Type.String()),
-		album: Type.Optional(Type.String()),
-		limit: Type.Optional(Type.Number()),
-		offset: Type.Optional(Type.Number()),
-		sortBy: Type.Optional(StringEnum(["dateModified", "dateAdded", "dateTaken", "name", "size", "duration"] as const)),
-		sortOrder: Type.Optional(StringEnum(["desc", "asc"] as const)),
-		minDurationMs: Type.Optional(Type.Number({ description: "list: minimum media duration ms" })),
-		maxDurationMs: Type.Optional(Type.Number({ description: "list: maximum media duration ms" })),
-		minWidth: Type.Optional(Type.Number({ description: "list: minimum pixel width" })),
-		afterSec: Type.Optional(Type.Number({ description: "list: modified after unix sec" })),
-		beforeSec: Type.Optional(Type.Number({ description: "list: modified before unix sec" })),
-		stripAll: Type.Optional(Type.Boolean({ description: "exif: strip GPS/device/XMP/JPEG COM" })),
-		inPlace: Type.Optional(Type.Boolean({ description: "exif: overwrite source file in-place instead of writing exif_<name>" })),
-		tags: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "exif map (UTF-8 via XMP, supports common/Chinese aliases); omit tags & stripAll to read EXIF" })),
-		outputPath: Type.Optional(Type.String()),
-		outputDir: Type.Optional(Type.String()),
-		destPath: Type.Optional(Type.String()),
-		displayName: Type.Optional(Type.String()),
-		timestampsMs: Type.Optional(Type.Array(Type.Number())),
-		strictTimestamps: Type.Optional(Type.Boolean()),
-		failOnMissing: Type.Optional(Type.Boolean()),
-		intervalMs: Type.Optional(Type.Number()),
-		thumbnail: Type.Optional(Type.Boolean()),
-		exact: Type.Optional(Type.Boolean()),
-		async: Type.Optional(Type.Boolean()),
-		maxWidth: Type.Optional(Type.Number()),
-		format: Type.Optional(StringEnum(["jpg", "png", "webp"] as const)),
-		quality: Type.Optional(Type.Number({ description: "1..100" })),
-		inlineImage: Type.Optional(Type.Boolean()),
-		buckets: Type.Optional(Type.Number({ description: "strip: 2..48 (def 12)" })),
-		beatAligned: Type.Optional(Type.Boolean()),
-		measureLuma: Type.Optional(Type.Boolean()),
-		columns: Type.Optional(Type.Number()),
-		rows: Type.Optional(Type.Number()),
-		tileWidth: Type.Optional(Type.Number()),
-		showTimestamps: Type.Optional(Type.Boolean()),
-		framesPerSource: Type.Optional(Type.Number()),
-		startMs: Type.Optional(Type.Number()),
-		endMs: Type.Optional(Type.Number()),
-		computeBeats: Type.Optional(Type.Boolean()),
-		summary: Type.Optional(Type.Boolean({ description: "analyze_audio: compact (def true)" })),
-		maxBeats: Type.Optional(Type.Number()),
-		maxOnsets: Type.Optional(Type.Number()),
-		speechDetectionMode: Type.Optional(StringEnum(["auto", "energy"] as const)),
-		threshold: Type.Optional(Type.Number({ description: "scene_cuts 0.1..0.9 (def 0.36)" })),
-		sampleIntervalMs: Type.Optional(Type.Number()),
-		maxSamples: Type.Optional(Type.Number({ description: "scan/scene_cuts max returned samples (def 180)" })),
-		minShotDurationMs: Type.Optional(Type.Number()),
-		contactSheet: Type.Optional(Type.Boolean()),
-		compact: Type.Optional(Type.Boolean({ description: "inspect(sources): compact probe rows" })),
-		timeline: Type.Optional(Type.Boolean({ description: "analyze_audio: bounded LUFS/peak/clip/DC curve+anomalies" })),
-		maxTimelinePoints: Type.Optional(Type.Number({ description: "analyze_audio(timeline): max curve points 16..1000 (def 120 summary / 240 full)" })),
-		overwrite: Type.Optional(Type.Boolean({ description: "save: replace existing app-owned gallery entry with same displayName (def true)" })),
-		stepMs: Type.Optional(Type.Any({ description: "scan: ms or 'everyFrame' (def 33)" })),
-		region: Type.Optional(Type.Any({ description: "scan: 'full' or {x,y,w,h} normalized [0..1] or pixels" })),
-		detectors: Type.Optional(Type.Array(StringEnum(["black", "freeze", "scene"] as const))),
-		zThreshold: Type.Optional(Type.Number({ description: "scan: anomaly z-score (def 3.5)" })),
-	},
-	{ additionalProperties: true },
-);
+		] as const,
+		{ description: "Operation to perform (prefer browse for gallery overview, analyze for single-video inspection)" },
+	),
+	source: Type.Optional(Type.String({ description: "Local path or MediaStore content:// URI" })),
+	sources: Type.Optional(Type.Array(Type.String(), { description: "Batch sources for inspect/thumbnail/frames/contact_sheet/analyze_audio" })),
+	items: Type.Optional(Type.Array(FrameItemSpec, { description: "frames: per-source extraction specs" })),
+	type: Type.Optional(StringEnum(["all", "video", "image", "audio"] as const, { description: "list/browse/albums: media type filter" })),
+	query: Type.Optional(Type.String({ description: "list/browse: display name substring filter" })),
+	album: Type.Optional(Type.String({ description: "list/browse/import/save: album or folder name" })),
+	limit: Type.Optional(Type.Number({ description: "list/browse: max items returned (def 40 list, 16 browse)" })),
+	offset: Type.Optional(Type.Number({ description: "list/browse: SQL pagination offset (def 0)" })),
+	sortBy: Type.Optional(StringEnum(["dateModified", "dateAdded", "dateTaken", "name", "size", "duration"] as const)),
+	sortOrder: Type.Optional(StringEnum(["desc", "asc"] as const)),
+	minDurationMs: Type.Optional(Type.Number({ description: "list/browse: minimum duration in ms" })),
+	maxDurationMs: Type.Optional(Type.Number({ description: "list/browse: maximum duration in ms" })),
+	minWidth: Type.Optional(Type.Number({ description: "list/browse: minimum pixel width or height" })),
+	afterSec: Type.Optional(Type.Number({ description: "list/browse: modified after Unix timestamp (sec)" })),
+	beforeSec: Type.Optional(Type.Number({ description: "list/browse: modified before Unix timestamp (sec)" })),
+	favoriteOnly: Type.Optional(Type.Boolean({ description: "list/browse: return only favorited gallery items (API 30+)" })),
+	sinceGeneration: Type.Optional(Type.Number({ description: "list/browse: incremental sync after MediaStore generation (API 30+)" })),
+	volume: Type.Optional(Type.String({ description: "list/stats: MediaStore volume name (def external)" })),
+	include: Type.Optional(
+		Type.Array(StringEnum(["inspect", "strip", "scene_cuts", "audio"] as const), {
+			description: "analyze: sections to compute in one pass (def all 4)",
+		}),
+	),
+	stripAll: Type.Optional(Type.Boolean({ description: "exif: strip GPS, camera, XMP, and JPEG comments" })),
+	inPlace: Type.Optional(Type.Boolean({ description: "exif: overwrite workspace file in-place instead of copying" })),
+	tags: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "exif: tag map to write (UTF-8 via XMP); omit tags & stripAll to read" })),
+	outputPath: Type.Optional(Type.String({ description: "Output file path for sheet/strip/exif/import" })),
+	outputDir: Type.Optional(Type.String({ description: "Output directory for frames/thumbnail/strip/import" })),
+	destPath: Type.Optional(Type.String({ description: "import/save: destination file path or name" })),
+	displayName: Type.Optional(Type.String({ description: "import/save: output display filename" })),
+	timestampsMs: Type.Optional(Type.Array(Type.Number(), { description: "frames/strip/contact_sheet: explicit timestamps in ms" })),
+	strictTimestamps: Type.Optional(Type.Boolean({ description: "frames: error instead of clamping out-of-range timestamps" })),
+	failOnMissing: Type.Optional(Type.Boolean({ description: "frames: error if any requested frame fails to decode" })),
+	intervalMs: Type.Optional(Type.Number({ description: "frames: uniform sampling interval in ms" })),
+	thumbnail: Type.Optional(Type.Boolean({ description: "frames: extract representative video thumbnail" })),
+	exact: Type.Optional(Type.Boolean({ description: "Frame-accurate decode (def false for strip/contact_sheet)" })),
+	async: Type.Optional(Type.Boolean({ description: "frames/save: execute as background job with progress" })),
+	maxWidth: Type.Optional(Type.Number({ description: "frames/thumbnail/scan: max width px" })),
+	format: Type.Optional(StringEnum(["jpg", "png", "webp"] as const, { description: "Output image format (def jpg)" })),
+	quality: Type.Optional(Type.Number({ description: "Image encoder quality 1..100" })),
+	inlineImage: Type.Optional(Type.Boolean({ description: "Attach output image(s) inline for visual inspection" })),
+	buckets: Type.Optional(Type.Number({ description: "strip/analyze: number of timeline tiles 2..48 (def 12)" })),
+	beatAligned: Type.Optional(Type.Boolean({ description: "strip: align tiles to detected audio beats" })),
+	measureLuma: Type.Optional(Type.Boolean({ description: "strip: compute per-tile luminance stats" })),
+	columns: Type.Optional(Type.Number({ description: "Grid columns for browse/strip/contact_sheet/analyze" })),
+	rows: Type.Optional(Type.Number({ description: "Grid rows for single-video contact_sheet" })),
+	tileWidth: Type.Optional(Type.Number({ description: "Tile width px for browse/strip/contact_sheet/analyze" })),
+	showTimestamps: Type.Optional(Type.Boolean({ description: "Draw index/timestamp badges on tiles (def true)" })),
+	framesPerSource: Type.Optional(Type.Number({ description: "contact_sheet: sampled frames per source (def 1 batch)" })),
+	startMs: Type.Optional(Type.Number({ description: "Window start time in ms" })),
+	endMs: Type.Optional(Type.Number({ description: "Window end time in ms" })),
+	computeBeats: Type.Optional(Type.Boolean({ description: "analyze_audio/analyze: detect BPM and beat grid (def true)" })),
+	summary: Type.Optional(Type.Boolean({ description: "analyze_audio: return compact summary (def true)" })),
+	maxBeats: Type.Optional(Type.Number({ description: "analyze_audio: max beat timestamps returned" })),
+	maxOnsets: Type.Optional(Type.Number({ description: "analyze_audio: max onset timestamps returned" })),
+	speechDetectionMode: Type.Optional(StringEnum(["auto", "energy"] as const, { description: "analyze_audio: VAD mode (def auto)" })),
+	threshold: Type.Optional(Type.Number({ description: "scene_cuts/analyze: cut threshold 0.1..0.9 (def 0.36)" })),
+	sampleIntervalMs: Type.Optional(Type.Number({ description: "scene_cuts: sampling interval in ms" })),
+	maxSamples: Type.Optional(Type.Number({ description: "scan/scene_cuts/analyze: max samples (def 180)" })),
+	minShotDurationMs: Type.Optional(Type.Number({ description: "scene_cuts/analyze: min shot duration ms (def 800)" })),
+	contactSheet: Type.Optional(Type.Boolean({ description: "scene_cuts: also stitch shot-midpoint sheet in Pass-1" })),
+	compact: Type.Optional(Type.Boolean({ description: "inspect(sources): compact probe rows" })),
+	timeline: Type.Optional(Type.Boolean({ description: "analyze_audio: include bounded LUFS/peak curve & anomalies" })),
+	maxTimelinePoints: Type.Optional(Type.Number({ description: "analyze_audio(timeline): max points 16..1000 (def 120)" })),
+	overwrite: Type.Optional(Type.Boolean({ description: "save: replace existing app-owned entry (def true)" })),
+	stepMs: Type.Optional(Type.Number({ description: "scan: sample interval ms, 0 = every frame (def 33)" })),
+	region: Type.Optional(ScanRegionSpec),
+	detectors: Type.Optional(Type.Array(StringEnum(["black", "freeze", "scene"] as const), { description: "scan: detectors to run" })),
+	zThreshold: Type.Optional(Type.Number({ description: "scan: anomaly z-score threshold (def 3.5)" })),
+});
 
 const StudioParams = Type.Object(
 	{
 		action: StringEnum(["check", "still", "preview", "render", "pdf", "cache_clear"] as const, {
-			description: "check=validate+plan tier, still=single frame PNG/JPG, preview=fast 720p/24fps MP4, render=full hardware encode, pdf=vector PDF, cache_clear=clear segment LRU",
+			description: "check=plan tier, still=frame, preview=720p MP4, render=full HW encode, pdf=PDF, cache_clear=clear LRU",
 		}),
 		html: Type.Optional(Type.String({ description: "Inline HyperFrames HTML document" })),
 		htmlPath: Type.Optional(Type.String({ description: "Path to HyperFrames index.html or project directory" })),
@@ -268,18 +327,18 @@ const StudioParams = Type.Object(
 		variables: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "Template variable substitutions for {{key}}" })),
 		clips: Type.Optional(
 			Type.Array(Type.Record(Type.String(), Type.Any()), {
-				description: "Timeline JSON video/image clips [{source,inMs/startMs?,outMs/endMs?,durationMs?,speed?,muteAudio?,gain?}]",
+				description: "Timeline clips [{source, inMs/startMs?, outMs/endMs?, durationMs?, speed?, muteAudio?, gain?}]",
 			}),
 		),
 		audioTracks: Type.Optional(
 			Type.Array(Type.Record(Type.String(), Type.Any()), {
-				description: "Audio tracks [{source,startMs?,endMs?,timelineStartMs?,gain?,fadeInMs?,fadeOutMs?,loop?,autoDuck?,duckWindows?:[[startMs,endMs],...]}]",
+				description: "Audio tracks [{source,startMs?,endMs?,timelineStartMs?,gain?,fadeInMs?,fadeOutMs?,loop?,autoDuck?,duckWindows?}]",
 			}),
 		),
-		width: Type.Optional(Type.Number()),
-		height: Type.Optional(Type.Number()),
-		fps: Type.Optional(Type.Number()),
-		durationMs: Type.Optional(Type.Number()),
+		width: Type.Optional(Type.Number({ description: "Output width px" })),
+		height: Type.Optional(Type.Number({ description: "Output height px" })),
+		fps: Type.Optional(Type.Number({ description: "Output frame rate" })),
+		durationMs: Type.Optional(Type.Number({ description: "Target duration in ms" })),
 		timeMs: Type.Optional(Type.Number({ description: "still: timestamp in ms (def 0)" })),
 		quality: Type.Optional(Type.Any({ description: "render: 'fast'|'balanced'|'high'|'master'; still: 1..100" })),
 		targetSizeMb: Type.Optional(Type.Number({ description: "Optional target output size in MB" })),
@@ -287,17 +346,17 @@ const StudioParams = Type.Object(
 		bitrate: Type.Optional(Type.Number({ description: "Target video bitrate bps" })),
 		container: Type.Optional(StringEnum(["mp4", "fmp4", "m4a", "aac", "ogg", "webm", "wav"] as const)),
 		format: Type.Optional(StringEnum(["png", "jpg", "webp", "pdf"] as const)),
-		sync: Type.Optional(Type.Boolean({ description: "render/preview: wait synchronously instead of returning a background jobId" })),
+		sync: Type.Optional(Type.Boolean({ description: "render/preview: wait synchronously instead of background job" })),
 		verifyFrames: Type.Optional(Type.Any({ description: "In-pipeline self-check frames: count (1..6), true, or [ms,...]" })),
 		useCache: Type.Optional(Type.Boolean({ description: "Reuse 180MB segment LRU cache (def true)" })),
 		inlineImage: Type.Optional(Type.Boolean({ description: "Attach still or verifyFrames inline as ImageContent" })),
-		outputPath: Type.Optional(Type.String()),
-		saveToGallery: Type.Optional(Type.Boolean()),
-		overwrite: Type.Optional(Type.Boolean({ description: "saveToGallery: replace existing app-owned gallery entry with same name (def true)" })),
-		album: Type.Optional(Type.String()),
+		outputPath: Type.Optional(Type.String({ description: "Custom output file path" })),
+		saveToGallery: Type.Optional(Type.Boolean({ description: "Also publish output to Android Gallery" })),
+		overwrite: Type.Optional(Type.Boolean({ description: "saveToGallery: replace existing app-owned entry (def true)" })),
+		album: Type.Optional(Type.String({ description: "saveToGallery: destination album name" })),
 		pageSize: Type.Optional(StringEnum(["a4", "letter", "legal", "a3", "a5"] as const)),
-		landscape: Type.Optional(Type.Boolean()),
-		marginMm: Type.Optional(Type.Number()),
+		landscape: Type.Optional(Type.Boolean({ description: "pdf: landscape orientation" })),
+		marginMm: Type.Optional(Type.Number({ description: "pdf: page margin in mm" })),
 	},
 	{ additionalProperties: true },
 );
@@ -329,13 +388,13 @@ const ShizukuParams = Type.Object({
 	namespace: Type.Optional(
 		StringEnum(["system", "secure", "global"] as const, { description: "settings: namespace" }),
 	),
-	packageName: Type.Optional(Type.String({ description: "appops/permission: target package (omit on permission check to query Shizuku server)" })),
+	packageName: Type.Optional(Type.String({ description: "appops/permission: target package (omit on check for server)" })),
 	appOp: Type.Optional(Type.String({ description: "appops: op name (e.g. RUN_IN_BACKGROUND, SYSTEM_ALERT_WINDOW)" })),
 	mode: Type.Optional(
 		StringEnum(["allow", "ignore", "deny", "default", "foreground"] as const, { description: "appops set: target mode" }),
 	),
-	permission: Type.Optional(Type.String({ description: "permission: Android permission name (e.g. android.permission.DUMP)" })),
-	service: Type.Optional(Type.String({ description: "services: specific binder service name to probe via ShizukuBinderWrapper (e.g. package, activity)" })),
+	permission: Type.Optional(Type.String({ description: "permission: Android permission (e.g. android.permission.DUMP)" })),
+	service: Type.Optional(Type.String({ description: "services: binder service name to probe (e.g. package, activity)" })),
 });
 
 const CookieEntrySpec = Type.Object({
@@ -403,7 +462,7 @@ const WebBrowserParams = Type.Object({
 			"close",
 		] as const,
 		{
-			description: "Browser action (snapshot returns compact ARIA ref tree e1/e2... across DOM, Shadow DOM, and same-origin iframes)",
+			description: "Browser action (snapshot returns ARIA refs e1/e2 across DOM, Shadow DOM, and same-origin iframes)",
 		},
 	),
 	sessionId: Type.Optional(Type.String({ description: "Target tab ID (omit to use active tab)" })),
@@ -412,56 +471,56 @@ const WebBrowserParams = Type.Object({
 	reason: Type.Optional(Type.String({ description: "request_user: short instruction shown to user (login/CAPTCHA/2FA)" })),
 	html: Type.Optional(Type.String({ description: "open: inline HTML document" })),
 	htmlPath: Type.Optional(Type.String({ description: "open: local HTML file path" })),
-	script: Type.Optional(Type.String({ description: "eval: JS expression/body (awaits Promises; wakes immediately on navigation)" })),
-	ref: Type.Optional(Type.String({ description: "click/hover/check/uncheck/type/select/press_key/drag/scroll/download/upload: snapshot element ref (e.g. 'e5')" })),
-	selector: Type.Optional(Type.String({ description: "CSS selector (auto-searches same-origin iframes; supports '>>>' for Shadow/iframe)" })),
+	script: Type.Optional(Type.String({ description: "eval: JS expression/body (awaits Promises; wakes on navigation)" })),
+	ref: Type.Optional(Type.String({ description: "Element ref from snapshot (e.g. 'e5') for interaction/upload/download" })),
+	selector: Type.Optional(Type.String({ description: "CSS selector (searches same-origin iframes; '>>>' pierces Shadow DOM)" })),
 	targetRef: Type.Optional(Type.String({ description: "drag: destination element ref" })),
 	targetSelector: Type.Optional(Type.String({ description: "drag: destination CSS selector" })),
 	fromX: Type.Optional(Type.Number({ description: "drag: start X coordinate" })),
 	fromY: Type.Optional(Type.Number({ description: "drag: start Y coordinate" })),
 	toX: Type.Optional(Type.Number({ description: "drag: end X coordinate" })),
 	toY: Type.Optional(Type.Number({ description: "drag: end Y coordinate" })),
-	steps: Type.Optional(Type.Any({ description: "batch: array of up to 20 sub-action objects [{action, ...}]; drag: interpolated steps 4..40 (def 12)" })),
+	steps: Type.Optional(Type.Any({ description: "batch: up to 20 action objects [{action,...}]; drag: step count 4..40 (def 12)" })),
 	bail: Type.Optional(Type.Boolean({ description: "batch: stop immediately on first failed step (def true)" })),
 	tabAction: Type.Optional(StringEnum(["list", "new", "switch", "close"] as const, { description: "tab: list/new/switch/close browser tabs" })),
 	targetSessionId: Type.Optional(Type.String({ description: "tab: target tab sessionId for switch/close" })),
 	tabIndex: Type.Optional(Type.Number({ description: "tab: 0-based tab index for switch/close" })),
-	fields: Type.Optional(Type.Array(FormFieldSpec, { description: "fill_form: batch list of fields to fill in a single atomic call" })),
-	text: Type.Optional(Type.String({ description: "type: input text (supports inputs & contenteditable editors); select: visible label" })),
-	slowly: Type.Optional(Type.Boolean({ description: "type: type char-by-char with real key/input events for autocomplete/rich editors" })),
+	fields: Type.Optional(Type.Array(FormFieldSpec, { description: "fill_form: batch list of fields to fill in one call" })),
+	text: Type.Optional(Type.String({ description: "type: input text (inputs/contenteditable); select: visible label" })),
+	slowly: Type.Optional(Type.Boolean({ description: "type: char-by-char key/input events for autocomplete/rich editors" })),
 	value: Type.Optional(Type.String({ description: "select/storage: option value or storage item value" })),
 	label: Type.Optional(Type.String({ description: "select: visible option label" })),
-	key: Type.Optional(Type.String({ description: "press_key: key or chord (Enter, Escape, Tab, Shift+Enter, Control+a, Meta+k, Alt+ArrowLeft, F5); storage: item key" })),
+	key: Type.Optional(Type.String({ description: "press_key: key/chord (Enter, Escape, Shift+Enter, Control+a, F5); storage: item key" })),
 	nativeKey: Type.Optional(Type.Boolean({ description: "press_key: dispatch real Android KeyEvent (isTrusted=true, def true)" })),
 	submit: Type.Optional(Type.Boolean({ description: "type/fill_form: press Enter / submit form after filling" })),
 	doubleClick: Type.Optional(Type.Boolean({ description: "click: dispatch double-click" })),
 	force: Type.Optional(Type.Boolean({ description: "click: bypass occlusion hit-test guard" })),
-	x: Type.Optional(Type.Number({ description: "click/scroll: X coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
-	y: Type.Optional(Type.Number({ description: "click/scroll: Y coordinate (viewport CSS px, or screenshot px if coordSpace='image')" })),
+	x: Type.Optional(Type.Number({ description: "click/scroll: X coordinate (viewport CSS px or image px)" })),
+	y: Type.Optional(Type.Number({ description: "click/scroll: Y coordinate (viewport CSS px or image px)" })),
 	coordSpace: Type.Optional(
 		StringEnum(["viewport", "image"] as const, {
-			description: "click/drag: coordinate unit — 'viewport' CSS px (def) or 'image' px from last screenshot",
+			description: "click/drag: 'viewport' CSS px (def) or 'image' px from last screenshot",
 		}),
 	),
-	nativeTouch: Type.Optional(Type.Boolean({ description: "click/drag: dispatch real Android MotionEvent touch (auto-used for cross-origin iframes)" })),
-	deltaX: Type.Optional(Type.Number({ description: "scroll: relative horizontal px (scrolls inner container if ref/selector given)" })),
-	deltaY: Type.Optional(Type.Number({ description: "scroll: relative vertical px (scrolls inner container if ref/selector given)" })),
+	nativeTouch: Type.Optional(Type.Boolean({ description: "click/drag: real Android MotionEvent touch (auto for cross-origin iframes)" })),
+	deltaX: Type.Optional(Type.Number({ description: "scroll: relative horizontal px (or inner container if ref/selector given)" })),
+	deltaY: Type.Optional(Type.Number({ description: "scroll: relative vertical px (or inner container if ref/selector given)" })),
 	position: Type.Optional(StringEnum(["top", "bottom"] as const, { description: "scroll: jump to top or bottom" })),
 	file: Type.Optional(Type.String({ description: "upload: single local file path to attach" })),
 	files: Type.Optional(Type.Array(Type.String(), { description: "upload: one or more local file paths to attach" })),
-	saveToPublicDownload: Type.Optional(Type.Boolean({ description: "download: also mirror downloaded file to public /sdcard/Download (primary copy always goes to workspace/downloads)" })),
-	downloadAction: Type.Optional(StringEnum(["list", "cancel", "export", "clear"] as const, { description: "downloads: list (def), cancel active download, export completed download to phone Download, or clear log" })),
+	saveToPublicDownload: Type.Optional(Type.Boolean({ description: "download: also mirror to /sdcard/Download (primary copy goes to workspace/downloads)" })),
+	downloadAction: Type.Optional(StringEnum(["list", "cancel", "export", "clear"] as const, { description: "downloads: list (def), cancel active, export to /sdcard/Download, or clear" })),
 	downloadId: Type.Optional(Type.String({ description: "downloads: target dl_... ID for cancel/export" })),
-	waitForLatest: Type.Optional(Type.Boolean({ description: "downloads: wait for latest in-flight download to finish before returning" })),
-	dialogAction: Type.Optional(StringEnum(["accept", "dismiss"] as const, { description: "handle_dialog: accept or dismiss next JS alert/confirm/prompt/beforeunload" })),
+	waitForLatest: Type.Optional(Type.Boolean({ description: "downloads: wait for latest in-flight download to finish" })),
+	dialogAction: Type.Optional(StringEnum(["accept", "dismiss"] as const, { description: "handle_dialog: accept or dismiss next JS dialog" })),
 	promptText: Type.Optional(Type.String({ description: "handle_dialog: reply text for window.prompt()" })),
-	persistent: Type.Optional(Type.Boolean({ description: "handle_dialog: keep policy active for multiple dialogs (def false = one-shot)" })),
+	persistent: Type.Optional(Type.Boolean({ description: "handle_dialog: keep policy active for multiple dialogs (def false)" })),
 	storageType: Type.Optional(StringEnum(["local", "session"] as const, { description: "storage: localStorage (def) or sessionStorage" })),
 	storageAction: Type.Optional(StringEnum(["get", "set", "remove", "clear"] as const, { description: "storage: operation" })),
 	entries: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "storage(set): batch key/value pairs" })),
-	stateAction: Type.Optional(StringEnum(["export", "import"] as const, { description: "state: export or import multi-origin cookies + localStorage + sessionStorage" })),
+	stateAction: Type.Optional(StringEnum(["export", "import"] as const, { description: "state: export/import multi-origin cookies + storage" })),
 	statePath: Type.Optional(Type.String({ description: "state: workspace JSON file path to save or load auth state" })),
-	origins: Type.Optional(Type.Array(Type.String(), { description: "state(export): extra origin URLs to include in multi-origin cookie export" })),
+	origins: Type.Optional(Type.Array(Type.String(), { description: "state(export): extra origin URLs to include in cookie export" })),
 	state: Type.Optional(BrowserStateSpec),
 	routeAction: Type.Optional(StringEnum(["add", "remove", "list", "clear"] as const, { description: "route: manage network mock/abort rules" })),
 	routeId: Type.Optional(Type.String({ description: "route(remove): rule ID to remove" })),
@@ -474,43 +533,43 @@ const WebBrowserParams = Type.Object({
 	level: Type.Optional(StringEnum(["all", "log", "tip", "warning", "error", "debug"] as const, { description: "console: minimum/exact log level filter" })),
 	offline: Type.Optional(Type.Boolean({ description: "offline: true to simulate offline mode, false to restore network" })),
 	stealth: Type.Optional(Type.Boolean({ description: "open: apply hardened stealth patches at document_start (def true)" })),
-	ignoreHttpsErrors: Type.Optional(Type.Boolean({ description: "open: allow self-signed HTTPS certs on non-local hosts (localhost/LAN auto-allowed)" })),
-	waitForSelector: Type.Optional(Type.String({ description: "open/wait: wait until CSS selector appears (pierces Shadow DOM & same-origin iframes)" })),
+	ignoreHttpsErrors: Type.Optional(Type.Boolean({ description: "open: allow self-signed HTTPS certs on non-local hosts (localhost/LAN auto)" })),
+	waitForSelector: Type.Optional(Type.String({ description: "open/wait: wait until CSS selector appears (pierces Shadow/iframes)" })),
 	waitForSelectorGone: Type.Optional(Type.String({ description: "wait: wait until CSS selector disappears or hides" })),
 	waitForText: Type.Optional(Type.String({ description: "wait: wait until page or iframe text contains string" })),
 	waitForTextGone: Type.Optional(Type.String({ description: "wait: wait until text disappears from page" })),
 	waitForUrl: Type.Optional(Type.String({ description: "wait: wait until URL contains string" })),
 	networkIdleMs: Type.Optional(Type.Number({ description: "wait: wait until loaded and network quiet for N ms" })),
 	waitMs: Type.Optional(Type.Number({ description: "Extra settle delay ms after action" })),
-	timeoutMs: Type.Optional(Type.Number({ description: "Timeout ms (eval def 20000; wait def 10000; download def 60000 max 300000; request_user def 180000)" })),
+	timeoutMs: Type.Optional(Type.Number({ description: "Timeout ms (eval 20s, wait 10s, download 60s..300s, request_user 180s)" })),
 	width: Type.Optional(Type.Number({ description: "open: viewport width px (def 1280)" })),
 	height: Type.Optional(Type.Number({ description: "open: viewport height px (def 800)" })),
 	hardware: Type.Optional(Type.Boolean({ description: "open: hardware VirtualDisplay rendering (def true)" })),
-	isolatedProfile: Type.Optional(Type.Boolean({ description: "open: ephemeral cookie/storage profile instead of shared login profile" })),
+	isolatedProfile: Type.Optional(Type.Boolean({ description: "open: ephemeral profile instead of shared login profile" })),
 	blockMedia: Type.Optional(Type.Boolean({ description: "open: block image/font/video subresources" })),
 	blockUrls: Type.Optional(Type.Array(Type.String(), { description: "open: URL substrings to block" })),
 	darkMode: Type.Optional(Type.Boolean({ description: "open: algorithmic dark mode" })),
 	initScript: Type.Optional(Type.String({ description: "open: JS injected at document_start" })),
-	annotate: Type.Optional(Type.Boolean({ description: "screenshot: overlay Set-of-Mark [e1] element badges + return tree" })),
-	scope: Type.Optional(StringEnum(["auto", "all", "viewport"] as const, { description: "snapshot: auto (active modal if open, def), all (full page), or viewport" })),
+	annotate: Type.Optional(Type.Boolean({ description: "screenshot: overlay Set-of-Mark [e1] badges + return tree" })),
+	scope: Type.Optional(StringEnum(["auto", "all", "viewport"] as const, { description: "snapshot: auto (active modal if open), all, or viewport" })),
 	query: Type.Optional(Type.String({ description: "snapshot: case-insensitive keyword filter on interactive elements" })),
 	role: Type.Optional(Type.String({ description: "snapshot: filter elements by ARIA role (e.g. button, link, textbox)" })),
 	includeOccluded: Type.Optional(Type.Boolean({ description: "snapshot: include elements occluded by overlays/modals (def false)" })),
 	diff: Type.Optional(Type.Boolean({ description: "snapshot: return only +/- tree changes since previous snapshot" })),
-	includeText: Type.Optional(Type.Boolean({ description: "snapshot: include visible text excerpt (def true; false when diff=true)" })),
+	includeText: Type.Optional(Type.Boolean({ description: "snapshot: include visible text excerpt (def true; false on diff)" })),
 	viewportOnly: Type.Optional(Type.Boolean({ description: "snapshot: shorthand for scope='viewport'" })),
 	maxElements: Type.Optional(Type.Number({ description: "snapshot/annotate: max interactive elements (def 150)" })),
 	maxChars: Type.Optional(Type.Number({ description: "snapshot: max page text chars (def 4000)" })),
 	fullPage: Type.Optional(Type.Boolean({ description: "screenshot: capture stitched full-page image" })),
 	maxHeight: Type.Optional(Type.Number({ description: "screenshot(fullPage): max height px" })),
-	headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "open/route: extra HTTP headers (also inherited by authenticated downloads)" })),
-	userAgent: Type.Optional(Type.String({ description: "open: def desktop Chrome; 'mobile' for clean Mobile Chrome; or custom UA" })),
+	headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "open/route: extra HTTP headers (inherited by downloads)" })),
+	userAgent: Type.Optional(Type.String({ description: "open: def desktop Chrome; 'mobile' for Mobile Chrome; or custom UA" })),
 	includeHtml: Type.Optional(Type.Boolean({ description: "extract: include outerHTML" })),
 	maxLinks: Type.Optional(Type.Number({ description: "extract: max extracted links (def 200)" })),
 	filter: Type.Optional(Type.String({ description: "network/console: substring filter" })),
-	requestId: Type.Optional(Type.String({ description: "network: inspect full headers, requestBody, and up to 64KB response body of a req_N entry" })),
-	includeBodies: Type.Optional(Type.Boolean({ description: "network: include inline response bodies in list output (def false; prefer requestId)" })),
-	clear: Type.Optional(Type.Boolean({ description: "type: clear before typing (def true); network/console/cookies/downloads/handle_dialog/route/storage: clear entries" })),
+	requestId: Type.Optional(Type.String({ description: "network: inspect headers, requestBody, and 64KB response body of req_N" })),
+	includeBodies: Type.Optional(Type.Boolean({ description: "network: inline response bodies in list (def false; prefer requestId)" })),
+	clear: Type.Optional(Type.Boolean({ description: "type: clear first (def true); network/console/cookies/downloads/handle_dialog/route/storage: clear entries" })),
 	limit: Type.Optional(Type.Number({ description: "network/console/downloads: max returned items" })),
 	set: Type.Optional(Type.Array(CookieEntrySpec, { description: "cookies: cookies to set" })),
 	cookies: Type.Optional(
@@ -536,7 +595,18 @@ const WebBrowserParams = Type.Object({
 
 // ------------------------------------------------------------ Tool Helpers ----
 
-function formatJsonResult(data: unknown): { text: string; truncated: boolean } {
+function writeOverflowTempFile(prefix: string, content: string): string | null {
+	try {
+		const rand = Math.random().toString(36).slice(2, 8);
+		const filePath = join(tmpdir(), `pi-${prefix}-${Date.now()}-${rand}.json`);
+		writeFileSync(filePath, content, "utf8");
+		return filePath;
+	} catch {
+		return null;
+	}
+}
+
+function formatJsonResult(data: unknown, prefix = "tool"): { text: string; truncated: boolean } {
 	const compact = JSON.stringify(data) ?? "null";
 	if (Buffer.byteLength(compact, "utf8") <= DEFAULT_MAX_BYTES) {
 		return { text: compact, truncated: false };
@@ -549,7 +619,10 @@ function formatJsonResult(data: unknown): { text: string; truncated: boolean } {
 		content = buf.subarray(0, Math.min(buf.length, DEFAULT_MAX_BYTES)).toString("utf8");
 	}
 	if (!t.truncated) return { text: content, truncated: false };
-	const notice = `\n[output truncated: showing ${t.outputBytes || Buffer.byteLength(content, "utf8")} of ${t.totalBytes} bytes (${t.outputLines}/${t.totalLines} lines). Use smaller limit/offset, summary=true (analyze_audio), or inspect the saved file directly.]`;
+	const savedPath = writeOverflowTempFile(prefix, pretty);
+	const outBytes = t.outputBytes || Buffer.byteLength(content, "utf8");
+	const savedHint = savedPath ? ` Full output saved to: ${savedPath}` : "";
+	const notice = `\n\n[Output truncated: ${t.outputLines} of ${t.totalLines} lines (${formatSize(outBytes)} of ${formatSize(t.totalBytes)}).${savedHint}]`;
 	return { text: `${content}${notice}`, truncated: true };
 }
 
@@ -637,9 +710,10 @@ function formatBytesShort(bytes: unknown): string {
 function buildResultWithImages(
 	payload: Record<string, unknown>,
 	images: InlineImageContent[],
+	prefix = "tool",
 ) {
 	const content: Array<{ type: "text"; text: string } | InlineImageContent> = [
-		{ type: "text", text: formatJsonResult(payload).text },
+		{ type: "text", text: formatJsonResult(payload, prefix).text },
 		...images,
 	];
 	return {
@@ -688,10 +762,13 @@ export default async function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "media_library",
 		label: "Media Library",
-		description: "Browse Android gallery/albums (with SQL duration/width/date filters), inspect media/EXIF/XMP (single or batch sources[]), edit/strip EXIF, extract frames (video & image)/strips/contact sheets, detect scene cuts, GPU scan anomalies, analyze BS.1770-5 LUFS/BPM, import, or save.",
-		promptSnippet: "Browse gallery, batch inspect media/EXIF, extract frames/strips/contact sheets, detect cuts/anomalies, analyze LUFS/BPM, import or save",
+		description:
+			"Browse Android gallery/albums, inspect media/EXIF/XMP, extract thumbnails/frames/strips, and run single-pass video/audio analysis. Actions: browse, list, stats, albums, thumbnail, inspect, analyze, frames, strip, contact_sheet, scene_cuts, scan, analyze_audio, exif, import, save. Output is truncated to 50KB / 2000 lines (full output saved to a temp file).",
+		promptSnippet:
+			"Browse gallery (browse/list/stats/albums/thumbnail), inspect media/EXIF, single-pass analyze video+audio, extract frames/strips/contact sheets, detect cuts/anomalies, import or save",
 		promptGuidelines: [
-			"Use media_library(action=\"list\", type=\"video\", minDurationMs=...) to find clips, inspect/analyze_audio to probe specs, and pass inlineImage=true on frames/strip/contact_sheet/scene_cuts to visually inspect frames.",
+			'Use media_library(action="browse", inlineImage=true) or action="list" + action="contact_sheet"(sources=[...]) to visually scan multiple gallery items in one call; avoid issuing parallel strip calls across multiple videos.',
+			'Use media_library(action="analyze", inlineImage=true) to get metadata, timeline strip, scene cuts, and BS.1770-5 audio metrics for a single video in one hardware pass, and action="thumbnail" for instant gallery previews.',
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -701,47 +778,17 @@ export default async function (pi: ExtensionAPI) {
 		outputSchema: MediaOutputSchema,
 		prepareArguments(raw) {
 			if (!raw || typeof raw !== "object") return raw as Static<typeof MediaLibraryParams>;
-			const obj = normalizePathFields(raw as Record<string, unknown>, ["source", "uri", "path", "destPath", "outputPath", "outputDir"]);
+			const obj = normalizePathFields(raw as Record<string, unknown>, ["source", "destPath", "outputPath", "outputDir"]);
 			if (Array.isArray(obj.sources)) {
 				obj.sources = obj.sources.map((s) => stripAtPrefix(s));
 			}
 			if (Array.isArray(obj.items)) {
 				obj.items = obj.items.map((it) =>
-					it && typeof it === "object" ? normalizePathFields(it as Record<string, unknown>, ["source", "uri", "path"]) : it,
+					it && typeof it === "object" ? normalizePathFields(it as Record<string, unknown>, ["source"]) : it,
 				);
 			}
-			if (obj.action === "find") obj.action = "list";
-			if (obj.action === "probe" || obj.action === "batch_inspect" || obj.action === "batchInspect") obj.action = "inspect";
-			if (obj.action === "list_albums") obj.action = "albums";
-			if (obj.action === "probeBatch" || obj.action === "probe_batch") {
-				obj.action = "inspect";
-				if (obj.compact === undefined) obj.compact = true;
-			}
-			if (obj.action === "audioScan" || obj.action === "audio_scan") {
-				obj.action = "analyze_audio";
-				obj.timeline = true;
-			}
-			if (obj.action === "timeline_strip" || obj.action === "timelineStrip") obj.action = "strip";
-			if (obj.action === "strip_exif" || obj.action === "stripExif") {
-				obj.action = "exif";
-				obj.stripAll = true;
-			}
-			if (obj.action === "analyzeAudio" || obj.action === "audio_analyze") obj.action = "analyze_audio";
-			if (obj.action === "contactSheet") obj.action = "contact_sheet";
-			if (obj.action === "sceneCuts") obj.action = "scene_cuts";
 			if (obj.action === "scene_cuts" && obj.inlineImage === true && obj.contactSheet === undefined) {
 				obj.contactSheet = true;
-			}
-			if (typeof obj.format === "string" && obj.format.toLowerCase() === "jpeg") obj.format = "jpg";
-			const unifiedSource =
-				(typeof obj.source === "string" && obj.source.trim()) ||
-				(typeof obj.path === "string" && obj.path.trim()) ||
-				(typeof obj.uri === "string" && obj.uri.trim()) ||
-				"";
-			if (unifiedSource) {
-				if (!obj.source) obj.source = unifiedSource;
-				if (obj.action === "import" && !obj.uri) obj.uri = unifiedSource;
-				if (obj.action === "save" && !obj.path) obj.path = unifiedSource;
 			}
 			return obj as Static<typeof MediaLibraryParams>;
 		},
@@ -752,14 +799,32 @@ export default async function (pi: ExtensionAPI) {
 				: Array.isArray(args?.sources) && args.sources.length > 0
 					? `${args.sources.length} source(s)`
 					: null;
-			const target = batchTag ?? args?.source ?? args?.path ?? args?.uri ?? args?.query ?? args?.album ?? args?.type ?? "";
+			const target = batchTag ?? args?.source ?? args?.query ?? args?.album ?? args?.type ?? "";
 			const line = `${theme.bold("media_library")} ${theme.fg("accent", action)}${target ? ` ${theme.fg("muted", String(target).slice(0, 60))}` : ""}`;
 			return textComponent([line]);
 		},
 		renderResult(result, opts, theme) {
 			const d = (result.details ?? {}) as Record<string, unknown>;
 			let summary = theme.fg("muted", "ok");
-			if (typeof d.integratedLufs === "number") {
+			if (d.mode === "browse" && Array.isArray(d.items)) {
+				const sheet = d.path ? ` → ${d.path}` : "";
+				summary = theme.fg("success", `Browsed ${d.items.length} item(s)${sheet}`);
+			} else if (d.mode === "unified_analyze") {
+				const parts: string[] = [];
+				if (typeof d.durationMs === "number" && d.durationMs > 0) parts.push(`${(d.durationMs / 1000).toFixed(1)}s`);
+				const cuts = d.sceneCuts as Record<string, unknown> | undefined;
+				if (cuts && typeof cuts.totalShots === "number") parts.push(`${cuts.totalShots} shots`);
+				const aud = d.audio as Record<string, unknown> | undefined;
+				if (aud && typeof aud.integratedLufs === "number") parts.push(`${aud.integratedLufs.toFixed(1)} LUFS`);
+				if (aud && typeof aud.bpm === "number" && aud.bpm > 0) parts.push(`${aud.bpm} BPM`);
+				const sheet = d.path ? ` → ${d.path}` : "";
+				summary = theme.fg("success", `Analyzed${parts.length ? ` (${parts.join(" · ")})` : ""}${sheet}`);
+			} else if (d.mode === "thumbnail_batch" && Array.isArray(d.thumbnails)) {
+				summary = theme.fg("success", `${d.succeeded ?? d.thumbnails.length}/${d.thumbnails.length} thumbnail(s)`);
+			} else if (typeof d.totalCount === "number" && typeof d.imageCount === "number") {
+				const size = formatBytesShort(d.totalSizeBytes);
+				summary = theme.fg("muted", `${d.totalCount} items (${d.imageCount} img · ${d.videoCount ?? 0} vid · ${d.audioCount ?? 0} aud${size ? ` · ${size}` : ""})`);
+			} else if (typeof d.integratedLufs === "number") {
 				const lufs = `${d.integratedLufs.toFixed(1)} LUFS`;
 				const tp = typeof d.truePeakDbtp === "number" ? ` · ${d.truePeakDbtp.toFixed(1)} dBTP` : "";
 				const bpm = typeof d.bpm === "number" && d.bpm > 0 ? ` · ${d.bpm} BPM` : "";
@@ -803,10 +868,15 @@ export default async function (pi: ExtensionAPI) {
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
 		async execute(_toolCallId, params: Static<typeof MediaLibraryParams>, signal, onUpdate, ctx) {
+			if (signal?.aborted) throw new Error("Cancelled");
 			const endpointMap: Record<string, string> = {
 				list: "/app/media/list",
+				browse: "/app/media/browse",
+				thumbnail: "/app/media/thumbnail",
+				stats: "/app/media/stats",
 				albums: "/app/media/albums",
 				inspect: "/app/media/inspect",
+				analyze: "/app/media/analyze",
 				exif: "/app/media/exif",
 				frames: "/app/media/frames",
 				strip: "/app/media/strip",
@@ -852,8 +922,20 @@ export default async function (pi: ExtensionAPI) {
 					for (const entry of (payload.frames as Array<Record<string, unknown>>).slice(0, 4)) {
 						candidatePaths.push(typeof entry.path === "string" ? entry.path : undefined);
 					}
+				} else if (params.action === "thumbnail") {
+					if (Array.isArray(payload.thumbnails)) {
+						for (const entry of (payload.thumbnails as Array<Record<string, unknown>>).slice(0, 4)) {
+							if (typeof entry.path === "string") candidatePaths.push(entry.path);
+						}
+					} else if (typeof payload.path === "string") {
+						candidatePaths.push(payload.path);
+					}
 				} else if (
-					(params.action === "strip" || params.action === "contact_sheet" || params.action === "scene_cuts") &&
+					(params.action === "browse" ||
+						params.action === "analyze" ||
+						params.action === "strip" ||
+						params.action === "contact_sheet" ||
+						params.action === "scene_cuts") &&
 					typeof payload.path === "string"
 				) {
 					candidatePaths.push(payload.path);
@@ -864,18 +946,19 @@ export default async function (pi: ExtensionAPI) {
 					payload = withInlineSkipWarnings(payload, loaded.skipReasons);
 				}
 			}
-			return buildResultWithImages(payload, images);
+			return buildResultWithImages(payload, images, "media_library");
 		},
 	});
 
 	pi.registerTool({
 		name: "studio",
 		label: "Media Studio",
-		description: "3-tier Media3 hardware video/audio pipeline + HyperFrames HTML/CSS/SVG/WebGL renderer (check, still, preview, render, pdf, cache_clear).",
+		description:
+			"Validate, preview, or hardware-render Media3 video/audio timelines and HyperFrames HTML/CSS/SVG/WebGL compositions. Actions: check, still, preview, render, pdf, cache_clear. Output is truncated to 50KB / 2000 lines (full output saved to a temp file).",
 		promptSnippet: "Validate, preview, or hardware-render Media3 video/audio timelines and HyperFrames HTML/CSS/SVG/WebGL compositions",
 		promptGuidelines: [
 			"Use studio with clips/audioTracks for lossless trims, concats, speed changes, and audio mixing; build motion graphics/titles in HyperFrames HTML/CSS/SVG (offline `pimedia` CLI available on PATH).",
-			"Use studio(action=\"check\") before rendering to verify specs and tier, and use action=\"still\" or verifyFrames=3 with inlineImage=true to visually check output.",
+			'Use studio(action="check") before rendering to verify specs and tier, and use studio(action="still") or verifyFrames=3 with inlineImage=true to visually check output.',
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -933,6 +1016,7 @@ export default async function (pi: ExtensionAPI) {
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
 		async execute(_toolCallId, params: Static<typeof StudioParams>, signal, onUpdate, ctx) {
+			if (signal?.aborted) throw new Error("Cancelled");
 			const action = params.action ?? "render";
 			const endpointMap: Record<string, string> = {
 				check: "/app/studio/check",
@@ -999,7 +1083,7 @@ export default async function (pi: ExtensionAPI) {
 					payload = withInlineSkipWarnings(payload, loaded.skipReasons);
 				}
 			}
-			return buildResultWithImages(payload, images);
+			return buildResultWithImages(payload, images, "studio");
 		},
 	});
 
@@ -1007,12 +1091,12 @@ export default async function (pi: ExtensionAPI) {
 		name: "android_shizuku",
 		label: "Shizuku Shell",
 		description:
-			"Run privileged Android ADB/root commands via dual-engine Shizuku (UserService + automatic direct remote-process failover), manage settings/appops/permissions, probe system services via ShizukuBinderWrapper, list packages, or get/set system properties.",
+			"Run privileged Android ADB/root commands and OS administration via dual-engine Shizuku. Supports exec, status, packages, prop, settings, appops, permission, services, rebind, and unbind with automatic remote_process failover. Output is truncated to 50KB / 2000 lines (full output saved to a temp file).",
 		promptSnippet:
 			"Run privileged Android ADB/root shell commands, manage settings/appops/permissions, probe system services, packages, and props via Shizuku",
 		promptGuidelines: [
-			'Use android_shizuku only for Android OS operations needing ADB/root privileges; prefer structured actions (packages, prop, settings, appops, permission, services, status) over raw exec when they cover the task.',
-			'Shizuku automatically fails over from UserService to direct server remote_process when OEM ROMs block UserService; use action="rebind" only to explicitly retry UserService binding.',
+			"Use android_shizuku only for Android OS operations needing ADB/root privileges; prefer structured actions (packages, prop, settings, appops, permission, services, status) over raw exec when they cover the task.",
+			'android_shizuku automatically fails over from UserService to direct server remote_process when OEM ROMs block UserService; call android_shizuku(action="rebind") only to explicitly retry UserService binding.',
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -1071,43 +1155,44 @@ export default async function (pi: ExtensionAPI) {
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
 		async execute(_toolCallId, params: Static<typeof ShizukuParams>, signal) {
+			if (signal?.aborted) throw new Error("Cancelled");
 			const action = params.action ?? "exec";
 			const payload = params as unknown as Record<string, unknown>;
 			if (action === "status") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/status", {}, signal, 10_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "rebind") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/rebind", {}, signal, 15_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "unbind") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/unbind", {}, signal, 10_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "packages") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/packages", payload, signal, 20_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "prop") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/prop", payload, signal, 10_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "settings") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/settings", payload, signal, 15_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "appops") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/appops", payload, signal, 15_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "permission") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/permission", payload, signal, 15_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			if (action === "services") {
 				const res = await bridgeCall<Record<string, unknown>>("/app/shizuku/services", payload, signal, 15_000);
-				return buildResultWithImages(res, []);
+				return buildResultWithImages(res, [], "android_shizuku");
 			}
 			const reqTimeout = Math.max(35_000, Math.min((params.timeoutMs ?? 30_000) + 10_000, 120_000));
 			const res = await bridgeCall<Record<string, unknown>>(
@@ -1122,21 +1207,22 @@ export default async function (pi: ExtensionAPI) {
 					maxWaitMs: Math.max(60_000, (params.timeoutMs ?? 300_000) + 30_000),
 				});
 				const jobPayload = done.output ?? (done as unknown as Record<string, unknown>);
-				return buildResultWithImages(jobPayload, []);
+				return buildResultWithImages(jobPayload, [], "android_shizuku");
 			}
-			return buildResultWithImages(res, []);
+			return buildResultWithImages(res, [], "android_shizuku");
 		},
 	});
 
 	pi.registerTool({
 		name: "web_browser",
 		label: "Built-in Browser",
-		description: "Control the built-in Chromium browser (headless background + interactive floating/full-screen view, up to 6 tabs with target=_blank popup tracking & tab switching): open URLs/local HTML (with hardened stealth + local HTTPS support), inspect compact semantic ARIA ref trees (e1/e2... across DOM, Shadow DOM, and same-origin iframes, with occlusion filtering, modal scoping, role/query filtering, scrollable container hints, and diff), interact via click/hover/check/uncheck/type(slowly)/fill_form/select/press_key(native KeyEvent + chords)/drag/scroll/wait/batch, navigate history, eval async JS, stream-download files of any size up to available storage (HTTP/blob/data directly to workspace/downloads with progress/cancel/export) and upload local files, configure JS dialog policies, inspect 2-stage network requests (list + requestId full 64KB body) & console logs, manage cookies/storage/multi-origin auth state/route mocking/offline mode, capture full-viewport/SoM screenshots or PDF, hand off login/CAPTCHA via request_user, and close.",
+		description:
+			"Control the built-in Chromium browser (headless or live floating view, up to 6 tabs) via semantic ARIA refs. Supports open, snapshot/diff, click/hover/check/type/fill_form/select/press_key/drag/scroll/wait/batch, eval, streaming download/upload, dialogs, network/console/cookies/storage/state/route/offline, SoM screenshots, PDF, and request_user handoff. Output is truncated to 50KB / 2000 lines (full output saved to a temp file).",
 		promptSnippet: "Control built-in Chromium browser (open, ARIA ref snapshot/diff, click/type/fill_form/select/press_key/drag/wait/batch/tab, streaming download/upload, dialog/storage/state/route/network/console/offline, SoM screenshot, PDF, request_user)",
 		promptGuidelines: [
-			"With web_browser, call action=\"snapshot\" after open/navigation for compact ARIA refs (e1, e2...; auto-scopes to active modals and hides occluded elements; pass scope=\"all\", role=..., query=..., or diff=true), then act via ref in click/hover/check/uncheck/type/fill_form/select/press_key/drag/upload or chain up to 20 steps with action=\"batch\".",
-			"With web_browser, all downloads stream directly to workspace/downloads (readable path/hostPath, no 100MB cap, supports HTTP/blob/data + cancel/export via downloads); use network(requestId=\"req_N\") for full 64KB API response bodies and tab(tabAction=\"list|new|switch|close\") for multi-tab workflows.",
-			"With web_browser, check post-action feedback (urlChanged, modalActive, occludedBy, stale_ref, openedTabId, newDownloads), use screenshot(annotate=true, inlineImage=true) for visual/canvas grounding, request_user immediately for login/2FA/CAPTCHA, and action=\"close\" when finished.",
+			'With web_browser, call action="snapshot" after open/navigation for compact ARIA refs (e1, e2...; auto-scopes to active modals and hides occluded elements; pass scope="all", role=..., query=..., or diff=true), then act via ref in click/hover/check/uncheck/type/fill_form/select/press_key/drag/upload or chain up to 20 steps with action="batch".',
+			'With web_browser, all downloads stream directly to workspace/downloads (readable path/hostPath, no 100MB cap, supports HTTP/blob/data + cancel/export via downloads); use network(requestId="req_N") for full 64KB API response bodies and tab(tabAction="list|new|switch|close") for multi-tab workflows.',
+			'With web_browser, check post-action feedback (urlChanged, modalActive, occludedBy, stale_ref, openedTabId, newDownloads), use screenshot(annotate=true, inlineImage=true) for visual/canvas grounding, request_user immediately for login/2FA/CAPTCHA, and action="close" when finished.',
 		],
 		namespace: MEDIA_NAMESPACE,
 		exposure: "direct",
@@ -1341,6 +1427,7 @@ export default async function (pi: ExtensionAPI) {
 			return renderResultWithExpand(summary, result, opts, theme);
 		},
 		async execute(_toolCallId, params: Static<typeof WebBrowserParams>, signal, _onUpdate, ctx) {
+			if (signal?.aborted) throw new Error("Cancelled");
 			const endpointMap: Record<string, string> = {
 				open: "/app/browser/open",
 				snapshot: "/app/browser/snapshot",
@@ -1400,7 +1487,7 @@ export default async function (pi: ExtensionAPI) {
 				images.push(...loaded.images);
 				res = withInlineSkipWarnings(res, loaded.skipReasons);
 			}
-			return buildResultWithImages(res, images);
+			return buildResultWithImages(res, images, "web_browser");
 		},
 	});
 

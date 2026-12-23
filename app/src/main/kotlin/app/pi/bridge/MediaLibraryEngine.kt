@@ -9,18 +9,20 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
-import androidx.exifinterface.media.ExifInterface
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Size
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
@@ -28,51 +30,48 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.inspector.MediaExtractorCompat
 import androidx.media3.inspector.MetadataRetriever
 import androidx.media3.inspector.frame.FrameExtractor
+import app.pi.bridge.media.MediaAnalyzerEngine
+import app.pi.bridge.media.MediaExecutionScheduler
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
 
 /**
  * Native Android MediaStore + Jetpack Media3 Inspector (`MetadataRetriever`, `MediaExtractorCompat`,
  * `FrameExtractor`) + `ExifInterface` + `ImageDecoder` engine:
- *  - Query device images, videos, audio, and albums with Android 14+ partial-access reporting.
- *  - Inspect full per-track codec/HDR `ColorInfo` metadata via official Media3 `MetadataRetriever`,
- *    and full EXIF + Android 14+ UltraHDR gainmap presence for images.
- *  - Strip or update image EXIF metadata cleanly via official `ExifInterface`.
- *  - Extract GPU-decoded, HDR-to-SDR tone-mapped frames or smart representative thumbnails via
- *    official Media3 `FrameExtractor` (sync or tracked async job), with API 28+ `BitmapParams`
- *    platform fallback and collision-free output naming.
- *  - Import MediaStore items into the workspace or publish outputs back to the system Gallery.
+ *  - Query device images, videos, audio, albums, and gallery stats via `MediaStore.Files` single-table
+ *    SQL paging, full high-value column projection, version/generation incremental sync & caching.
+ *  - One-shot `browse` (SQL query + 4-way parallel `ContentResolver.loadThumbnail()` numbered sheet)
+ *    and ultra-fast `thumbnail` extraction (~5-20ms/item from Android's hardware thumbnail cache).
+ *  - Inspect full per-track codec/HDR `ColorInfo`, real photo GPS (`ACCESS_MEDIA_LOCATION` +
+ *    `setRequireOriginal`), video ISO-6709 GPS, audio tags, EXIF/XMP, and UltraHDR gainmap.
+ *  - Hardware-first `FrameExtractor(MediaCodecSelector.DEFAULT)` with FIFO singleton locking and
+ *    lock-free hardware `MediaMetadataRetriever(OPTION_CLOSEST_SYNC)` fast paths.
+ *  - Import MediaStore items into the workspace or publish outputs back to `VOLUME_EXTERNAL_PRIMARY`.
  */
 @OptIn(UnstableApi::class)
 object MediaLibraryEngine {
 
     private const val COPY_BUFFER_BYTES = 64 * 1024
+    private const val MAX_IMAGE_HEADER_BYTES = 2 * 1024 * 1024
     private const val ALL_PER_TYPE_MAX_CAP = 5000
     private const val INSPECTOR_TIMEOUT_SEC = 10L
-    private const val FRAME_TIMEOUT_SEC = 15L
-
-    private val framePool = Executors.newFixedThreadPool(3) { runnable ->
-        Thread(
-            {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-                runnable.run()
-            },
-            "pi-media-frames",
-        ).apply { isDaemon = true }
-    }
+    private const val FRAME_TIMEOUT_SEC = 12L
 
     private val SENSITIVE_EXIF_TAGS = listOf(
         ExifInterface.TAG_GPS_LATITUDE,
@@ -111,6 +110,45 @@ object MediaLibraryEngine {
         ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
     )
 
+    /** Pure-JVM helper: resolves display width/height after applying MediaStore/EXIF rotation. */
+    internal fun computeDisplayDimensions(rawWidth: Int, rawHeight: Int, orientationDeg: Int): Pair<Int, Int> {
+        val norm = ((orientationDeg % 360) + 360) % 360
+        return if (norm == 90 || norm == 270) rawHeight to rawWidth else rawWidth to rawHeight
+    }
+
+    /** Pure-JVM ISO-6709 GPS string parser (e.g. `+35.6762+139.6503/` or `+31.2304+121.4737+015.0/`). */
+    internal fun parseIso6709Location(raw: String?): Pair<Double, Double>? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = Regex("""^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)""").find(text) ?: return null
+        val lat = match.groupValues[1].toDoubleOrNull() ?: return null
+        val lon = match.groupValues[2].toDoubleOrNull() ?: return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (lat == 0.0 && lon == 0.0) return null
+        return lat to lon
+    }
+
+    private fun resolveVolumeName(volume: String?): String {
+        val v = volume?.trim()?.lowercase(Locale.US).orEmpty()
+        return if (v.isEmpty() || v == "external") MediaStore.VOLUME_EXTERNAL else v
+    }
+
+    private fun readMediaStoreMeta(context: Context, volume: String): Pair<String, Long> {
+        val version = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.getVersion(context, volume)
+            } else {
+                MediaStore.getVersion(context)
+            }
+        }.getOrDefault("")
+        val generation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { MediaStore.getGeneration(context, volume) }.getOrDefault(-1L)
+        } else {
+            -1L
+        }
+        return version to generation
+    }
+
     fun list(
         context: Context,
         type: String,
@@ -125,6 +163,9 @@ object MediaLibraryEngine {
         minWidth: Int? = null,
         afterSec: Long? = null,
         beforeSec: Long? = null,
+        favoriteOnly: Boolean = false,
+        sinceGeneration: Long? = null,
+        volume: String? = null,
     ): JSONObject {
         val kind = type.trim().lowercase().ifEmpty { "all" }
         val skip = offset.coerceAtLeast(0)
@@ -146,6 +187,8 @@ object MediaLibraryEngine {
                 DeviceDenial(DeviceDenial.BAD_REQUEST, "不支持的排序方向：$sortOrder（支持 desc / asc）"),
             )
         }
+        val volName = resolveVolumeName(volume)
+        val (mediaVersion, generation) = readMediaStoreMeta(context, volName)
         if (limit <= 0) {
             val (partialAccess, grantedScopes) = readPermissionScopes(context)
             return JSONObject().apply {
@@ -155,6 +198,8 @@ object MediaLibraryEngine {
                 put("hasMore", false)
                 put("sortBy", normSortBy)
                 put("sortOrder", if (ascending) "asc" else "desc")
+                if (mediaVersion.isNotEmpty()) put("mediaVersion", mediaVersion)
+                if (generation >= 0L) put("generation", generation)
                 if (partialAccess) {
                     put("partialAccess", true)
                     put("grantedScopes", grantedScopes)
@@ -168,11 +213,27 @@ object MediaLibraryEngine {
         val sliced: List<JSONObject>
         val hasMore: Boolean
 
+        val imagesUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Images.Media.getContentUri(volName)
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val videoUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(volName)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val audioUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.getContentUri(volName)
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+
         when (kind) {
             "image", "images", "photo" -> {
                 queryCollection(
                     context = context,
-                    collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    collection = imagesUri,
                     mediaType = "image",
                     query = query,
                     album = album,
@@ -186,6 +247,8 @@ object MediaLibraryEngine {
                     minWidth = minWidth,
                     afterSec = afterSec,
                     beforeSec = beforeSec,
+                    favoriteOnly = favoriteOnly,
+                    sinceGeneration = sinceGeneration,
                 )
                 hasMore = items.size > cap
                 sliced = if (hasMore) items.take(cap) else items
@@ -193,7 +256,7 @@ object MediaLibraryEngine {
             "video", "videos" -> {
                 queryCollection(
                     context = context,
-                    collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    collection = videoUri,
                     mediaType = "video",
                     query = query,
                     album = album,
@@ -207,6 +270,8 @@ object MediaLibraryEngine {
                     minWidth = minWidth,
                     afterSec = afterSec,
                     beforeSec = beforeSec,
+                    favoriteOnly = favoriteOnly,
+                    sinceGeneration = sinceGeneration,
                 )
                 hasMore = items.size > cap
                 sliced = if (hasMore) items.take(cap) else items
@@ -214,7 +279,7 @@ object MediaLibraryEngine {
             "audio", "music" -> {
                 queryCollection(
                     context = context,
-                    collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    collection = audioUri,
                     mediaType = "audio",
                     query = query,
                     album = album,
@@ -228,18 +293,49 @@ object MediaLibraryEngine {
                     minWidth = minWidth,
                     afterSec = afterSec,
                     beforeSec = beforeSec,
+                    favoriteOnly = favoriteOnly,
+                    sinceGeneration = sinceGeneration,
                 )
                 hasMore = items.size > cap
                 sliced = if (hasMore) items.take(cap) else items
             }
             "all" -> {
-                val perType = (cap + skip + 1).coerceAtMost(ALL_PER_TYPE_MAX_CAP)
-                queryCollection(context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec)
-                queryCollection(context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec)
-                queryCollection(context, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec)
-                sortMediaItemsInPlace(items, normSortBy, ascending)
-                sliced = items.drop(skip).take(cap)
-                hasMore = items.size > skip + sliced.size
+                // Single-table MediaStore.Files SQL query with native LIMIT/OFFSET (API 29+),
+                // eliminating 3x5000 over-fetch & in-memory sorting. Falls back cleanly on error.
+                val unifiedOk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching {
+                    queryUnifiedFiles(
+                        context = context,
+                        volumeName = volName,
+                        query = query,
+                        album = album,
+                        limitRows = cap + 1,
+                        offsetRows = skip,
+                        sortBy = normSortBy,
+                        ascending = ascending,
+                        out = items,
+                        minDurationMs = minDurationMs,
+                        maxDurationMs = maxDurationMs,
+                        minWidth = minWidth,
+                        afterSec = afterSec,
+                        beforeSec = beforeSec,
+                        favoriteOnly = favoriteOnly,
+                        sinceGeneration = sinceGeneration,
+                    )
+                }.getOrDefault(false)
+
+                if (unifiedOk) {
+                    hasMore = items.size > cap
+                    sliced = if (hasMore) items.take(cap) else items
+                } else {
+                    items.clear()
+                    val perType = (cap + skip + 1).coerceAtMost(ALL_PER_TYPE_MAX_CAP)
+                    queryCollection(context, videoUri, "video", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec, favoriteOnly, sinceGeneration)
+                    queryCollection(context, imagesUri, "image", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec, favoriteOnly, sinceGeneration)
+                    queryCollection(context, audioUri, "audio", query, album, perType, 0, normSortBy, ascending, items, minDurationMs, maxDurationMs, minWidth, afterSec, beforeSec, favoriteOnly, sinceGeneration)
+                    sortMediaItemsInPlace(items, normSortBy, ascending)
+                    sliced = items.drop(skip).take(cap)
+                    hasMore = items.size > skip + sliced.size
+                }
             }
             else -> throw DeviceActionException(
                 DeviceDenial(DeviceDenial.BAD_REQUEST, "不支持的媒体类型：$type（支持 all / video / image / audio）"),
@@ -254,12 +350,410 @@ object MediaLibraryEngine {
             put("hasMore", hasMore)
             put("sortBy", normSortBy)
             put("sortOrder", if (ascending) "asc" else "desc")
+            if (mediaVersion.isNotEmpty()) put("mediaVersion", mediaVersion)
+            if (generation >= 0L) put("generation", generation)
+            if (partialAccess) {
+                put("partialAccess", true)
+                put("grantedScopes", grantedScopes)
+                if (sliced.isEmpty()) {
+                    put(
+                        "hint",
+                        "当前处于 Android 部分相册授权模式（仅允许访问用户勾选的照片/视频），因此查询结果为空；如需访问全部相册请在系统设置中改为「全部允许」。",
+                    )
+                }
+            }
+            put("items", JSONArray(sliced))
+        }
+    }
+
+    /**
+     * One-shot visual gallery browser (`action = "browse"`): queries MediaStore with full SQL filters
+     * and builds a numbered 4-way parallel `ContentResolver.loadThumbnail()` contact sheet in one call.
+     */
+    fun browse(
+        context: Context,
+        type: String = "all",
+        query: String? = null,
+        album: String? = null,
+        limit: Int = 16,
+        offset: Int = 0,
+        sortBy: String = "dateModified",
+        sortOrder: String = "desc",
+        minDurationMs: Long? = null,
+        maxDurationMs: Long? = null,
+        minWidth: Int? = null,
+        afterSec: Long? = null,
+        beforeSec: Long? = null,
+        favoriteOnly: Boolean = false,
+        sinceGeneration: Long? = null,
+        volume: String? = null,
+        columns: Int = 0,
+        tileWidth: Int = 240,
+        showTimestamps: Boolean = true,
+        format: String = "jpg",
+        quality: Int = 85,
+        outputPath: String? = null,
+    ): JSONObject {
+        val safeLimit = limit.coerceIn(1, 36)
+        val listed = list(
+            context = context,
+            type = type,
+            query = query,
+            album = album,
+            limit = safeLimit,
+            offset = offset,
+            sortBy = sortBy,
+            sortOrder = sortOrder,
+            minDurationMs = minDurationMs,
+            maxDurationMs = maxDurationMs,
+            minWidth = minWidth,
+            afterSec = afterSec,
+            beforeSec = beforeSec,
+            favoriteOnly = favoriteOnly,
+            sinceGeneration = sinceGeneration,
+            volume = volume,
+        )
+        val itemsArr = listed.optJSONArray("items") ?: JSONArray()
+        val uris = ArrayList<String>(itemsArr.length())
+        for (i in 0 until itemsArr.length()) {
+            val obj = itemsArr.optJSONObject(i) ?: continue
+            val mt = obj.optString("mediaType")
+            val uriStr = obj.optString("uri")
+            if (uriStr.isNotEmpty() && (mt == "image" || mt == "video")) {
+                uris.add(uriStr)
+            }
+        }
+        val out = JSONObject(listed.toString()).apply {
+            put("mode", "browse")
+        }
+        if (uris.isNotEmpty()) {
+            val sheet = MediaAnalyzerEngine.generateBatchContactSheet(
+                context = context,
+                sources = uris,
+                framesPerSource = 1,
+                columns = columns,
+                tileWidth = tileWidth,
+                showTimestamps = showTimestamps,
+                format = format,
+                quality = quality,
+                outputPath = outputPath,
+            )
+            out.put("path", sheet.optString("path"))
+            out.put("hostPath", sheet.optString("hostPath"))
+            out.put("bytes", sheet.optLong("bytes"))
+            out.put("width", sheet.optInt("width"))
+            out.put("height", sheet.optInt("height"))
+            out.put("columns", sheet.optInt("columns"))
+            out.put("rows", sheet.optInt("rows"))
+            out.put("contactSheet", sheet)
+        }
+        return out
+    }
+
+    /**
+     * Ultra-fast hardware-cached thumbnail extraction (`action = "thumbnail"`) using Android's
+     * native `ContentResolver.loadThumbnail(uri, Size, signal)` (API 29+) in 4-way parallel waves.
+     */
+    fun extractThumbnails(
+        context: Context,
+        sources: List<String>,
+        maxWidth: Int = 320,
+        format: String = "jpg",
+        quality: Int = 85,
+        outputDir: String? = null,
+    ): JSONObject {
+        val cleaned = sources.map { it.trim() }.filter { it.isNotEmpty() }.take(64)
+        if (cleaned.isEmpty()) {
+            throw DeviceActionException(
+                DeviceDenial(DeviceDenial.BAD_REQUEST, "thumbnail 至少需要 1 个有效路径或 content:// URI。"),
+            )
+        }
+        val appContext = context.applicationContext
+        val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val targetSide = maxWidth.coerceIn(64, 1024)
+        val outDir = MediaPathResolver.resolveOutputDir(appContext, outputDir, "media-thumbs")
+        val (ext, compressFmt, q) = resolveThumbFormat(format, quality)
+        val runToken = UUID.randomUUID().toString().take(8)
+
+        fun decodeSingleThumb(idx: Int, rawSource: String): JSONObject {
+            return try {
+                val uri = MediaPathResolver.resolveInputUri(appContext, rawSource)
+                val mime = resolveMime(appContext, uri, rawSource)
+                val isImg = mime.startsWith("image/", ignoreCase = true)
+                var bmp: Bitmap? = null
+                var backend = "content_load_thumbnail"
+
+                if (uri.scheme == "content" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    bmp = runCatching {
+                        appContext.contentResolver.loadThumbnail(uri, Size(targetSide, targetSide), null)
+                    }.getOrNull()
+                }
+                if (bmp == null && isImg) {
+                    backend = "image_decoder"
+                    bmp = MediaPathResolver.decodeBitmap(appContext, rawSource, maxSide = targetSide, allowHardware = false)
+                }
+                if (bmp == null && !isImg) {
+                    if (uri.scheme == "file" && !uri.path.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        backend = "thumbnail_utils"
+                        bmp = runCatching {
+                            ThumbnailUtils.createVideoThumbnail(File(requireNotNull(uri.path)), Size(targetSide, targetSide), null)
+                        }.getOrNull()
+                    }
+                    if (bmp == null) {
+                        backend = "platform_mmr_sync"
+                        val mmr = MediaMetadataRetriever()
+                        try {
+                            mmr.setDataSource(appContext, uri)
+                            bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                mmr.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetSide, targetSide)
+                            } else {
+                                mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            }
+                        } finally {
+                            runCatching { mmr.release() }
+                        }
+                    }
+                }
+                if (bmp == null) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("source", rawSource)
+                        .put("error", "无法获取缩略图")
+                }
+                val swBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
+                    bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp
+                } else {
+                    bmp
+                }
+                val file = File(outDir, "thumb_${runToken}_${idx}.$ext")
+                val w: Int
+                val h: Int
+                try {
+                    BufferedOutputStream(FileOutputStream(file), COPY_BUFFER_BYTES).use { bos ->
+                        swBmp.compress(compressFmt, q, bos)
+                    }
+                    w = swBmp.width
+                    h = swBmp.height
+                } finally {
+                    if (swBmp !== bmp) runCatching { if (!swBmp.isRecycled) swBmp.recycle() }
+                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("source", rawSource)
+                    .put("uri", uri.toString())
+                    .put("backend", backend)
+                    .put("width", w)
+                    .put("height", h)
+                    .put("bytes", file.length())
+                    .put("path", MediaPathResolver.toGuestPath(appContext, file))
+                    .put("hostPath", file.absolutePath)
+            } catch (err: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("source", rawSource)
+                    .put("error", err.message ?: err::class.java.simpleName)
+            }
+        }
+
+        val itemsArr = JSONArray()
+        var succeeded = 0
+        var failed = 0
+        val waveSize = 4
+        var start = 0
+        while (start < cleaned.size) {
+            val end = min(cleaned.size, start + waveSize)
+            val waveResults = if (end - start <= 1) {
+                listOf(decodeSingleThumb(start, cleaned[start]))
+            } else {
+                val futs = (start until end).map { i ->
+                    val s = cleaned[i]
+                    MediaExecutionScheduler.submitLight(
+                        Callable {
+                            MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                                decodeSingleThumb(i, s)
+                            }
+                        },
+                    )
+                }
+                futs.mapIndexed { offset, fut ->
+                    try {
+                        fut.get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    } catch (err: Throwable) {
+                        runCatching { fut.cancel(true) }
+                        JSONObject().put("ok", false).put("source", cleaned[start + offset]).put("error", err.message ?: err::class.java.simpleName)
+                    }
+                }
+            }
+            for (r in waveResults) {
+                itemsArr.put(r)
+                if (r.optBoolean("ok", false)) succeeded++ else failed++
+            }
+            start = end
+        }
+
+        if (cleaned.size == 1 && succeeded == 1) {
+            return itemsArr.getJSONObject(0)
+        }
+        return JSONObject().apply {
+            put("mode", "thumbnail_batch")
+            put("count", itemsArr.length())
+            put("succeeded", succeeded)
+            put("failed", failed)
+            put("thumbnails", itemsArr)
+        }
+    }
+
+    private fun resolveThumbFormat(format: String, quality: Int): Triple<String, Bitmap.CompressFormat, Int> {
+        val q = quality.coerceIn(1, 100)
+        return when (format.trim().lowercase(Locale.US)) {
+            "png" -> Triple("png", Bitmap.CompressFormat.PNG, 100)
+            "webp" -> {
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                Triple("webp", fmt, q)
+            }
+            else -> Triple("jpg", Bitmap.CompressFormat.JPEG, q)
+        }
+    }
+
+    /**
+     * Aggregated MediaStore gallery summary (`action = "stats"`), cached by MediaStore version + generation.
+     */
+    fun stats(context: Context, volume: String? = null): JSONObject {
+        val volName = resolveVolumeName(volume)
+        val stamp = MediaExecutionScheduler.mediaStoreStamp(context, volName)
+        val cacheKey = "stats|$stamp"
+        MediaExecutionScheduler.getCachedStats(cacheKey)?.let { cached ->
+            cached.put("cacheHit", true)
+            return cached
+        }
+
+        var imageCount = 0
+        var videoCount = 0
+        var audioCount = 0
+        var favoriteCount = 0
+        var totalSizeBytes = 0L
+        var videoDurationMs = 0L
+        var audioDurationMs = 0L
+        val albumNames = HashSet<String>()
+
+        fun scanStatsCollection(collection: Uri, mediaType: String) {
+            val cols = ArrayList<String>().apply {
+                add(MediaStore.MediaColumns.SIZE)
+                if (mediaType == "video" || mediaType == "audio") add(MediaStore.MediaColumns.DURATION)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(MediaStore.MediaColumns.IS_FAVORITE)
+            }
+            context.contentResolver.query(collection, cols.toTypedArray(), null, null, null)?.use { c ->
+                val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val durIdx = c.getColumnIndex(MediaStore.MediaColumns.DURATION)
+                val bucketIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME) else -1
+                val favIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE) else -1
+                while (c.moveToNext()) {
+                    when (mediaType) {
+                        "image" -> imageCount++
+                        "video" -> videoCount++
+                        "audio" -> audioCount++
+                    }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) totalSizeBytes += c.getLong(sizeIdx).coerceAtLeast(0L)
+                    if (durIdx >= 0 && !c.isNull(durIdx)) {
+                        val d = c.getLong(durIdx).coerceAtLeast(0L)
+                        if (mediaType == "video") videoDurationMs += d else if (mediaType == "audio") audioDurationMs += d
+                    }
+                    if (bucketIdx >= 0 && !c.isNull(bucketIdx)) {
+                        c.getString(bucketIdx)?.takeIf { it.isNotBlank() }?.let { albumNames.add(it) }
+                    }
+                    if (favIdx >= 0 && !c.isNull(favIdx) && c.getInt(favIdx) != 0) favoriteCount++
+                }
+            }
+        }
+
+        val usedUnified = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching {
+            val filesUri = MediaStore.Files.getContentUri(volName)
+            val cols = ArrayList<String>().apply {
+                add(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                add(MediaStore.MediaColumns.SIZE)
+                add(MediaStore.MediaColumns.DURATION)
+                add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(MediaStore.MediaColumns.IS_FAVORITE)
+            }
+            val sel = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?, ?)"
+            val selArgs = arrayOf(
+                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+                MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO.toString(),
+            )
+            context.contentResolver.query(filesUri, cols.toTypedArray(), sel, selArgs, null)?.use { c ->
+                val typeIdx = c.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val durIdx = c.getColumnIndex(MediaStore.MediaColumns.DURATION)
+                val bucketIdx = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                val favIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE) else -1
+                while (c.moveToNext()) {
+                    val mt = if (typeIdx >= 0) c.getInt(typeIdx) else MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
+                    when (mt) {
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> imageCount++
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> videoCount++
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> audioCount++
+                    }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) totalSizeBytes += c.getLong(sizeIdx).coerceAtLeast(0L)
+                    if (durIdx >= 0 && !c.isNull(durIdx)) {
+                        val d = c.getLong(durIdx).coerceAtLeast(0L)
+                        if (mt == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) videoDurationMs += d
+                        else if (mt == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO) audioDurationMs += d
+                    }
+                    if (bucketIdx >= 0 && !c.isNull(bucketIdx)) {
+                        c.getString(bucketIdx)?.takeIf { it.isNotBlank() }?.let { albumNames.add(it) }
+                    }
+                    if (favIdx >= 0 && !c.isNull(favIdx) && c.getInt(favIdx) != 0) favoriteCount++
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+
+        if (!usedUnified) {
+            scanStatsCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image")
+            scanStatsCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video")
+            scanStatsCollection(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio")
+        }
+
+        val volumes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { MediaStore.getExternalVolumeNames(context).sorted() }.getOrDefault(listOf(volName))
+        } else {
+            listOf(volName)
+        }
+        val (mediaVersion, generation) = readMediaStoreMeta(context, volName)
+        val (partialAccess, grantedScopes) = readPermissionScopes(context)
+        val hasLocation = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+        val out = JSONObject().apply {
+            put("volume", volName)
+            put("volumes", JSONArray(volumes))
+            put("totalCount", imageCount + videoCount + audioCount)
+            put("imageCount", imageCount)
+            put("videoCount", videoCount)
+            put("audioCount", audioCount)
+            put("favoriteCount", favoriteCount)
+            put("albumCount", albumNames.size)
+            put("totalSizeBytes", totalSizeBytes)
+            put("videoDurationMs", videoDurationMs)
+            put("audioDurationMs", audioDurationMs)
+            put("hasMediaLocation", hasLocation)
+            if (mediaVersion.isNotEmpty()) put("mediaVersion", mediaVersion)
+            if (generation >= 0L) put("generation", generation)
             if (partialAccess) {
                 put("partialAccess", true)
                 put("grantedScopes", grantedScopes)
             }
-            put("items", JSONArray(sliced))
         }
+        MediaExecutionScheduler.putCachedStats(cacheKey, out)
+        return out
     }
 
     internal fun normalizeListSortBy(raw: String): String = when (raw.trim().lowercase()) {
@@ -291,11 +785,20 @@ object MediaLibraryEngine {
         items.sortWith(if (ascending) comparator else comparator.reversed())
     }
 
-    /** Lists MediaStore buckets / albums with item count, latest modified timestamp, and cover URI. */
+    /** Lists MediaStore buckets / albums with item count, relative path, bucketId, latest timestamp, and cover URI. */
     fun listAlbums(context: Context, type: String = "all"): JSONObject {
         val kind = type.trim().lowercase().ifEmpty { "all" }
+        val stamp = MediaExecutionScheduler.mediaStoreStamp(context)
+        val cacheKey = "albums|$kind|$stamp"
+        MediaExecutionScheduler.getCachedAlbums(cacheKey)?.let { cached ->
+            cached.put("cacheHit", true)
+            return cached
+        }
+
         data class BucketAcc(
             val name: String,
+            var bucketId: String? = null,
+            var relativePath: String? = null,
             var imageCount: Int = 0,
             var videoCount: Int = 0,
             var audioCount: Int = 0,
@@ -312,16 +815,22 @@ object MediaLibraryEngine {
                 mediaType == "video" -> MediaStore.Video.Media.BUCKET_DISPLAY_NAME
                 else -> MediaStore.Images.Media.BUCKET_DISPLAY_NAME
             }
-            val projection = arrayOf(
-                MediaStore.MediaColumns._ID,
-                bucketCol,
-                MediaStore.MediaColumns.DATE_MODIFIED,
-            )
+            val projection = ArrayList<String>().apply {
+                add(MediaStore.MediaColumns._ID)
+                add(bucketCol)
+                add(MediaStore.MediaColumns.DATE_MODIFIED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.BUCKET_ID)
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                }
+            }
             val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
-            context.contentResolver.query(collection, projection, null, null, sortOrder)?.use { c ->
+            context.contentResolver.query(collection, projection.toTypedArray(), null, null, sortOrder)?.use { c ->
                 val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                 val bucketIdx = c.getColumnIndex(bucketCol)
                 val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                val bucketIdIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID) else -1
+                val relPathIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
                 while (c.moveToNext()) {
                     val name = if (bucketIdx >= 0 && !c.isNull(bucketIdx)) {
                         c.getString(bucketIdx)?.takeIf { it.isNotBlank() } ?: "Root"
@@ -331,6 +840,12 @@ object MediaLibraryEngine {
                     val mod = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
                     val uri = ContentUris.withAppendedId(collection, c.getLong(idIdx)).toString()
                     val acc = map.getOrPut(name) { BucketAcc(name = name) }
+                    if (acc.bucketId == null && bucketIdIdx >= 0 && !c.isNull(bucketIdIdx)) {
+                        acc.bucketId = c.getString(bucketIdIdx)
+                    }
+                    if (acc.relativePath == null && relPathIdx >= 0 && !c.isNull(relPathIdx)) {
+                        acc.relativePath = c.getString(relPathIdx)?.trimEnd('/')
+                    }
                     when (mediaType) {
                         "video" -> acc.videoCount++
                         "audio" -> acc.audioCount++
@@ -361,26 +876,34 @@ object MediaLibraryEngine {
         val albums = JSONArray()
         map.values.sortedByDescending { it.latestModifiedSec }.forEach { acc ->
             albums.put(
-                JSONObject()
-                    .put("name", acc.name)
-                    .put("count", acc.imageCount + acc.videoCount + acc.audioCount)
-                    .put("imageCount", acc.imageCount)
-                    .put("videoCount", acc.videoCount)
-                    .apply { if (acc.audioCount > 0) put("audioCount", acc.audioCount) }
-                    .put("latestModifiedSec", acc.latestModifiedSec)
-                    .put("coverUri", acc.coverUri),
+                JSONObject().apply {
+                    put("name", acc.name)
+                    if (!acc.bucketId.isNullOrBlank()) put("bucketId", acc.bucketId)
+                    if (!acc.relativePath.isNullOrBlank()) put("relativePath", acc.relativePath)
+                    put("count", acc.imageCount + acc.videoCount + acc.audioCount)
+                    put("imageCount", acc.imageCount)
+                    put("videoCount", acc.videoCount)
+                    if (acc.audioCount > 0) put("audioCount", acc.audioCount)
+                    put("latestModifiedSec", acc.latestModifiedSec)
+                    put("coverUri", acc.coverUri)
+                },
             )
         }
         val (partialAccess, grantedScopes) = readPermissionScopes(context)
-        return JSONObject().apply {
+        val (mediaVersion, generation) = readMediaStoreMeta(context, MediaStore.VOLUME_EXTERNAL)
+        val out = JSONObject().apply {
             put("type", kind)
             put("count", albums.length())
+            if (mediaVersion.isNotEmpty()) put("mediaVersion", mediaVersion)
+            if (generation >= 0L) put("generation", generation)
             if (partialAccess) {
                 put("partialAccess", true)
                 put("grantedScopes", grantedScopes)
             }
             put("albums", albums)
         }
+        MediaExecutionScheduler.putCachedAlbums(cacheKey, out)
+        return out
     }
 
     private fun readPermissionScopes(context: Context): Pair<Boolean, JSONArray> {
@@ -408,7 +931,236 @@ object MediaLibraryEngine {
                 }
             }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && granted(Manifest.permission.ACCESS_MEDIA_LOCATION)) {
+            scopes.put("media_location")
+        }
         return partial to scopes
+    }
+
+    /**
+     * Single-table `MediaStore.Files` query for `type="all"` on API 29+, supporting native SQL
+     * sorting and LIMIT/OFFSET across images, videos, and audio in one query.
+     */
+    private fun queryUnifiedFiles(
+        context: Context,
+        volumeName: String,
+        query: String?,
+        album: String?,
+        limitRows: Int,
+        offsetRows: Int,
+        sortBy: String,
+        ascending: Boolean,
+        out: MutableList<JSONObject>,
+        minDurationMs: Long? = null,
+        maxDurationMs: Long? = null,
+        minWidth: Int? = null,
+        afterSec: Long? = null,
+        beforeSec: Long? = null,
+        favoriteOnly: Boolean = false,
+        sinceGeneration: Long? = null,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val filesUri = MediaStore.Files.getContentUri(volumeName)
+        val projection = ArrayList<String>().apply {
+            add(MediaStore.MediaColumns._ID)
+            add(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            add(MediaStore.MediaColumns.DISPLAY_NAME)
+            add(MediaStore.MediaColumns.MIME_TYPE)
+            add(MediaStore.MediaColumns.SIZE)
+            add(MediaStore.MediaColumns.DATE_MODIFIED)
+            add(MediaStore.MediaColumns.DATE_ADDED)
+            add(MediaStore.MediaColumns.DATE_TAKEN)
+            add(MediaStore.MediaColumns.WIDTH)
+            add(MediaStore.MediaColumns.HEIGHT)
+            add(MediaStore.MediaColumns.ORIENTATION)
+            add(MediaStore.MediaColumns.DURATION)
+            add(MediaStore.MediaColumns.BUCKET_ID)
+            add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            add(MediaStore.MediaColumns.RELATIVE_PATH)
+            add(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+            add(MediaStore.MediaColumns.VOLUME_NAME)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(MediaStore.MediaColumns.IS_FAVORITE)
+                add(MediaStore.MediaColumns.CAPTURE_FRAMERATE)
+                add(MediaStore.MediaColumns.BITRATE)
+                add(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            }
+        }
+
+        val selections = ArrayList<String>()
+        val args = ArrayList<String>()
+        val allowedTypes = ArrayList<Int>().apply {
+            val needDuration = (minDurationMs != null && minDurationMs > 0L) || (maxDurationMs != null && maxDurationMs > 0L)
+            val needVisual = minWidth != null && minWidth > 0
+            if (!needDuration) add(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE)
+            add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
+            if (!needVisual) add(MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO)
+        }
+        selections.add("${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${allowedTypes.joinToString(",") { "?" }})")
+        allowedTypes.forEach { args.add(it.toString()) }
+
+        val q = query?.trim().orEmpty()
+        if (q.isNotEmpty()) {
+            selections.add("${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? ESCAPE '\\'")
+            args.add("%${escapeLike(q)}%")
+        }
+        val alb = album?.trim().orEmpty()
+        if (alb.isNotEmpty()) {
+            selections.add("(${MediaStore.MediaColumns.BUCKET_DISPLAY_NAME} LIKE ? ESCAPE '\\' OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\')")
+            val pattern = "%${escapeLike(alb)}%"
+            args.add(pattern)
+            args.add(pattern)
+        }
+        if (minDurationMs != null && minDurationMs > 0L) {
+            selections.add("${MediaStore.MediaColumns.DURATION} >= ?")
+            args.add(minDurationMs.toString())
+        }
+        if (maxDurationMs != null && maxDurationMs > 0L) {
+            selections.add("${MediaStore.MediaColumns.DURATION} <= ?")
+            args.add(maxDurationMs.toString())
+        }
+        if (minWidth != null && minWidth > 0) {
+            selections.add("(${MediaStore.MediaColumns.WIDTH} >= ? OR ${MediaStore.MediaColumns.HEIGHT} >= ?)")
+            args.add(minWidth.toString())
+            args.add(minWidth.toString())
+        }
+        if (afterSec != null && afterSec > 0L) {
+            selections.add("${MediaStore.MediaColumns.DATE_MODIFIED} >= ?")
+            args.add(afterSec.toString())
+        }
+        if (beforeSec != null && beforeSec > 0L) {
+            selections.add("${MediaStore.MediaColumns.DATE_MODIFIED} <= ?")
+            args.add(beforeSec.toString())
+        }
+        if (favoriteOnly && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            selections.add("${MediaStore.MediaColumns.IS_FAVORITE} = 1")
+        }
+        if (sinceGeneration != null && sinceGeneration > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            selections.add("${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?")
+            args.add(sinceGeneration.toString())
+        }
+
+        val selection = selections.joinToString(" AND ")
+        val selectionArgs = args.toTypedArray()
+        val sqlSortCol = when (sortBy) {
+            "name" -> MediaStore.MediaColumns.DISPLAY_NAME
+            "size" -> MediaStore.MediaColumns.SIZE
+            "dateAdded" -> MediaStore.MediaColumns.DATE_ADDED
+            "dateTaken" -> MediaStore.MediaColumns.DATE_TAKEN
+            "duration" -> MediaStore.MediaColumns.DURATION
+            else -> MediaStore.MediaColumns.DATE_MODIFIED
+        }
+
+        val useBundlePaging = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val cursor = if (useBundlePaging) {
+            val queryArgs = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(sqlSortCol))
+                putInt(
+                    ContentResolver.QUERY_ARG_SORT_DIRECTION,
+                    if (ascending) ContentResolver.QUERY_SORT_DIRECTION_ASCENDING else ContentResolver.QUERY_SORT_DIRECTION_DESCENDING,
+                )
+                putInt(ContentResolver.QUERY_ARG_LIMIT, limitRows)
+                if (offsetRows > 0) putInt(ContentResolver.QUERY_ARG_OFFSET, offsetRows)
+            }
+            context.contentResolver.query(filesUri, projection.toTypedArray(), queryArgs, null)
+        } else {
+            val dirSql = if (ascending) "ASC" else "DESC"
+            context.contentResolver.query(filesUri, projection.toTypedArray(), selection, selectionArgs, "$sqlSortCol $dirSql")
+        } ?: return false
+
+        val imgColUri = MediaStore.Images.Media.getContentUri(volumeName)
+        val vidColUri = MediaStore.Video.Media.getContentUri(volumeName)
+        val audColUri = MediaStore.Audio.Media.getContentUri(volumeName)
+
+        cursor.use { c ->
+            val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val mtIdx = c.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+            val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+            val addedIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+            val takenIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+            val wIdx = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+            val hIdx = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+            val orientIdx = c.getColumnIndex(MediaStore.MediaColumns.ORIENTATION)
+            val durIdx = c.getColumnIndex(MediaStore.MediaColumns.DURATION)
+            val bucketIdIdx = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID)
+            val bucketIdx = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val relPathIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val ownerIdx = c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+            val volIdx = c.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
+            val favIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE) else -1
+            val fpsIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.CAPTURE_FRAMERATE) else -1
+            val bitrateIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.BITRATE) else -1
+            val genIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) else -1
+
+            if (!useBundlePaging && offsetRows > 0) {
+                if (!c.moveToPosition(offsetRows - 1)) return true
+            }
+
+            var count = 0
+            while (c.moveToNext() && count < limitRows) {
+                val id = c.getLong(idIdx)
+                val mtInt = if (mtIdx >= 0) c.getInt(mtIdx) else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+                val (mediaType, itemCollection) = when (mtInt) {
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> "video" to vidColUri
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> "audio" to audColUri
+                    else -> "image" to imgColUri
+                }
+                val uri = ContentUris.withAppendedId(itemCollection, id)
+                val rawW = if (wIdx >= 0 && !c.isNull(wIdx)) c.getInt(wIdx) else 0
+                val rawH = if (hIdx >= 0 && !c.isNull(hIdx)) c.getInt(hIdx) else 0
+                val orient = if (orientIdx >= 0 && !c.isNull(orientIdx)) c.getInt(orientIdx) else 0
+                val (dispW, dispH) = computeDisplayDimensions(rawW, rawH, orient)
+
+                val obj = JSONObject().apply {
+                    put("id", id)
+                    put("mediaType", mediaType)
+                    put("uri", uri.toString())
+                    if (nameIdx >= 0) put("displayName", c.getString(nameIdx) ?: "")
+                    if (mimeIdx >= 0) put("mimeType", c.getString(mimeIdx) ?: "")
+                    if (sizeIdx >= 0) put("sizeBytes", c.getLong(sizeIdx))
+                    if (modIdx >= 0) put("dateModifiedSec", c.getLong(modIdx))
+                    if (addedIdx >= 0 && !c.isNull(addedIdx)) put("dateAddedSec", c.getLong(addedIdx))
+                    if (takenIdx >= 0 && !c.isNull(takenIdx)) {
+                        val taken = c.getLong(takenIdx)
+                        if (taken > 0L) put("dateTakenMs", taken)
+                    }
+                    if (rawW > 0) put("width", rawW)
+                    if (rawH > 0) put("height", rawH)
+                    if (orient != 0) put("orientation", orient)
+                    if (dispW > 0 && dispH > 0 && (dispW != rawW || dispH != rawH)) {
+                        put("displayWidth", dispW)
+                        put("displayHeight", dispH)
+                    }
+                    if (durIdx >= 0 && !c.isNull(durIdx)) {
+                        val d = c.getLong(durIdx)
+                        if (d > 0L) put("durationMs", d)
+                    }
+                    if (bucketIdx >= 0 && !c.isNull(bucketIdx)) put("album", c.getString(bucketIdx))
+                    if (bucketIdIdx >= 0 && !c.isNull(bucketIdIdx)) put("bucketId", c.getString(bucketIdIdx))
+                    if (relPathIdx >= 0 && !c.isNull(relPathIdx)) put("relativePath", c.getString(relPathIdx)?.trimEnd('/'))
+                    if (ownerIdx >= 0 && !c.isNull(ownerIdx)) put("ownerPackage", c.getString(ownerIdx))
+                    if (volIdx >= 0 && !c.isNull(volIdx)) put("volumeName", c.getString(volIdx))
+                    if (favIdx >= 0 && !c.isNull(favIdx) && c.getInt(favIdx) != 0) put("isFavorite", true)
+                    if (fpsIdx >= 0 && !c.isNull(fpsIdx)) {
+                        val fps = c.getFloat(fpsIdx)
+                        if (fps > 0f) put("captureFrameRate", Math.round(fps.toDouble() * 100.0) / 100.0)
+                    }
+                    if (bitrateIdx >= 0 && !c.isNull(bitrateIdx)) {
+                        val br = c.getLong(bitrateIdx)
+                        if (br > 0L) put("bitrate", br)
+                    }
+                    if (genIdx >= 0 && !c.isNull(genIdx)) put("generationModified", c.getLong(genIdx))
+                }
+                out.add(obj)
+                count++
+            }
+        }
+        return true
     }
 
     private fun queryCollection(
@@ -427,6 +1179,8 @@ object MediaLibraryEngine {
         minWidth: Int? = null,
         afterSec: Long? = null,
         beforeSec: Long? = null,
+        favoriteOnly: Boolean = false,
+        sinceGeneration: Long? = null,
     ) {
         val bucketColumn: String? = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> MediaStore.MediaColumns.BUCKET_DISPLAY_NAME
@@ -443,6 +1197,12 @@ object MediaLibraryEngine {
             else -> null
         }
 
+        val orientCol: String? = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (mediaType == "image" || mediaType == "video") -> MediaStore.MediaColumns.ORIENTATION
+            mediaType == "image" -> MediaStore.Images.Media.ORIENTATION
+            else -> null
+        }
+
         val projection = mutableListOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -451,18 +1211,36 @@ object MediaLibraryEngine {
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.DATE_ADDED,
         )
-        if (dateTakenCol != null) {
-            projection.add(dateTakenCol)
-        }
+        if (dateTakenCol != null) projection.add(dateTakenCol)
         if (mediaType == "image" || mediaType == "video") {
             projection.add(MediaStore.MediaColumns.WIDTH)
             projection.add(MediaStore.MediaColumns.HEIGHT)
         }
+        if (orientCol != null) projection.add(orientCol)
         if (mediaType == "video" || mediaType == "audio") {
             projection.add(MediaStore.MediaColumns.DURATION)
         }
-        if (bucketColumn != null) {
-            projection.add(bucketColumn)
+        if (bucketColumn != null) projection.add(bucketColumn)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            projection.add(MediaStore.MediaColumns.BUCKET_ID)
+            projection.add(MediaStore.MediaColumns.RELATIVE_PATH)
+            projection.add(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+            projection.add(MediaStore.MediaColumns.VOLUME_NAME)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            projection.add(MediaStore.MediaColumns.IS_FAVORITE)
+            projection.add(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            if (mediaType == "video" || mediaType == "audio") {
+                projection.add(MediaStore.MediaColumns.BITRATE)
+            }
+            if (mediaType == "video") {
+                projection.add(MediaStore.MediaColumns.CAPTURE_FRAMERATE)
+            }
+        }
+        if (mediaType == "audio") {
+            projection.add(MediaStore.Audio.Media.ARTIST)
+            projection.add(MediaStore.Audio.Media.ALBUM)
+            projection.add(MediaStore.Audio.Media.TITLE)
         }
 
         val selections = ArrayList<String>()
@@ -475,8 +1253,15 @@ object MediaLibraryEngine {
         val alb = album?.trim().orEmpty()
         if (alb.isNotEmpty()) {
             if (bucketColumn == null) return
-            selections.add("$bucketColumn LIKE ? ESCAPE '\\'")
-            args.add("%${escapeLike(alb)}%")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                selections.add("($bucketColumn LIKE ? ESCAPE '\\' OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\')")
+                val pat = "%${escapeLike(alb)}%"
+                args.add(pat)
+                args.add(pat)
+            } else {
+                selections.add("$bucketColumn LIKE ? ESCAPE '\\'")
+                args.add("%${escapeLike(alb)}%")
+            }
         }
 
         if (minDurationMs != null && minDurationMs > 0L) {
@@ -491,7 +1276,8 @@ object MediaLibraryEngine {
         }
         if (minWidth != null && minWidth > 0) {
             if (mediaType != "video" && mediaType != "image") return
-            selections.add("${MediaStore.MediaColumns.WIDTH} >= ?")
+            selections.add("(${MediaStore.MediaColumns.WIDTH} >= ? OR ${MediaStore.MediaColumns.HEIGHT} >= ?)")
+            args.add(minWidth.toString())
             args.add(minWidth.toString())
         }
         if (afterSec != null && afterSec > 0L) {
@@ -501,6 +1287,17 @@ object MediaLibraryEngine {
         if (beforeSec != null && beforeSec > 0L) {
             selections.add("${MediaStore.MediaColumns.DATE_MODIFIED} <= ?")
             args.add(beforeSec.toString())
+        }
+        if (favoriteOnly) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                selections.add("${MediaStore.MediaColumns.IS_FAVORITE} = 1")
+            } else {
+                return
+            }
+        }
+        if (sinceGeneration != null && sinceGeneration > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            selections.add("${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?")
+            args.add(sinceGeneration.toString())
         }
         val selection = if (selections.isEmpty()) null else selections.joinToString(" AND ")
         val selectionArgs = if (args.isEmpty()) null else args.toTypedArray()
@@ -544,8 +1341,20 @@ object MediaLibraryEngine {
             val takenIdx = if (dateTakenCol != null) c.getColumnIndex(dateTakenCol) else -1
             val wIdx = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
             val hIdx = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+            val orientIdx = if (orientCol != null) c.getColumnIndex(orientCol) else -1
             val durIdx = c.getColumnIndex(MediaStore.MediaColumns.DURATION)
             val bucketIdx = if (bucketColumn != null) c.getColumnIndex(bucketColumn) else -1
+            val bucketIdIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID) else -1
+            val relPathIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
+            val ownerIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME) else -1
+            val volIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME) else -1
+            val favIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE) else -1
+            val fpsIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.CAPTURE_FRAMERATE) else -1
+            val bitrateIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.BITRATE) else -1
+            val genIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) c.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) else -1
+            val artistIdx = if (mediaType == "audio") c.getColumnIndex(MediaStore.Audio.Media.ARTIST) else -1
+            val audioAlbumIdx = if (mediaType == "audio") c.getColumnIndex(MediaStore.Audio.Media.ALBUM) else -1
+            val titleIdx = if (mediaType == "audio") c.getColumnIndex(MediaStore.Audio.Media.TITLE) else -1
 
             if (!useBundlePaging && offsetRows > 0) {
                 if (!c.moveToPosition(offsetRows - 1)) return
@@ -555,6 +1364,10 @@ object MediaLibraryEngine {
             while (c.moveToNext() && count < limitRows) {
                 val id = c.getLong(idIdx)
                 val uri = ContentUris.withAppendedId(collection, id)
+                val rawW = if (wIdx >= 0 && !c.isNull(wIdx)) c.getInt(wIdx) else 0
+                val rawH = if (hIdx >= 0 && !c.isNull(hIdx)) c.getInt(hIdx) else 0
+                val orient = if (orientIdx >= 0 && !c.isNull(orientIdx)) c.getInt(orientIdx) else 0
+                val (dispW, dispH) = computeDisplayDimensions(rawW, rawH, orient)
                 val obj = JSONObject().apply {
                     put("id", id)
                     put("mediaType", mediaType)
@@ -568,10 +1381,32 @@ object MediaLibraryEngine {
                         val taken = c.getLong(takenIdx)
                         if (taken > 0L) put("dateTakenMs", taken)
                     }
-                    if (wIdx >= 0 && !c.isNull(wIdx)) put("width", c.getInt(wIdx))
-                    if (hIdx >= 0 && !c.isNull(hIdx)) put("height", c.getInt(hIdx))
+                    if (rawW > 0) put("width", rawW)
+                    if (rawH > 0) put("height", rawH)
+                    if (orient != 0) put("orientation", orient)
+                    if (dispW > 0 && dispH > 0 && (dispW != rawW || dispH != rawH)) {
+                        put("displayWidth", dispW)
+                        put("displayHeight", dispH)
+                    }
                     if (durIdx >= 0 && !c.isNull(durIdx)) put("durationMs", c.getLong(durIdx))
                     if (bucketIdx >= 0 && !c.isNull(bucketIdx)) put("album", c.getString(bucketIdx))
+                    if (bucketIdIdx >= 0 && !c.isNull(bucketIdIdx)) put("bucketId", c.getString(bucketIdIdx))
+                    if (relPathIdx >= 0 && !c.isNull(relPathIdx)) put("relativePath", c.getString(relPathIdx)?.trimEnd('/'))
+                    if (ownerIdx >= 0 && !c.isNull(ownerIdx)) put("ownerPackage", c.getString(ownerIdx))
+                    if (volIdx >= 0 && !c.isNull(volIdx)) put("volumeName", c.getString(volIdx))
+                    if (favIdx >= 0 && !c.isNull(favIdx) && c.getInt(favIdx) != 0) put("isFavorite", true)
+                    if (fpsIdx >= 0 && !c.isNull(fpsIdx)) {
+                        val fps = c.getFloat(fpsIdx)
+                        if (fps > 0f) put("captureFrameRate", Math.round(fps.toDouble() * 100.0) / 100.0)
+                    }
+                    if (bitrateIdx >= 0 && !c.isNull(bitrateIdx)) {
+                        val br = c.getLong(bitrateIdx)
+                        if (br > 0L) put("bitrate", br)
+                    }
+                    if (genIdx >= 0 && !c.isNull(genIdx)) put("generationModified", c.getLong(genIdx))
+                    if (artistIdx >= 0 && !c.isNull(artistIdx)) c.getString(artistIdx)?.takeIf { it.isNotBlank() && it != "<unknown>" }?.let { put("artist", it) }
+                    if (audioAlbumIdx >= 0 && !c.isNull(audioAlbumIdx)) c.getString(audioAlbumIdx)?.takeIf { it.isNotBlank() && it != "<unknown>" }?.let { put("audioAlbum", it) }
+                    if (titleIdx >= 0 && !c.isNull(titleIdx)) c.getString(titleIdx)?.takeIf { it.isNotBlank() }?.let { put("title", it) }
                 }
                 out.add(obj)
                 count++
@@ -584,8 +1419,9 @@ object MediaLibraryEngine {
     }
 
     /**
-     * Inspects multiple media sources (`sources[]`) in parallel (bounded 4-way concurrency),
-     * preserving input order and optionally caching every asset into a `.pi-doc.json` manifest.
+     * Inspects multiple media sources (`sources[]`) in parallel (bounded 4-way concurrency via
+     * [MediaExecutionScheduler.lightPool] at `THREAD_PRIORITY_DEFAULT`), preserving input order
+     * and cancelling futures cleanly on timeout.
      */
     fun inspectBatch(
         context: Context,
@@ -601,13 +1437,11 @@ object MediaLibraryEngine {
         }
         val appContext = context.applicationContext
         val capturedCwd = MediaPathResolver.currentRequestCwd()
-        val permits = Semaphore(4)
         val futures = ArrayList<Future<Pair<JSONObject?, String?>>>(cleaned.size)
         for (src in cleaned) {
             futures.add(
-                framePool.submit(
+                MediaExecutionScheduler.submitLight(
                     Callable {
-                        permits.acquire()
                         try {
                             MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
                                 inspectCore(appContext, src) to null
@@ -617,8 +1451,6 @@ object MediaLibraryEngine {
                                 ?: err.message
                                 ?: err::class.java.simpleName
                             null to msg
-                        } finally {
-                            permits.release()
                         }
                     },
                 ),
@@ -627,24 +1459,20 @@ object MediaLibraryEngine {
 
         val items = JSONArray()
         val warnings = ArrayList<String>()
-        val batchAssets = LinkedHashMap<String, JSONObject>()
         var succeeded = 0
         var failed = 0
-        var savedProjectGuestPath: String? = null
 
         for (i in cleaned.indices) {
             val src = cleaned[i]
             val (okObj, errMsg) = try {
                 futures[i].get(INSPECTOR_TIMEOUT_SEC * 2L, TimeUnit.SECONDS)
             } catch (err: Throwable) {
+                runCatching { futures[i].cancel(true) }
                 null to (err.message ?: err::class.java.simpleName)
             }
             if (okObj != null) {
                 items.put(if (compact) toCompactProbeRow(okObj) else okObj)
                 succeeded++
-                if (!projectPath.isNullOrBlank()) {
-                    batchAssets[src] = okObj
-                }
             } else {
                 failed++
                 val reason = errMsg ?: "未知错误"
@@ -668,26 +1496,64 @@ object MediaLibraryEngine {
             put("succeeded", succeeded)
             put("failed", failed)
             put("items", items)
-            if (savedProjectGuestPath != null) put("projectSaved", savedProjectGuestPath)
             if (warnings.isNotEmpty()) put("warnings", JSONArray(warnings))
         }
     }
 
     private fun inspectCore(context: Context, source: String): JSONObject {
         val uri = MediaPathResolver.resolveInputUri(context, source)
+        val fp = MediaExecutionScheduler.computeSourceFingerprint(context, uri)
+        val hasLocationPerm = hasMediaLocationPermission(context)
+        val cacheKey = fp?.let { "$it|loc=$hasLocationPerm" }
+        if (cacheKey != null) {
+            MediaExecutionScheduler.getCachedInspect(cacheKey)?.let { cached ->
+                cached.put("source", source)
+                return cached
+            }
+        }
+        val compute = {
+            val result = inspectCoreUncached(context, uri, source)
+            if (cacheKey != null) {
+                MediaExecutionScheduler.putCachedInspect(cacheKey, result)
+            }
+            result
+        }
+        val computed = if (cacheKey != null) {
+            MediaExecutionScheduler.coalesce("inspect:$cacheKey", compute)
+        } else {
+            compute()
+        }
+        // Return an isolated copy when served from shared coalesced/cached result so caller mutations stay local.
+        return JSONObject(computed.toString()).put("source", source)
+    }
+
+    private fun inspectCoreUncached(context: Context, uri: Uri, source: String): JSONObject {
         val mime = resolveMime(context, uri, source)
 
         if (mime.startsWith("image/")) {
+            val origUri = maybeRequireOriginalUri(context, uri)
+            val (headerBytes, reachedCap) = readHeaderBytes(context, origUri, MAX_IMAGE_HEADER_BYTES)
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openStream(context, uri).use { BitmapFactory.decodeStream(it, null, opts) }
+            if (headerBytes.isNotEmpty()) {
+                BitmapFactory.decodeByteArray(headerBytes, 0, headerBytes.size, opts)
+            }
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                openStream(context, origUri).use { BitmapFactory.decodeStream(it, null, opts) }
+            }
             if (opts.outWidth <= 0 || opts.outHeight <= 0) {
                 throw DeviceActionException(
                     DeviceDenial(DeviceDenial.ERROR, "无法解码图片尺寸或图片已损坏：$source"),
                 )
             }
-            val (rotation, exifObj) = readImageExif(context, uri)
-            val hasGainmap = detectUltraHdrGainmap(context, uri)
+            val effectiveMime = (opts.outMimeType ?: mime).lowercase(Locale.US)
+            val (rotation, exifObj) = readImageExifFromHeaderOrStream(context, origUri, headerBytes, reachedCap)
+            val hasGainmap = if (mightHaveUltraHdrGainmap(effectiveMime, headerBytes, reachedCap)) {
+                detectUltraHdrGainmap(context, uri)
+            } else {
+                false
+            }
             val sizeBytes = resolveSize(context, uri)
+            val (dispW, dispH) = computeDisplayDimensions(opts.outWidth, opts.outHeight, rotation)
             return JSONObject().apply {
                 put("source", source)
                 put("uri", uri.toString())
@@ -696,6 +1562,10 @@ object MediaLibraryEngine {
                 put("width", opts.outWidth)
                 put("height", opts.outHeight)
                 put("rotation", rotation)
+                if (dispW != opts.outWidth || dispH != opts.outHeight) {
+                    put("displayWidth", dispW)
+                    put("displayHeight", dispH)
+                }
                 put("hasGainmap", hasGainmap)
                 if (exifObj.length() > 0) put("exif", exifObj)
                 if (sizeBytes >= 0) put("sizeBytes", sizeBytes)
@@ -823,34 +1693,57 @@ object MediaLibraryEngine {
             }
         }
 
-        // Supplement container duration / bitrate via MediaMetadataRetriever when MetadataRetriever reports TIME_UNSET.
+        // Supplement container-level metadata (duration, bitrate, frameCount, captureFrameRate,
+        // ISO-6709 GPS location, recorded date, and audio ID3/MP4 tags) via MediaMetadataRetriever.
         var durationMs = if (rawDurUs != C.TIME_UNSET && rawDurUs >= 0L) rawDurUs / 1000L else -1L
         var frameCount: Long? = null
-        if (durationMs < 0L || totalBitrate <= 0L || (hasVideo && videoFps == null)) {
-            val mmr = MediaMetadataRetriever()
-            try {
-                mmr.setDataSource(context, uri)
-                if (durationMs < 0L) {
-                    durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                }
-                if (totalBitrate <= 0L) {
-                    totalBitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    frameCount = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull()
-                }
-                if (videoFps == null && frameCount != null && durationMs > 0L) {
-                    videoFps = (frameCount * 1000.0) / durationMs.toDouble()
-                }
-            } catch (_: Exception) {
-                // Best-effort supplement.
-            } finally {
-                runCatching { mmr.release() }
+        var captureFrameRate: Double? = null
+        var locationLatLon: Pair<Double, Double>? = null
+        var dateRecorded: String? = null
+        var audioArtist: String? = null
+        var audioAlbum: String? = null
+        var audioTitle: String? = null
+        var audioGenre: String? = null
+        var hasEmbeddedArt: Boolean? = null
+
+        val mmr = MediaMetadataRetriever()
+        try {
+            val origUri = maybeRequireOriginalUri(context, uri)
+            mmr.setDataSource(context, origUri)
+            if (durationMs < 0L) {
+                durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             }
+            if (totalBitrate <= 0L) {
+                totalBitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
+            }
+            if (hasVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                frameCount = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull()
+            }
+            if (videoFps == null && frameCount != null && durationMs > 0L) {
+                videoFps = (frameCount * 1000.0) / durationMs.toDouble()
+            }
+            if (hasVideo) {
+                captureFrameRate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                    ?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                locationLatLon = parseIso6709Location(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION))
+            }
+            dateRecorded = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)?.trim()?.takeIf { it.isNotEmpty() }
+            if (!hasVideo && hasAudio) {
+                audioArtist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.takeIf { it.isNotEmpty() && it != "<unknown>" }
+                audioAlbum = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()?.takeIf { it.isNotEmpty() && it != "<unknown>" }
+                audioTitle = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+                audioGenre = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.trim()?.takeIf { it.isNotEmpty() }
+                hasEmbeddedArt = runCatching { mmr.embeddedPicture != null }.getOrDefault(false)
+            }
+        } catch (_: Exception) {
+            // Best-effort container supplement.
+        } finally {
+            runCatching { mmr.release() }
         }
 
         val sizeBytes = resolveSize(context, uri)
         val cfrFlag = if (hasVideo) probeIsCfrFast(context.applicationContext, uri) else null
+        val dispDims = if (width != null && height != null) computeDisplayDimensions(width, height, rotation) else null
         return JSONObject().apply {
             put("source", source)
             if (hasVideo) {
@@ -873,9 +1766,24 @@ object MediaLibraryEngine {
             if (width != null) put("width", width)
             if (height != null) put("height", height)
             put("rotation", rotation)
+            if (dispDims != null && (dispDims.first != width || dispDims.second != height)) {
+                put("displayWidth", dispDims.first)
+                put("displayHeight", dispDims.second)
+            }
             if (totalBitrate > 0L) put("bitrate", totalBitrate)
             if (frameCount != null) put("frameCount", frameCount)
             if (videoFps != null) put("fps", Math.round(videoFps * 100.0) / 100.0)
+            if (captureFrameRate != null) put("captureFrameRate", Math.round(captureFrameRate * 100.0) / 100.0)
+            if (locationLatLon != null) {
+                put("latitude", locationLatLon.first)
+                put("longitude", locationLatLon.second)
+            }
+            if (dateRecorded != null) put("dateRecorded", dateRecorded)
+            if (audioArtist != null) put("artist", audioArtist)
+            if (audioAlbum != null) put("audioAlbum", audioAlbum)
+            if (audioTitle != null) put("title", audioTitle)
+            if (audioGenre != null) put("genre", audioGenre)
+            if (hasEmbeddedArt != null) put("hasEmbeddedArt", hasEmbeddedArt)
             put("isHdr", isHdr)
             if (primaryColorInfo != null) put("colorInfo", primaryColorInfo)
             put("tracks", tracks)
@@ -922,10 +1830,13 @@ object MediaLibraryEngine {
         if (full.has("width")) put("w", full.optInt("width"))
         if (full.has("height")) put("h", full.optInt("height"))
         if (full.has("rotation")) put("rotation", full.optInt("rotation"))
+        if (full.has("displayWidth")) put("dw", full.optInt("displayWidth"))
+        if (full.has("displayHeight")) put("dh", full.optInt("displayHeight"))
         when {
             full.has("fps") -> put("fps", full.optDouble("fps"))
             full.has("frameRate") -> put("fps", full.optDouble("frameRate"))
         }
+        if (full.has("captureFrameRate")) put("captureFps", full.optDouble("captureFrameRate"))
         if (full.has("cfr")) put("cfr", full.optBoolean("cfr"))
         if (full.has("vcodec")) put("vcodec", full.optString("vcodec"))
         if (full.has("bitDepth")) put("bitDepth", full.optInt("bitDepth"))
@@ -987,7 +1898,8 @@ object MediaLibraryEngine {
     ): JSONObject {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(context, uri)
+            val origUri = maybeRequireOriginalUri(context, uri)
+            retriever.setDataSource(context, origUri)
             val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
             val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -1012,8 +1924,36 @@ object MediaLibraryEngine {
             } else {
                 null
             }
+            val captureFrameRate = if (hasVideo) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                    ?.toDoubleOrNull()?.takeIf { it > 0.0 }
+            } else {
+                null
+            }
+            val locationLatLon = if (hasVideo) {
+                parseIso6709Location(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION))
+            } else {
+                null
+            }
+            val dateRecorded = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)?.trim()?.takeIf { it.isNotEmpty() }
+            val audioArtist = if (!hasVideo && hasAudio) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.takeIf { it.isNotEmpty() && it != "<unknown>" }
+            } else null
+            val audioAlbum = if (!hasVideo && hasAudio) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()?.takeIf { it.isNotEmpty() && it != "<unknown>" }
+            } else null
+            val audioTitle = if (!hasVideo && hasAudio) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+            } else null
+            val audioGenre = if (!hasVideo && hasAudio) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.trim()?.takeIf { it.isNotEmpty() }
+            } else null
+            val hasEmbeddedArt = if (!hasVideo && hasAudio) {
+                runCatching { retriever.embeddedPicture != null }.getOrDefault(false)
+            } else null
             val tracks = extractTracksMetadataCompat(context, uri)
             val sizeBytes = resolveSize(context, uri)
+            val dispDims = if (width != null && height != null) computeDisplayDimensions(width, height, rotation) else null
 
             JSONObject().apply {
                 put("source", source)
@@ -1027,9 +1967,24 @@ object MediaLibraryEngine {
                 if (width != null) put("width", width)
                 if (height != null) put("height", height)
                 put("rotation", rotation)
+                if (dispDims != null && (dispDims.first != width || dispDims.second != height)) {
+                    put("displayWidth", dispDims.first)
+                    put("displayHeight", dispDims.second)
+                }
                 if (bitrate != null) put("bitrate", bitrate)
                 if (frameCount != null) put("frameCount", frameCount)
                 if (estimatedFps != null) put("fps", Math.round(estimatedFps * 100.0) / 100.0)
+                if (captureFrameRate != null) put("captureFrameRate", Math.round(captureFrameRate * 100.0) / 100.0)
+                if (locationLatLon != null) {
+                    put("latitude", locationLatLon.first)
+                    put("longitude", locationLatLon.second)
+                }
+                if (dateRecorded != null) put("dateRecorded", dateRecorded)
+                if (audioArtist != null) put("artist", audioArtist)
+                if (audioAlbum != null) put("audioAlbum", audioAlbum)
+                if (audioTitle != null) put("title", audioTitle)
+                if (audioGenre != null) put("genre", audioGenre)
+                if (hasEmbeddedArt != null) put("hasEmbeddedArt", hasEmbeddedArt)
                 put("isHdr", isHdr)
                 put("tracks", tracks)
                 if (sizeBytes >= 0) put("sizeBytes", sizeBytes)
@@ -1325,8 +2280,9 @@ object MediaLibraryEngine {
                 put("frames", JSONArray().put(frameObj))
             }
         }
-        val (durationMs, displayW, displayH) = probeVideoBoundsAndDuration(context, uri)
-        val (dstW, dstH) = computeScaledTarget(displayW, displayH, targetMaxWidth)
+        val bounds = probeVideoBoundsAndDuration(context, uri)
+        val durationMs = bounds.durationMs
+        val (dstW, dstH) = computeScaledTarget(bounds.displayW, bounds.displayH, targetMaxWidth)
 
         val warnings = ArrayList<String>()
         if (timestampsMs.any { it < 0L }) {
@@ -1378,13 +2334,50 @@ object MediaLibraryEngine {
             )
         }
 
-        // Try official Media3 FrameExtractor first (hardware GPU + HDR->SDR + getThumbnail).
+        // Fast Route: SDR keyframe sampling uses lock-free independent hardware MediaMetadataRetriever
+        // (OPTION_CLOSEST_SYNC) so parallel calls across videos never contend on Media3's singleton ExoPlayer.
+        if (!thumbnail && !exact && !bounds.isHdr && timePlans.isNotEmpty()) {
+            val fastPlatform = runCatching {
+                MediaExecutionScheduler.withVideoDecodeSlot(context) {
+                    extractWithPlatformRetriever(
+                        context = context,
+                        uri = uri,
+                        source = source,
+                        durationMs = durationMs,
+                        timePlans = timePlans,
+                        exact = false,
+                        dstW = dstW,
+                        dstH = dstH,
+                        targetMaxWidth = targetMaxWidth,
+                        outDir = outDir,
+                        runToken = runToken,
+                        ext = ext,
+                        compressFormat = compressFormat,
+                        compressQuality = compressQuality,
+                        failOnMissing = failOnMissing || strictTimestamps,
+                        warningsOut = warnings,
+                        job = job,
+                    )
+                }
+            }.getOrNull()
+            if (fastPlatform != null) {
+                if (warnings.isNotEmpty()) fastPlatform.put("warnings", JSONArray(warnings))
+                return fastPlatform
+            }
+            if (job?.isCancelled == true) {
+                return JSONObject()
+            }
+        }
+
+        // Primary Route for HDR tone-mapping, exact seeking, and getThumbnail():
+        // Official Media3 FrameExtractor with HW-first MediaCodecSelector.DEFAULT + FIFO singleton lock.
         var media3FailureReason: String? = null
         val media3Frames = try {
             extractWithMedia3FrameExtractor(
                 context = context,
                 uri = uri,
                 source = source,
+                mimeType = bounds.mimeType,
                 durationMs = durationMs,
                 timePlans = timePlans,
                 thumbnail = thumbnail,
@@ -1421,25 +2414,27 @@ object MediaLibraryEngine {
         } else {
             timePlans
         }
-        return extractWithPlatformRetriever(
-            context = context,
-            uri = uri,
-            source = source,
-            durationMs = durationMs,
-            timePlans = fallbackPlans,
-            exact = exact,
-            dstW = dstW,
-            dstH = dstH,
-            targetMaxWidth = targetMaxWidth,
-            outDir = outDir,
-            runToken = runToken,
-            ext = ext,
-            compressFormat = compressFormat,
-            compressQuality = compressQuality,
-            failOnMissing = failOnMissing || strictTimestamps,
-            warningsOut = warnings,
-            job = job,
-        ).apply {
+        return MediaExecutionScheduler.withVideoDecodeSlot(context) {
+            extractWithPlatformRetriever(
+                context = context,
+                uri = uri,
+                source = source,
+                durationMs = durationMs,
+                timePlans = fallbackPlans,
+                exact = exact,
+                dstW = dstW,
+                dstH = dstH,
+                targetMaxWidth = targetMaxWidth,
+                outDir = outDir,
+                runToken = runToken,
+                ext = ext,
+                compressFormat = compressFormat,
+                compressQuality = compressQuality,
+                failOnMissing = failOnMissing || strictTimestamps,
+                warningsOut = warnings,
+                job = job,
+            )
+        }.apply {
             if (media3FailureReason != null) {
                 put("fallbackReason", media3FailureReason)
             }
@@ -1605,7 +2600,7 @@ object MediaLibraryEngine {
 
         val job = MediaJobManager.create("extract_frames")
         job.updateProgress(0, "extracting")
-        framePool.execute {
+        MediaExecutionScheduler.jobPool.execute {
             if (job.isCancelled) return@execute
             try {
                 val result = MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
@@ -1689,7 +2684,7 @@ object MediaLibraryEngine {
 
         val job = MediaJobManager.create("extract_frames")
         job.updateProgress(0, "extracting")
-        framePool.execute {
+        MediaExecutionScheduler.jobPool.execute {
             if (job.isCancelled) return@execute
             try {
                 val result = MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
@@ -1725,6 +2720,7 @@ object MediaLibraryEngine {
         context: Context,
         uri: Uri,
         source: String,
+        mimeType: String?,
         durationMs: Long,
         timePlans: List<TimestampPlan>,
         thumbnail: Boolean,
@@ -1745,80 +2741,103 @@ object MediaLibraryEngine {
         } else {
             emptyList()
         }
-        val builder = FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
-            .setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
-        if (effects.isNotEmpty()) {
-            builder.setEffects(effects)
-        }
 
-        val frames = JSONArray()
-        builder.build().use { extractor ->
-            if (thumbnail) {
-                if (job?.isCancelled == true) {
-                    return JSONObject().put("source", source).put("count", 0).put("frames", frames)
-                }
-                val frame = extractor.getThumbnail().get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
-                val bmp = frame.bitmap
-                val ts = frame.presentationTimeMs.coerceAtLeast(0L)
-                val file = File(outDir, "thumb_${runToken}_${ts}ms.$ext")
-                BufferedOutputStream(FileOutputStream(file), COPY_BUFFER_BYTES).use { stream ->
-                    bmp.compress(compressFormat, compressQuality, stream)
-                }
-                // Do NOT recycle FrameExtractor-owned Bitmaps (Media3 caches lastSeekDedupeFrame).
-                frames.put(
-                    JSONObject()
-                        .put("timestampMs", ts)
-                        .put("width", bmp.width)
-                        .put("height", bmp.height)
-                        .put("path", MediaPathResolver.toGuestPath(context, file))
-                        .put("hostPath", file.absolutePath)
-                        .put("bytes", file.length())
-                        .put("thumbnail", true),
-                )
-                job?.updateProgress(95, "extracting")
-            } else {
-                val total = timePlans.size.coerceAtLeast(1)
-                for ((idx, plan) in timePlans.withIndex()) {
-                    if (job?.isCancelled == true) break
-                    val future = extractor.getFrame(plan.effectiveMs)
-                    val frame = try {
-                        future.get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
-                    } catch (err: Throwable) {
-                        runCatching { future.cancel(true) }
-                        throw err
+        fun runPass(useSoftware: Boolean): JSONObject {
+            val builder = FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
+                .setMediaCodecSelector(if (useSoftware) MediaCodecSelector.PREFER_SOFTWARE else MediaCodecSelector.DEFAULT)
+                .setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+            if (effects.isNotEmpty()) {
+                builder.setEffects(effects)
+            }
+
+            val frames = JSONArray()
+            builder.build().use { extractor ->
+                if (thumbnail) {
+                    if (job?.isCancelled == true) {
+                        return JSONObject().put("source", source).put("count", 0).put("frames", frames)
                     }
+                    val frame = extractor.getThumbnail().get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
                     val bmp = frame.bitmap
-                    val actualMs = frame.presentationTimeMs.coerceAtLeast(0L)
-                    val file = File(outDir, "frame_${runToken}_${idx}_${actualMs}ms.$ext")
+                    val ts = frame.presentationTimeMs.coerceAtLeast(0L)
+                    val file = File(outDir, "thumb_${runToken}_${ts}ms.$ext")
                     BufferedOutputStream(FileOutputStream(file), COPY_BUFFER_BYTES).use { stream ->
                         bmp.compress(compressFormat, compressQuality, stream)
                     }
                     // Do NOT recycle FrameExtractor-owned Bitmaps (Media3 caches lastSeekDedupeFrame).
                     frames.put(
-                        JSONObject().apply {
-                            put("timestampMs", actualMs)
-                            put("requestedTimestampMs", plan.requestedMs)
-                            if (plan.clamped) {
-                                put("clamped", true)
-                                put("outOfRange", true)
-                            }
-                            put("width", bmp.width)
-                            put("height", bmp.height)
-                            put("path", MediaPathResolver.toGuestPath(context, file))
-                            put("hostPath", file.absolutePath)
-                            put("bytes", file.length())
-                        },
+                        JSONObject()
+                            .put("timestampMs", ts)
+                            .put("width", bmp.width)
+                            .put("height", bmp.height)
+                            .put("path", MediaPathResolver.toGuestPath(context, file))
+                            .put("hostPath", file.absolutePath)
+                            .put("bytes", file.length())
+                            .put("thumbnail", true),
                     )
-                    job?.updateProgress((((idx + 1) * 95) / total).coerceIn(1, 95), "extracting (${idx + 1}/$total)")
+                    job?.updateProgress(95, "extracting")
+                } else {
+                    val total = timePlans.size.coerceAtLeast(1)
+                    for ((idx, plan) in timePlans.withIndex()) {
+                        if (job?.isCancelled == true) break
+                        val future = extractor.getFrame(plan.effectiveMs)
+                        val frame = try {
+                            future.get(FRAME_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        } catch (err: Throwable) {
+                            runCatching { future.cancel(true) }
+                            throw err
+                        }
+                        val bmp = frame.bitmap
+                        val actualMs = frame.presentationTimeMs.coerceAtLeast(0L)
+                        val file = File(outDir, "frame_${runToken}_${idx}_${actualMs}ms.$ext")
+                        BufferedOutputStream(FileOutputStream(file), COPY_BUFFER_BYTES).use { stream ->
+                            bmp.compress(compressFormat, compressQuality, stream)
+                        }
+                        // Do NOT recycle FrameExtractor-owned Bitmaps (Media3 caches lastSeekDedupeFrame).
+                        frames.put(
+                            JSONObject().apply {
+                                put("timestampMs", actualMs)
+                                put("requestedTimestampMs", plan.requestedMs)
+                                if (plan.clamped) {
+                                    put("clamped", true)
+                                    put("outOfRange", true)
+                                }
+                                put("width", bmp.width)
+                                put("height", bmp.height)
+                                put("path", MediaPathResolver.toGuestPath(context, file))
+                                put("hostPath", file.absolutePath)
+                                put("bytes", file.length())
+                            },
+                        )
+                        job?.updateProgress((((idx + 1) * 95) / total).coerceIn(1, 95), "extracting (${idx + 1}/$total)")
+                    }
                 }
             }
+            return JSONObject().apply {
+                put("source", source)
+                put("extractor", if (useSoftware) "media3_frame_extractor_sw" else "media3_frame_extractor_hw")
+                put("durationMs", durationMs)
+                put("count", frames.length())
+                put("frames", frames)
+            }
         }
-        return JSONObject().apply {
-            put("source", source)
-            put("extractor", "media3_frame_extractor")
-            put("durationMs", durationMs)
-            put("count", frames.length())
-            put("frames", frames)
+
+        return MediaExecutionScheduler.withVideoDecodeSlot(context) {
+            MediaExecutionScheduler.withFrameExtractorLock {
+                val preferSwFirst = MediaExecutionScheduler.isHwFrameExtractorMimeBlacklisted(mimeType)
+                if (preferSwFirst) {
+                    runPass(useSoftware = true)
+                } else {
+                    try {
+                        runPass(useSoftware = false)
+                    } catch (err: Throwable) {
+                        if (job?.isCancelled == true || err is DeviceActionException || err is SecurityException || err is java.io.FileNotFoundException) {
+                            throw err
+                        }
+                        MediaExecutionScheduler.markHwFrameExtractorMimeUnsupported(mimeType)
+                        runPass(useSoftware = true)
+                    }
+                }
+            }
         }
     }
 
@@ -1928,7 +2947,15 @@ object MediaLibraryEngine {
         }
     }
 
-    private fun probeVideoBoundsAndDuration(context: Context, uri: Uri): Triple<Long, Int, Int> {
+    private data class VideoBoundsProbe(
+        val durationMs: Long,
+        val displayW: Int,
+        val displayH: Int,
+        val isHdr: Boolean,
+        val mimeType: String?,
+    )
+
+    private fun probeVideoBoundsAndDuration(context: Context, uri: Uri): VideoBoundsProbe {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
@@ -1936,11 +2963,18 @@ object MediaLibraryEngine {
             val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            val displayW = if (rot == 90 || rot == 270) rawH else rawW
-            val displayH = if (rot == 90 || rot == 270) rawW else rawH
-            Triple(durationMs, displayW, displayH)
+            val colorTransfer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull()
+            } else {
+                null
+            }
+            val isHdr = colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+            val mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+            val (displayW, displayH) = computeDisplayDimensions(rawW, rawH, rot)
+            VideoBoundsProbe(durationMs, displayW, displayH, isHdr, mimeType)
         } catch (_: Exception) {
-            Triple(0L, 0, 0)
+            VideoBoundsProbe(0L, 0, 0, false, null)
         } finally {
             runCatching { retriever.release() }
         }
@@ -2059,9 +3093,30 @@ object MediaLibraryEngine {
         val albumName = sanitizeAlbumName(album)
 
         val (collection, baseDir) = when {
-            mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MOVIES
-            mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_PICTURES
-            mime.startsWith("audio/") -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MUSIC
+            mime.startsWith("video/") -> {
+                val uriCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+                uriCol to Environment.DIRECTORY_MOVIES
+            }
+            mime.startsWith("image/") -> {
+                val uriCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                uriCol to Environment.DIRECTORY_PICTURES
+            }
+            mime.startsWith("audio/") -> {
+                val uriCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                }
+                uriCol to Environment.DIRECTORY_MUSIC
+            }
             else -> {
                 if (localFile != null) {
                     return AppFileExport.export(
@@ -2325,7 +3380,7 @@ object MediaLibraryEngine {
         MediaPathResolver.resolveInputUri(appContext, sourcePath)
         val job = MediaJobManager.create("media_save")
         job.updateProgress(10, "saving_to_gallery")
-        framePool.execute {
+        MediaExecutionScheduler.jobPool.execute {
             if (job.isCancelled) return@execute
             try {
                 val result = MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
@@ -2483,6 +3538,75 @@ object MediaLibraryEngine {
             .replace("%", "\\%")
             .replace("_", "\\_")
 
+    private fun hasMediaLocationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_MEDIA_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * Wraps a MediaStore `content://` URI with `MediaStore.setRequireOriginal(uri)` on API 29+
+     * when `ACCESS_MEDIA_LOCATION` is held so Android does not redact EXIF/video GPS coordinates.
+     */
+    private fun maybeRequireOriginalUri(context: Context, uri: Uri): Uri {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return uri
+        if (uri.scheme != "content" || uri.authority != MediaStore.AUTHORITY) return uri
+        if (!hasMediaLocationPermission(context)) return uri
+        return runCatching { MediaStore.setRequireOriginal(uri) }.getOrDefault(uri)
+    }
+
+    private fun readHeaderBytes(context: Context, uri: Uri, maxBytes: Int): Pair<ByteArray, Boolean> {
+        return runCatching {
+            openStream(context, uri).use { stream ->
+                val baos = ByteArrayOutputStream(min(64 * 1024, maxBytes))
+                val buf = ByteArray(16 * 1024)
+                var remaining = maxBytes
+                while (remaining > 0) {
+                    val n = stream.read(buf, 0, min(buf.size, remaining))
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    remaining -= n
+                }
+                val reachedCap = remaining == 0 && stream.read() != -1
+                baos.toByteArray() to reachedCap
+            }
+        }.getOrDefault(ByteArray(0) to false)
+    }
+
+    private fun containsAscii(haystack: ByteArray, needle: String): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.length) return false
+        val target = needle.toByteArray(Charsets.US_ASCII)
+        val limit = haystack.size - target.size
+        outer@ for (i in 0..limit) {
+            if (haystack[i] != target[0]) continue
+            for (j in 1 until target.size) {
+                if (haystack[i + j] != target[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun mightHaveUltraHdrGainmap(mime: String, headerBytes: ByteArray, reachedCap: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val isJpeg = mime == "image/jpeg" || mime == "image/jpg"
+        val isIsoHeif = mime == "image/heic" || mime == "image/heif" || mime == "image/avif"
+        if (!isJpeg && !isIsoHeif) return false
+        if (headerBytes.isEmpty()) return true
+        if (
+            containsAscii(headerBytes, "hdrgm") ||
+            containsAscii(headerBytes, "GainMap") ||
+            containsAscii(headerBytes, "21496") ||
+            (isIsoHeif && containsAscii(headerBytes, "tmap"))
+        ) {
+            return true
+        }
+        // JPEG XMP/APP1 always lives near file start; only large HEIF/AVIF may place `meta`/`tmap` past 2 MiB.
+        return isIsoHeif && reachedCap
+    }
+
     private fun detectUltraHdrGainmap(context: Context, uri: Uri): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
         return runCatching {
@@ -2503,64 +3627,74 @@ object MediaLibraryEngine {
         }.getOrDefault(false)
     }
 
-    private fun readImageExif(context: Context, uri: Uri): Pair<Int, JSONObject> {
+    private fun extractExifAttributes(exif: ExifInterface, obj: JSONObject): Int {
+        val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        val rotation = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
+            ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
+            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
+            else -> 0
+        }
+        fun putStr(key: String, tag: String) {
+            exif.getAttribute(tag)?.trim()?.takeIf { it.isNotEmpty() }?.let { obj.put(key, it) }
+        }
+        putStr("make", ExifInterface.TAG_MAKE)
+        putStr("model", ExifInterface.TAG_MODEL)
+        putStr("software", ExifInterface.TAG_SOFTWARE)
+        putStr("dateTime", ExifInterface.TAG_DATETIME_ORIGINAL)
+        if (!obj.has("dateTime")) putStr("dateTime", ExifInterface.TAG_DATETIME)
+        putStr("exposureTime", ExifInterface.TAG_EXPOSURE_TIME)
+        putStr("fNumber", ExifInterface.TAG_F_NUMBER)
+        putStr("iso", "PhotographicSensitivity")
+        if (!obj.has("iso")) putStr("iso", "ISOSpeedRatings")
+        putStr("focalLength", ExifInterface.TAG_FOCAL_LENGTH)
+        putStr("artist", ExifInterface.TAG_ARTIST)
+        putStr("copyright", ExifInterface.TAG_COPYRIGHT)
+        putStr("userComment", ExifInterface.TAG_USER_COMMENT)
+        putStr("description", ExifInterface.TAG_IMAGE_DESCRIPTION)
+        exif.latLong?.let { latLong ->
+            obj.put("latitude", latLong[0])
+            obj.put("longitude", latLong[1])
+        }
+        val alt = exif.getAltitude(Double.NaN)
+        if (!alt.isNaN()) obj.put("altitudeMeters", alt)
+        return rotation
+    }
+
+    private fun readImageExifFromHeaderOrStream(
+        context: Context,
+        origUri: Uri,
+        headerBytes: ByteArray,
+        reachedCap: Boolean,
+    ): Pair<Int, JSONObject> {
         val obj = JSONObject()
         var rotation = 0
         runCatching {
-            openStream(context, uri).use { input ->
-                val exif = ExifInterface(input)
-                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                rotation = when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
-                    else -> 0
-                }
-                fun putStr(key: String, tag: String) {
-                    exif.getAttribute(tag)?.trim()?.takeIf { it.isNotEmpty() }?.let { obj.put(key, it) }
-                }
-                putStr("make", ExifInterface.TAG_MAKE)
-                putStr("model", ExifInterface.TAG_MODEL)
-                putStr("software", ExifInterface.TAG_SOFTWARE)
-                putStr("dateTime", ExifInterface.TAG_DATETIME_ORIGINAL)
-                if (!obj.has("dateTime")) putStr("dateTime", ExifInterface.TAG_DATETIME)
-                putStr("exposureTime", ExifInterface.TAG_EXPOSURE_TIME)
-                putStr("fNumber", ExifInterface.TAG_F_NUMBER)
-                putStr("iso", "PhotographicSensitivity")
-                if (!obj.has("iso")) putStr("iso", "ISOSpeedRatings")
-                putStr("focalLength", ExifInterface.TAG_FOCAL_LENGTH)
-                putStr("artist", ExifInterface.TAG_ARTIST)
-                putStr("copyright", ExifInterface.TAG_COPYRIGHT)
-                putStr("userComment", ExifInterface.TAG_USER_COMMENT)
-                putStr("description", ExifInterface.TAG_IMAGE_DESCRIPTION)
-                exif.latLong?.let { latLong ->
-                    obj.put("latitude", latLong[0])
-                    obj.put("longitude", latLong[1])
-                }
-                val alt = exif.getAltitude(Double.NaN)
-                if (!alt.isNaN()) obj.put("altitudeMeters", alt)
+            if (headerBytes.isNotEmpty()) {
+                rotation = extractExifAttributes(ExifInterface(ByteArrayInputStream(headerBytes)), obj)
             }
-            // Overlay lossless UTF-8 values stored in standard XMP packet (capped at 2 MiB to prevent OOM on huge RAW/PNG).
-            val xmpTags = runCatching {
-                openStream(context, uri).use { stream ->
-                    val maxXmpBytes = 2 * 1024 * 1024
-                    val baos = java.io.ByteArrayOutputStream(minOf(64 * 1024, maxXmpBytes))
-                    val buf = ByteArray(16 * 1024)
-                    var remaining = maxXmpBytes
-                    while (remaining > 0) {
-                        val n = stream.read(buf, 0, minOf(buf.size, remaining))
-                        if (n <= 0) break
-                        baos.write(buf, 0, n)
-                        remaining -= n
-                    }
-                    app.pi.bridge.media.MediaExifUtf8.readXmpTags(baos.toByteArray())
+            // If file exceeded 2 MiB and EXIF lives at tail (e.g. large HEIF/WebP), fall back to full stream.
+            if ((headerBytes.isEmpty() || (reachedCap && obj.length() == 0 && rotation == 0))) {
+                openStream(context, origUri).use { input ->
+                    rotation = extractExifAttributes(ExifInterface(input), obj)
                 }
-            }.getOrDefault(emptyMap())
+            }
+            val xmpTags = if (headerBytes.isNotEmpty()) {
+                runCatching { app.pi.bridge.media.MediaExifUtf8.readXmpTags(headerBytes) }.getOrDefault(emptyMap())
+            } else {
+                emptyMap()
+            }
             for ((k, v) in xmpTags) {
                 if (v.isNotEmpty()) obj.put(k, v)
             }
         }
         return rotation to obj
+    }
+
+    private fun readImageExif(context: Context, uri: Uri): Pair<Int, JSONObject> {
+        val origUri = maybeRequireOriginalUri(context, uri)
+        val (headerBytes, reachedCap) = readHeaderBytes(context, origUri, MAX_IMAGE_HEADER_BYTES)
+        return readImageExifFromHeaderOrStream(context, origUri, headerBytes, reachedCap)
     }
 
     private fun sanitizeAlbumName(album: String?): String {

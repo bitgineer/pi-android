@@ -50,7 +50,7 @@ class DeviceBridgeRouter(
             "/app/audit" -> BridgeHttpResponse.okRaw(audit(params.optInt("lines", 100)))
 
             // --- MediaLibrary (MediaStore + Media3 Inspector + FrameExtractor + ExifInterface + XMP) ---
-            "/app/media/list", "/app/media/find" -> withCapability(DeviceCapability.MediaLibrary) {
+            "/app/media/list" -> withCapability(DeviceCapability.MediaLibrary) {
                 MediaLibraryEngine.list(
                     context = context,
                     type = optNullableString(params, "type") ?: "all",
@@ -65,6 +65,65 @@ class DeviceBridgeRouter(
                     minWidth = optNullableInt(params, "minWidth"),
                     afterSec = optNullableLong(params, "afterSec"),
                     beforeSec = optNullableLong(params, "beforeSec"),
+                    favoriteOnly = params.optBoolean("favoriteOnly", false),
+                    sinceGeneration = optNullableLong(params, "sinceGeneration"),
+                    volume = optNullableString(params, "volume"),
+                )
+            }
+            "/app/media/browse" -> withCapability(DeviceCapability.MediaLibrary) {
+                MediaLibraryEngine.browse(
+                    context = context,
+                    type = optNullableString(params, "type") ?: "all",
+                    query = optNullableString(params, "query"),
+                    album = optNullableString(params, "album"),
+                    limit = params.optInt("limit", 16),
+                    offset = params.optInt("offset", 0),
+                    sortBy = optNullableString(params, "sortBy") ?: "dateModified",
+                    sortOrder = optNullableString(params, "sortOrder") ?: "desc",
+                    minDurationMs = optNullableLong(params, "minDurationMs"),
+                    maxDurationMs = optNullableLong(params, "maxDurationMs"),
+                    minWidth = optNullableInt(params, "minWidth"),
+                    afterSec = optNullableLong(params, "afterSec"),
+                    beforeSec = optNullableLong(params, "beforeSec"),
+                    favoriteOnly = params.optBoolean("favoriteOnly", false),
+                    sinceGeneration = optNullableLong(params, "sinceGeneration"),
+                    volume = optNullableString(params, "volume"),
+                    columns = if (params.has("columns") && !params.isNull("columns")) params.optInt("columns", 0) else 0,
+                    tileWidth = params.optInt("tileWidth", 240),
+                    showTimestamps = params.optBoolean("showTimestamps", true),
+                    format = optNullableString(params, "format") ?: "jpg",
+                    quality = params.optInt("quality", 85),
+                    outputPath = optNullableString(params, "outputPath"),
+                )
+            }
+            "/app/media/thumbnail" -> withCapability(DeviceCapability.MediaLibrary) {
+                val sourcesArr = params.optJSONArray("sources")
+                val sourcesList = ArrayList<String>()
+                if (sourcesArr != null) {
+                    for (i in 0 until sourcesArr.length()) {
+                        if (!sourcesArr.isNull(i)) {
+                            val s = sourcesArr.optString(i, "").trim()
+                            if (s.isNotEmpty()) sourcesList.add(s)
+                        }
+                    }
+                }
+                if (sourcesList.isEmpty()) {
+                    val single = resolveMediaSourceParam(params)
+                    if (single.isNotEmpty()) sourcesList.add(single)
+                }
+                MediaLibraryEngine.extractThumbnails(
+                    context = context,
+                    sources = sourcesList,
+                    maxWidth = params.optInt("maxWidth", params.optInt("tileWidth", 320)),
+                    format = optNullableString(params, "format") ?: "jpg",
+                    quality = params.optInt("quality", 85),
+                    outputDir = optNullableString(params, "outputDir"),
+                )
+            }
+            "/app/media/stats" -> withCapability(DeviceCapability.MediaLibrary) {
+                MediaLibraryEngine.stats(
+                    context = context,
+                    volume = optNullableString(params, "volume"),
                 )
             }
             "/app/media/albums" -> withCapability(DeviceCapability.MediaLibrary) {
@@ -73,7 +132,7 @@ class DeviceBridgeRouter(
                     type = optNullableString(params, "type") ?: "all",
                 )
             }
-            "/app/media/inspect", "/app/media/probe" -> withCapability(DeviceCapability.MediaLibrary) {
+            "/app/media/inspect" -> withCapability(DeviceCapability.MediaLibrary) {
                 val project = optNullableString(params, "project")
                 val sourcesArr = params.optJSONArray("sources")
                 val sourcesList = ArrayList<String>()
@@ -263,17 +322,6 @@ class DeviceBridgeRouter(
                 if (tsArr != null) {
                     for (i in 0 until tsArr.length()) tsList.add(tsArr.optLong(i, 0L))
                 }
-                val showTimestamps = when {
-                    params.has("showTimestamps") && !params.isNull("showTimestamps") -> params.optBoolean("showTimestamps", true)
-                    params.has("showLabels") && !params.isNull("showLabels") -> params.optBoolean("showLabels", true)
-                    params.has("timestamps") && !params.isNull("timestamps") -> params.optBoolean("timestamps", true)
-                    else -> true
-                }
-                val measureLuma = when {
-                    params.has("measureLuma") && !params.isNull("measureLuma") -> params.optBoolean("measureLuma", false)
-                    params.has("luma") && !params.isNull("luma") -> params.optBoolean("luma", false)
-                    else -> false
-                }
                 app.pi.bridge.media.MediaAnalyzerEngine.generateTimelineStrip(
                     context = context,
                     source = resolveMediaSourceParam(params),
@@ -282,13 +330,45 @@ class DeviceBridgeRouter(
                     beatAligned = params.optBoolean("beatAligned", false),
                     tileWidth = params.optInt("tileWidth", 240),
                     columns = if (params.has("columns") && !params.isNull("columns")) params.optInt("columns", 0) else 0,
-                    showTimestamps = showTimestamps,
-                    measureLuma = measureLuma,
-                    exact = params.optBoolean("exact", true),
+                    showTimestamps = params.optBoolean("showTimestamps", true),
+                    measureLuma = params.optBoolean("measureLuma", false),
+                    exact = params.optBoolean("exact", false),
                     format = optNullableString(params, "format") ?: "jpg",
                     quality = params.optInt("quality", 88),
                     outputPath = optNullableString(params, "outputPath"),
                     outputDir = optNullableString(params, "outputDir"),
+                )
+            }
+            "/app/media/analyze" -> withCapability(DeviceCapability.MediaLibrary) {
+                val incArr = params.optJSONArray("include")
+                val include = if (incArr != null && incArr.length() > 0) {
+                    val s = LinkedHashSet<String>()
+                    for (i in 0 until incArr.length()) {
+                        if (!incArr.isNull(i)) {
+                            val v = incArr.optString(i, "").trim().lowercase()
+                            if (v.isNotEmpty()) s.add(v)
+                        }
+                    }
+                    s
+                } else {
+                    setOf("inspect", "strip", "scene_cuts", "audio")
+                }
+                app.pi.bridge.media.MediaAnalyzerEngine.analyzeVideoUnified(
+                    context = context,
+                    source = resolveMediaSourceParam(params),
+                    include = include,
+                    buckets = params.optInt("buckets", 12),
+                    tileWidth = params.optInt("tileWidth", 240),
+                    columns = if (params.has("columns") && !params.isNull("columns")) params.optInt("columns", 0) else 0,
+                    showTimestamps = params.optBoolean("showTimestamps", true),
+                    threshold = params.optDouble("threshold", 0.36),
+                    minShotDurationMs = params.optLong("minShotDurationMs", 800L),
+                    maxSamples = params.optInt("maxSamples", 180),
+                    computeBeats = params.optBoolean("computeBeats", true),
+                    speechDetectionMode = optNullableString(params, "speechDetectionMode") ?: "auto",
+                    format = optNullableString(params, "format") ?: "jpg",
+                    quality = params.optInt("quality", 86),
+                    outputPath = optNullableString(params, "outputPath"),
                 )
             }
             "/app/media/import" -> withCapability(DeviceCapability.MediaLibrary) {
@@ -506,12 +586,7 @@ class DeviceBridgeRouter(
                         }
                     }
                 }
-                val showTimestamps = when {
-                    params.has("showTimestamps") && !params.isNull("showTimestamps") -> params.optBoolean("showTimestamps", true)
-                    params.has("showLabels") && !params.isNull("showLabels") -> params.optBoolean("showLabels", true)
-                    params.has("timestamps") && !params.isNull("timestamps") -> params.optBoolean("timestamps", true)
-                    else -> true
-                }
+                val showTimestamps = params.optBoolean("showTimestamps", true)
                 if (sourcesList.isNotEmpty()) {
                     app.pi.bridge.media.MediaAnalyzerEngine.generateBatchContactSheet(
                         context = context,
@@ -553,7 +628,7 @@ class DeviceBridgeRouter(
                         endMs = params.optLong("endMs", -1L),
                         timestampsMs = tsList,
                         showTimestamps = showTimestamps,
-                        exact = if (params.has("exact") && !params.isNull("exact")) params.optBoolean("exact", true) else true,
+                        exact = if (params.has("exact") && !params.isNull("exact")) params.optBoolean("exact", false) else false,
                         format = optNullableString(params, "format") ?: "jpg",
                         quality = params.optInt("quality", 86),
                         outputPath = optNullableString(params, "outputPath"),
@@ -562,11 +637,6 @@ class DeviceBridgeRouter(
                 }
             }
             "/app/media/scene_cuts" -> withCapability(DeviceCapability.MediaLibrary) {
-                val showTimestamps = when {
-                    params.has("showTimestamps") && !params.isNull("showTimestamps") -> params.optBoolean("showTimestamps", true)
-                    params.has("showLabels") && !params.isNull("showLabels") -> params.optBoolean("showLabels", true)
-                    else -> true
-                }
                 app.pi.bridge.media.MediaAnalyzerEngine.detectSceneCuts(
                     context = context,
                     source = resolveMediaSourceParam(params),
@@ -574,8 +644,8 @@ class DeviceBridgeRouter(
                     threshold = params.optDouble("threshold", 0.36),
                     minShotDurationMs = params.optLong("minShotDurationMs", 800L),
                     maxSamples = params.optInt("maxSamples", 180),
-                    generateSheet = params.optBoolean("contactSheet", false) || params.optBoolean("generateContactSheet", false),
-                    showTimestamps = showTimestamps,
+                    generateSheet = params.optBoolean("contactSheet", false),
+                    showTimestamps = params.optBoolean("showTimestamps", true),
                     exact = if (params.has("exact") && !params.isNull("exact")) params.optBoolean("exact", false) else null,
                     columns = if (params.has("columns") && !params.isNull("columns")) params.optInt("columns", 0) else 0,
                     tileWidth = params.optInt("tileWidth", 320),
@@ -904,13 +974,15 @@ class DeviceBridgeRouter(
             "/app/capabilities",
             "/app/audit",
             "/app/media/list",
-            "/app/media/find",
+            "/app/media/browse",
+            "/app/media/thumbnail",
+            "/app/media/stats",
             "/app/media/albums",
             "/app/media/inspect",
-            "/app/media/probe",
             "/app/media/exif",
             "/app/media/frames",
             "/app/media/strip",
+            "/app/media/analyze",
             "/app/media/analyze_audio",
             "/app/media/contact_sheet",
             "/app/media/scene_cuts",
