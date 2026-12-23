@@ -63,12 +63,17 @@ object StudioTimelineIr {
         val durationMs: Long? = null,
         val hasExplicitDuration: Boolean = false,
         val speed: Float = 1f,
+        val speedSegments: List<StudioMedia3Effects.SpeedSegmentSpec> = emptyList(),
+        val maintainPitch: Boolean = true,
+        val flattenSlowMotion: Boolean = false,
         val hasAudio: Boolean = true,
         val volume: Float = 1f,
         val fadeInMs: Long = 0L,
         val fadeOutMs: Long = 0L,
         val rect: NormalizedRect? = null,
         val zIndex: Int = 0,
+        val videoEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
+        val audioEffects: List<StudioMedia3Effects.AudioEffectSpec> = emptyList(),
     )
 
     data class AudioTrackIr(
@@ -85,6 +90,7 @@ object StudioTimelineIr {
         val autoDuck: Boolean = false,
         val duckDb: Double = -14.0,
         val duckWindowsMs: List<LongRange> = emptyList(),
+        val audioEffects: List<StudioMedia3Effects.AudioEffectSpec> = emptyList(),
     )
 
     data class SceneSlotIr(
@@ -124,8 +130,13 @@ object StudioTimelineIr {
         val audioBitrate: Int = 0,
         val targetSizeMb: Double? = null,
         val backgroundColorArgb: Int = 0xFF000000.toInt(),
+        val hdrMode: String = "auto",
+        val iFrameIntervalSec: Float? = null,
+        val maxBFrames: Int? = null,
         val videoClips: List<VideoClipIr> = emptyList(),
         val audioTracks: List<AudioTrackIr> = emptyList(),
+        val videoEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
+        val audioEffects: List<StudioMedia3Effects.AudioEffectSpec> = emptyList(),
         val assembledHtml: String? = null,
         val hasHtmlGraphics: Boolean = false,
         val htmlIsStaticPromotable: Boolean = false,
@@ -142,13 +153,19 @@ object StudioTimelineIr {
         fun contentFingerprint(): String {
             val md = MessageDigest.getInstance("SHA-256")
             fun feed(s: String) = md.update(s.toByteArray(Charsets.UTF_8))
-            feed("$compositionId|$width|$height|$authoredWidth|$authoredHeight|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
+            feed("$compositionId|$width|$height|$authoredWidth|$authoredHeight|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hdrMode|$iFrameIntervalSec|$maxBFrames|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
             for (c in videoClips) {
-                feed("V:${c.id}:${c.src}:${c.isImage}:${c.timelineStartMs}:${c.inMs}:${c.outMs}:${c.durationMs}:${c.speed}:${c.hasAudio}:${c.volume}:${c.fadeInMs}:${c.fadeOutMs}:${c.rect}:${c.zIndex}|")
+                feed("V:${c.id}:${c.src}:${c.isImage}:${c.timelineStartMs}:${c.inMs}:${c.outMs}:${c.durationMs}:${c.speed}:${c.maintainPitch}:${c.flattenSlowMotion}:${c.hasAudio}:${c.volume}:${c.fadeInMs}:${c.fadeOutMs}:${c.rect}:${c.zIndex}|")
+                for (sp in c.speedSegments) feed("${sp.fingerprint()}|")
+                for (ve in c.videoEffects) feed("${ve.fingerprint()}|")
+                for (ae in c.audioEffects) feed("${ae.fingerprint()}|")
             }
             for (a in audioTracks) {
                 feed("A:${a.id}:${a.src}:${a.timelineStartMs}:${a.inMs}:${a.outMs}:${a.durationMs}:${a.volume}:${a.fadeInMs}:${a.fadeOutMs}:${a.loop}:${a.autoDuck}:${a.duckDb}:${a.duckWindowsMs}|")
+                for (ae in a.audioEffects) feed("${ae.fingerprint()}|")
             }
+            for (ve in videoEffects) feed("G${ve.fingerprint()}|")
+            for (ae in audioEffects) feed("G${ae.fingerprint()}|")
             assembledHtml?.let {
                 feed("H:${it.length}:")
                 md.update(it.toByteArray(Charsets.UTF_8))
@@ -579,6 +596,13 @@ object StudioTimelineIr {
             issues.add(LintIssue("error", "unsupported-audio-mime", "不支持的音频编码 audioMime：'$rawAudioMime'（支持 auto / aac / opus / vorbis）。"))
         }
 
+        val globalVideoEffects = StudioMedia3Effects.parseVideoEffects(overrides?.optJSONArray("effects"), "effects", issues)
+        val globalAudioEffects = StudioMedia3Effects.parseAudioEffects(overrides?.optJSONArray("audioEffects"), "audioEffects", issues)
+        val hdrMode = normalizeHdrMode(optNonNullString(outObj, "hdrMode") ?: optNonNullString(overrides, "hdrMode"))
+        val iFrameIntervalSec = (optPositiveDouble(outObj, "iFrameIntervalSec") ?: optPositiveDouble(overrides, "iFrameIntervalSec"))
+            ?.toFloat()?.coerceIn(0.5f, 30f)
+        val maxBFrames = parseOptionalNonNegativeInt(outObj, "maxBFrames") ?: parseOptionalNonNegativeInt(overrides, "maxBFrames")
+
         return TimelineIr(
             compositionId = compId,
             width = outW,
@@ -597,8 +621,13 @@ object StudioTimelineIr {
             audioBitrate = optPositiveInt(outObj, "audioBitrate") ?: optPositiveInt(overrides, "audioBitrate") ?: 0,
             targetSizeMb = optPositiveDouble(outObj, "targetSizeMb") ?: optPositiveDouble(overrides, "targetSizeMb"),
             backgroundColorArgb = parseColorArgb(compRoot?.attr("data-bg"), 0xFF000000.toInt()),
+            hdrMode = hdrMode,
+            iFrameIntervalSec = iFrameIntervalSec,
+            maxBFrames = maxBFrames?.coerceIn(0, 8),
             videoClips = videoClips,
             audioTracks = audioTracks,
+            videoEffects = globalVideoEffects,
+            audioEffects = globalAudioEffects,
             assembledHtml = assembled,
             hasHtmlGraphics = hasHtmlGraphics,
             htmlIsStaticPromotable = staticPromotable,
@@ -707,9 +736,20 @@ object StudioTimelineIr {
                     !isImage && explicitDurMs != null -> inMs + (explicitDurMs * speed).roundToLong().coerceAtLeast(1L)
                     else -> null
                 }
+                val speedSegments = if (isImage) {
+                    emptyList()
+                } else {
+                    StudioMedia3Effects.parseSpeedSegments(obj.optJSONArray("speedSegments"), "clips[$i].speedSegments", issues)
+                }
+                val clipVideoEffects = StudioMedia3Effects.parseVideoEffects(obj.optJSONArray("effects"), "clips[$i].effects", issues)
+                val clipAudioEffects = StudioMedia3Effects.parseAudioEffects(obj.optJSONArray("audioEffects"), "clips[$i].audioEffects", issues)
                 val durMs: Long? = when {
                     explicitDurMs != null -> explicitDurMs
-                    outMs != null -> ((outMs - inMs) / speed).roundToLong().coerceAtLeast(1L)
+                    outMs != null -> StudioMedia3Effects.computeSpeedMappedDurationMs(
+                        rawDurationMs = (outMs - inMs).coerceAtLeast(1L),
+                        baseSpeed = speed,
+                        segments = speedSegments,
+                    )
                     isImage -> 3000L
                     else -> null
                 }
@@ -739,12 +779,17 @@ object StudioTimelineIr {
                     durationMs = durMs,
                     hasExplicitDuration = explicitDurMs != null,
                     speed = speed,
+                    speedSegments = speedSegments,
+                    maintainPitch = obj.optBoolean("maintainPitch", true),
+                    flattenSlowMotion = obj.optBoolean("flattenSlowMotion", false),
                     hasAudio = !muted && obj.optBoolean("hasAudio", !isImage),
                     volume = vol,
                     fadeInMs = obj.optLong("fadeInMs", 0L).coerceAtLeast(0L),
                     fadeOutMs = obj.optLong("fadeOutMs", 0L).coerceAtLeast(0L),
                     rect = parseRectJson(obj.optJSONObject("rect")),
                     zIndex = obj.optInt("zIndex", 0),
+                    videoEffects = clipVideoEffects,
+                    audioEffects = clipAudioEffects,
                 )
                 videoClips.add(clip)
                 cursorMs = max(cursorMs, clip.timelineStartMs + (durMs ?: 3000L))
@@ -752,6 +797,12 @@ object StudioTimelineIr {
         }
 
         val audioTracks = parseAudioTracksJson(spec.optJSONArray("audioTracks") ?: spec.optJSONArray("audio"), issues)
+        val globalVideoEffects = StudioMedia3Effects.parseVideoEffects(spec.optJSONArray("effects"), "effects", issues)
+        val globalAudioEffects = StudioMedia3Effects.parseAudioEffects(spec.optJSONArray("audioEffects"), "audioEffects", issues)
+        val hdrMode = normalizeHdrMode(optNonNullString(outObj, "hdrMode") ?: optNonNullString(spec, "hdrMode"))
+        val iFrameIntervalSec = (optPositiveDouble(outObj, "iFrameIntervalSec") ?: optPositiveDouble(spec, "iFrameIntervalSec"))
+            ?.toFloat()?.coerceIn(0.5f, 30f)
+        val maxBFrames = parseOptionalNonNegativeInt(outObj, "maxBFrames") ?: parseOptionalNonNegativeInt(spec, "maxBFrames")
 
         val explicitDur = optPositiveLong(outObj, "durationMs") ?: optPositiveLong(spec, "durationMs")
         val audioEnd = audioTracks.maxOfOrNull { it.timelineStartMs + (it.durationMs ?: 0L) } ?: 0L
@@ -797,8 +848,13 @@ object StudioTimelineIr {
             audioBitrate = optPositiveInt(outObj, "audioBitrate") ?: optPositiveInt(spec, "audioBitrate") ?: 0,
             targetSizeMb = optPositiveDouble(outObj, "targetSizeMb") ?: optPositiveDouble(spec, "targetSizeMb"),
             backgroundColorArgb = parseColorArgb(optNonNullString(spec, "backgroundColor"), 0xFF000000.toInt()),
+            hdrMode = hdrMode,
+            iFrameIntervalSec = iFrameIntervalSec,
+            maxBFrames = maxBFrames?.coerceIn(0, 8),
             videoClips = videoClips,
             audioTracks = audioTracks,
+            videoEffects = globalVideoEffects,
+            audioEffects = globalAudioEffects,
             assembledHtml = null,
             hasHtmlGraphics = false,
             htmlIsStaticPromotable = false,
@@ -809,6 +865,19 @@ object StudioTimelineIr {
     }
 
     // ----------------------------------------- Internal Parsing Helpers ----
+
+    private fun normalizeHdrMode(raw: String?): String = when (raw?.trim()?.lowercase(Locale.US).orEmpty()) {
+        "keep", "keep_hdr" -> "keep"
+        "tone_map", "tonemap", "sdr", "opengl" -> "tone_map"
+        "tone_map_mediacodec", "mediacodec" -> "tone_map_mediacodec"
+        else -> "auto"
+    }
+
+    private fun parseOptionalNonNegativeInt(obj: JSONObject?, key: String): Int? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        val v = obj.optInt(key, -1)
+        return if (v >= 0) v else null
+    }
 
     private fun warnDeprecatedVisualFields(spec: JSONObject?, issues: MutableList<LintIssue>) {
         if (spec == null) return
@@ -821,8 +890,8 @@ object StudioTimelineIr {
                 LintIssue(
                     severity = "warning",
                     rule = "use-hyperframes-for-visual-effects",
-                    message = "字段 ${found.joinToString(", ")} 不再由 Media3 手搓着色器/Canvas 渲染；请改用 HyperFrames HTML/CSS/SVG（内置 456 个组件与 13 套字幕皮肤）渲染复杂视觉与动效。",
-                    fix = "通过 pimedia catalog 搜索对应字幕/Lottie/动效组件并在 index.html 中使用。",
+                    message = "字段 ${found.joinToString(", ")} 已废弃：调色/模糊/LUT/裁剪请直接使用原生 Media3 effects，复杂字幕/动效请使用 HyperFrames HTML/CSS/SVG。",
+                    fix = "使用 effects: [{type: 'hsl'|'brightness'|'contrast'|'lut'|'blur_bg'|...}] 或 HyperFrames index.html。",
                 ),
             )
         }
@@ -899,6 +968,7 @@ object StudioTimelineIr {
                 else -> obj.optDouble("volume", 1.0)
             }.takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 4f) ?: 1f
             val duckWindows = parseDuckWindows(obj.optJSONArray("duckWindows"), i, issues)
+            val trackAudioEffects = StudioMedia3Effects.parseAudioEffects(obj.optJSONArray("audioEffects"), "audioTracks[$i].audioEffects", issues)
             out.add(
                 AudioTrackIr(
                     id = optNonNullString(obj, "id") ?: "audio_$i",
@@ -914,6 +984,7 @@ object StudioTimelineIr {
                     autoDuck = obj.optBoolean("autoDuck", false) || duckWindows.isNotEmpty(),
                     duckDb = obj.optDouble("duckDb", -14.0).takeIf { it.isFinite() }?.coerceIn(-36.0, 0.0) ?: -14.0,
                     duckWindowsMs = duckWindows,
+                    audioEffects = trackAudioEffects,
                 ),
             )
         }

@@ -656,13 +656,16 @@ internal object StudioStillAndPdfRenderer {
             var delivered = false
             try {
                 if (hasVideo) {
-                    for (clip in selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)) {
+                    val activeClips = selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)
+                    val applyGlobalInExtractor = activeClips.size == 1 && ir.videoEffects.isNotEmpty()
+                    for (clip in activeClips) {
                         val localMs = (timeMs - clip.timelineStartMs).coerceAtLeast(0L)
-                        val srcTimeMs = clip.inMs + (localMs.toDouble() * clip.speed.toDouble()).roundToLong()
+                        val srcTimeMs = clip.inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(localMs, clip.speed, clip.speedSegments)
                         val effRect = clip.rect ?: StudioTimelineIr.NormalizedRect()
                         val targetW = (effRect.w * ir.width).roundToInt().coerceIn(64, ir.width)
                         val targetH = (effRect.h * ir.height).roundToInt().coerceIn(64, ir.height)
-                        decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH)?.let { raw ->
+                        val extraEffects = if (applyGlobalInExtractor) clip.videoEffects + ir.videoEffects else clip.videoEffects
+                        decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH, extraEffects)?.let { raw ->
                             try {
                                 drawClipBitmapFitToCanvas(canvas, raw, ir.width, ir.height, clip.rect)
                             } finally {
@@ -728,6 +731,7 @@ internal object StudioStillAndPdfRenderer {
         srcTimeMs: Long,
         targetW: Int = 1920,
         targetH: Int = 1920,
+        videoEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
     ): Bitmap? {
         val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
         return if (clip.isImage) {
@@ -750,11 +754,18 @@ internal object StudioStillAndPdfRenderer {
             val evenW = roundToEvenDim(targetW)
             val evenH = roundToEvenDim(targetH)
             val tsMs = srcTimeMs.coerceAtLeast(0L)
-            // Primary: official Media3 FrameExtractor (hardware GPU decode + HDR->SDR tone-map + GPU scale)
+            val preEffects = videoEffects.filter { !it.isOverlay() }
+            val overlayEffects = videoEffects.filter { it.isOverlay() }
+            val extractorEffects = buildList<Effect> {
+                if (preEffects.isNotEmpty()) addAll(StudioMedia3Effects.buildVideoEffects(context, preEffects, baseDir))
+                add(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT))
+                if (overlayEffects.isNotEmpty()) addAll(StudioMedia3Effects.buildVideoEffects(context, overlayEffects, baseDir))
+            }
+            // Primary: official Media3 FrameExtractor (hardware GPU decode + HDR->SDR tone-map + GPU effects & scale)
             val media3Bmp = runCatching {
                 FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
                     .setSeekParameters(SeekParameters.EXACT)
-                    .setEffects(listOf(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT)))
+                    .setEffects(extractorEffects)
                     .build()
                     .use { extractor ->
                         val frame = extractor.getFrame(tsMs).get(12L, TimeUnit.SECONDS)

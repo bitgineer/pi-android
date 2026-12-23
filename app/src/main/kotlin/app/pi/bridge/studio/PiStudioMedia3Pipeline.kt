@@ -2,47 +2,26 @@ package app.pi.bridge.studio
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.graphics.RectF
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
-import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.Message
-import android.view.View
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.annotation.OptIn
-import androidx.exifinterface.media.ExifInterface
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.OverlaySettings
+import androidx.media3.common.SpeedParameters
 import androidx.media3.common.VideoCompositorSettings
 import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Size as Media3Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.StaticOverlaySettings
-import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.inspector.frame.FrameExtractor
 import androidx.media3.transformer.AudioEncoderSettings
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultAssetLoaderFactory
@@ -57,26 +36,17 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
-import app.pi.PiActivityTracker
 import app.pi.bridge.DeviceActionException
 import app.pi.bridge.DeviceDenial
 import app.pi.bridge.MediaJobManager
 import app.pi.bridge.MediaPathResolver
-import app.pi.bridge.WebViewLocalMediaResponder
-import app.pi.bridge.WebViewPdfExporter
-import app.pi.bridge.media.MediaAnalyzerEngine
 import app.pi.bridge.media.PiMuxerFactory
-import app.pi.ui.render.rich.svg.PiWebViewBootstrap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -104,22 +74,21 @@ internal object StudioMedia3Pipeline {
         probe: StudioSmartPlanner.StreamProbe?,
     ): Long {
         if (clip.durationMs != null && clip.durationMs > 0L) return clip.durationMs
-        val speed = clip.speed.coerceIn(0.25f, 8f).toDouble()
         if (clip.outMs != null && clip.outMs > clip.inMs) {
-            return ((clip.outMs - clip.inMs) / speed).roundToLong().coerceAtLeast(1L)
+            return StudioMedia3Effects.computeSpeedMappedDurationMs(
+                rawDurationMs = clip.outMs - clip.inMs,
+                baseSpeed = clip.speed,
+                segments = clip.speedSegments,
+            )
         }
         if (probe != null && probe.valid && probe.durationMs > 0L) {
-            return ((probe.durationMs - clip.inMs).coerceAtLeast(1L) / speed).roundToLong().coerceAtLeast(1L)
+            return StudioMedia3Effects.computeSpeedMappedDurationMs(
+                rawDurationMs = (probe.durationMs - clip.inMs).coerceAtLeast(1L),
+                baseSpeed = clip.speed,
+                segments = clip.speedSegments,
+            )
         }
         return 3000L
-    }
-
-    internal fun constantSpeedProvider(speed: Float): SpeedProvider {
-        val clamped = speed.coerceIn(0.25f, 8f)
-        return object : SpeedProvider {
-            override fun getSpeed(timeUs: Long): Float = clamped
-            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
-        }
     }
 
     internal data class VideoLaneClip(
@@ -233,12 +202,20 @@ internal object StudioMedia3Pipeline {
         probes: List<StudioSmartPlanner.StreamProbe?>,
         hasMultiLaneOverlay: Boolean = false,
     ): Int {
+        val hasSdrOnlyEffects = ir.videoEffects.any { it.requiresSdrToneMap() } ||
+            ir.videoClips.any { c -> c.videoEffects.any { it.requiresSdrToneMap() } }
+        when (ir.hdrMode) {
+            "tone_map" -> return Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+            "tone_map_mediacodec" -> return Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
+            "keep" -> if (!hasSdrOnlyEffects) return Composition.HDR_MODE_KEEP_HDR
+        }
         val hasHdrVideo = probes.any { p ->
             p != null && p.valid && p.hasVideo &&
                 (p.colorTransfer == C.COLOR_TRANSFER_HLG || p.colorTransfer == C.COLOR_TRANSFER_ST2084)
         }
         if (!hasHdrVideo) return Composition.HDR_MODE_KEEP_HDR
         val hasSdrOrImage = ir.hasHtmlGraphics ||
+            hasSdrOnlyEffects ||
             hasMultiLaneOverlay ||
             ir.videoClips.any { it.isImage } ||
             probes.any { p ->
@@ -249,6 +226,60 @@ internal object StudioMedia3Pipeline {
             Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
         } else {
             Composition.HDR_MODE_KEEP_HDR
+        }
+    }
+
+    internal fun appendDecoupledClipAudioSequences(
+        context: Context,
+        baseDir: File?,
+        clipPairs: List<Pair<StudioTimelineIr.VideoClipIr, StudioSmartPlanner.StreamProbe?>>,
+        sequences: MutableList<EditedMediaItemSequence>,
+    ) {
+        for ((clip, probe) in clipPairs) {
+            if (!clip.hasAudio || clip.isImage) continue
+            if (probe != null && probe.valid && !probe.hasAudio) continue
+            val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
+            val mBuilder = MediaItem.Builder().setUri(uri)
+            val hasExplicitTrim = clip.inMs > 0L || clip.outMs != null || clip.hasExplicitDuration
+            val effOutMs = if (hasExplicitTrim) {
+                clip.outMs ?: clip.durationMs?.let { clip.inMs + (it * clip.speed).roundToLong().coerceAtLeast(1L) }
+            } else {
+                null
+            }
+            if (hasExplicitTrim) {
+                val cfg = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(clip.inMs.coerceAtLeast(0L))
+                if (effOutMs != null && effOutMs > clip.inMs) cfg.setEndPositionMs(effOutMs)
+                mBuilder.setClippingConfiguration(cfg.build())
+            }
+            val procs = ArrayList<AudioProcessor>()
+            val clipDur = effectiveClipDurationMs(clip, probe)
+            val gainProc = StudioGpuEffects.StudioAudioGainFadeProcessor(
+                volume = clip.volume,
+                fadeInMs = clip.fadeInMs,
+                fadeOutMs = clip.fadeOutMs,
+                durationMs = clipDur,
+                timelineStartMs = clip.timelineStartMs,
+            )
+            if (!gainProc.isNoOp()) procs.add(gainProc)
+            if (clip.audioEffects.isNotEmpty()) {
+                procs.addAll(StudioMedia3Effects.buildAudioProcessors(clip.audioEffects))
+            }
+            val speedProvider = StudioMedia3Effects.buildSpeedProvider(clip.speed, clip.speedSegments)
+            val seqBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+            if (clip.timelineStartMs > 0L) {
+                seqBuilder.addGap(clip.timelineStartMs * 1000L)
+            }
+            seqBuilder.addItem(
+                EditedMediaItem.Builder(mBuilder.build())
+                    .setRemoveVideo(true)
+                    .setFlattenForSlowMotion(clip.flattenSlowMotion)
+                    .apply {
+                        if (speedProvider != null) setSpeed(SpeedParameters(speedProvider, clip.maintainPitch))
+                        if (procs.isNotEmpty()) setEffects(Effects(procs, emptyList()))
+                    }
+                    .build(),
+            )
+            sequences.add(seqBuilder.build())
         }
     }
 
@@ -307,6 +338,24 @@ internal object StudioMedia3Pipeline {
                     timelineStartMs = clip.timelineStartMs,
                 )
                 if (!gainProc.isNoOp()) clipAudioProcs.add(gainProc)
+                if (clip.audioEffects.isNotEmpty()) {
+                    clipAudioProcs.addAll(StudioMedia3Effects.buildAudioProcessors(clip.audioEffects))
+                }
+            }
+
+            val combinedVideoEffects = ArrayList<Effect>(perClipVideoEffects.size + clip.videoEffects.size)
+            if (!isPassthrough && clip.videoEffects.isNotEmpty()) {
+                val preEffects = clip.videoEffects.filter { !it.isOverlay() }
+                val overlayEffects = clip.videoEffects.filter { it.isOverlay() }
+                if (preEffects.isNotEmpty()) {
+                    combinedVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, preEffects, baseDir))
+                }
+                combinedVideoEffects.addAll(perClipVideoEffects)
+                if (overlayEffects.isNotEmpty()) {
+                    combinedVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, overlayEffects, baseDir))
+                }
+            } else {
+                combinedVideoEffects.addAll(perClipVideoEffects)
             }
 
             if (clip.isImage) {
@@ -314,62 +363,19 @@ internal object StudioMedia3Pipeline {
             }
             val editedBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
                 .setRemoveAudio(!keepAudio)
+                .setFlattenForSlowMotion(clip.flattenSlowMotion)
             if (clip.isImage) {
                 editedBuilder.setFrameRate(ir.fps)
             }
-            if (!clip.isImage && abs(clip.speed - 1f) > 0.01f) {
-                editedBuilder.setSpeed(constantSpeedProvider(clip.speed))
+            if (!clip.isImage) {
+                StudioMedia3Effects.buildSpeedProvider(clip.speed, clip.speedSegments)?.let {
+                    editedBuilder.setSpeed(SpeedParameters(it, clip.maintainPitch))
+                }
             }
-            if (clipAudioProcs.isNotEmpty() || perClipVideoEffects.isNotEmpty()) {
-                editedBuilder.setEffects(Effects(clipAudioProcs, perClipVideoEffects))
+            if (clipAudioProcs.isNotEmpty() || combinedVideoEffects.isNotEmpty()) {
+                editedBuilder.setEffects(Effects(clipAudioProcs, combinedVideoEffects))
             }
             return editedBuilder.build()
-        }
-
-        fun appendDecoupledClipAudioSequences(clipPairs: List<Pair<StudioTimelineIr.VideoClipIr, StudioSmartPlanner.StreamProbe?>>) {
-            for ((clip, probe) in clipPairs) {
-                if (!clip.hasAudio || clip.isImage) continue
-                if (probe != null && probe.valid && !probe.hasAudio) continue
-                val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
-                val mBuilder = MediaItem.Builder().setUri(uri)
-                val hasExplicitTrim = clip.inMs > 0L || clip.outMs != null || clip.hasExplicitDuration
-                val effOutMs = if (hasExplicitTrim) {
-                    clip.outMs ?: clip.durationMs?.let { clip.inMs + (it * clip.speed).roundToLong().coerceAtLeast(1L) }
-                } else {
-                    null
-                }
-                if (hasExplicitTrim) {
-                    val cfg = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(clip.inMs.coerceAtLeast(0L))
-                    if (effOutMs != null && effOutMs > clip.inMs) cfg.setEndPositionMs(effOutMs)
-                    mBuilder.setClippingConfiguration(cfg.build())
-                }
-                val procs = ArrayList<AudioProcessor>()
-                val clipDur = effectiveClipDurationMs(clip, probe)
-                val gainProc = StudioGpuEffects.StudioAudioGainFadeProcessor(
-                    volume = clip.volume,
-                    fadeInMs = clip.fadeInMs,
-                    fadeOutMs = clip.fadeOutMs,
-                    durationMs = clipDur,
-                    timelineStartMs = clip.timelineStartMs,
-                )
-                if (!gainProc.isNoOp()) procs.add(gainProc)
-                val seqBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
-                if (clip.timelineStartMs > 0L) {
-                    seqBuilder.addGap(clip.timelineStartMs * 1000L)
-                }
-                seqBuilder.addItem(
-                    EditedMediaItem.Builder(mBuilder.build())
-                        .setRemoveVideo(true)
-                        .apply {
-                            if (abs(clip.speed - 1f) > 0.01f) {
-                                setSpeed(constantSpeedProvider(clip.speed))
-                            }
-                            if (procs.isNotEmpty()) setEffects(Effects(procs, emptyList()))
-                        }
-                        .build(),
-                )
-                sequences.add(seqBuilder.build())
-            }
         }
 
         val sortedClipPairs = ir.videoClips
@@ -390,7 +396,7 @@ internal object StudioMedia3Pipeline {
 
         if (container.isAudioOnly) {
             if (sortedClipPairs.isNotEmpty()) {
-                appendDecoupledClipAudioSequences(sortedClipPairs)
+                appendDecoupledClipAudioSequences(context, baseDir, sortedClipPairs, sequences)
             }
         } else if (useMultiTrackCompositor) {
             val baseLaneNeedsCanvas = videoLanes.firstOrNull().orEmpty().any { !isFullFrameRect(it.clip.rect) }
@@ -480,7 +486,7 @@ internal object StudioMedia3Pipeline {
                 )
                 compositorLaneSpecs.add(null)
             }
-            appendDecoupledClipAudioSequences(sortedClipPairs)
+            appendDecoupledClipAudioSequences(context, baseDir, sortedClipPairs, sequences)
         } else {
             if (sortedClipPairs.isNotEmpty()) {
                 val hasAnyAudioClip = sortedClipPairs.any { (clip, probe) ->
@@ -542,7 +548,7 @@ internal object StudioMedia3Pipeline {
                 }
                 sequences.add(videoSeq.build())
                 if (decoupleAudio) {
-                    appendDecoupledClipAudioSequences(sortedClipPairs)
+                    appendDecoupledClipAudioSequences(context, baseDir, sortedClipPairs, sequences)
                 }
             } else {
                 val blankPng = ensureSolidCanvasPng(context, ir.backgroundColorArgb)
@@ -571,6 +577,11 @@ internal object StudioMedia3Pipeline {
         }
 
         val compBuilder = Composition.Builder(sequences)
+        val globalAudioProcs = if (applyAudioEffects && ir.audioEffects.isNotEmpty()) {
+            StudioMedia3Effects.buildAudioProcessors(ir.audioEffects)
+        } else {
+            emptyList()
+        }
 
         if (!container.isAudioOnly && !isPassthrough) {
             compBuilder.setHdrMode(resolveCompositionHdrMode(ir, plan.clipProbes, useMultiTrackCompositor))
@@ -603,7 +614,13 @@ internal object StudioMedia3Pipeline {
             }
 
             val globalVideoEffects = ArrayList<Effect>()
-            if (!useMultiTrackCompositor) {
+            val globalPreEffects = ir.videoEffects.filter { !it.isOverlay() }
+            val globalOverlays = ir.videoEffects.filter { it.isOverlay() }
+            if (globalPreEffects.isNotEmpty()) {
+                globalVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, globalPreEffects, baseDir))
+            }
+            val globalChangesSize = globalPreEffects.any { it.type in setOf("crop", "scale_rotate", "blur_bg") }
+            if (!useMultiTrackCompositor || globalChangesSize) {
                 globalVideoEffects.add(
                     Presentation.createForWidthAndHeight(
                         ir.width,
@@ -655,11 +672,17 @@ internal object StudioMedia3Pipeline {
                 }
             }
 
+            if (globalOverlays.isNotEmpty()) {
+                globalVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, globalOverlays, baseDir))
+            }
+
             if (frameTap != null) {
                 globalVideoEffects.add(frameTap)
             }
 
-            compBuilder.setEffects(Effects(emptyList(), globalVideoEffects))
+            compBuilder.setEffects(Effects(globalAudioProcs, globalVideoEffects))
+        } else if (globalAudioProcs.isNotEmpty()) {
+            compBuilder.setEffects(Effects(globalAudioProcs, emptyList()))
         }
 
         return compBuilder.build()
@@ -720,11 +743,16 @@ internal object StudioMedia3Pipeline {
                 duckGainLinear = duckGain,
                 timelineStartMs = track.timelineStartMs,
             )
+            val trackProcs = ArrayList<AudioProcessor>()
+            if (!gainProc.isNoOp()) trackProcs.add(gainProc)
+            if (track.audioEffects.isNotEmpty()) {
+                trackProcs.addAll(StudioMedia3Effects.buildAudioProcessors(track.audioEffects))
+            }
             val editedAudio = EditedMediaItem.Builder(mediaBuilder.build())
                 .setRemoveVideo(true)
                 .apply {
-                    if (!gainProc.isNoOp()) {
-                        setEffects(Effects(listOf(gainProc), emptyList()))
+                    if (trackProcs.isNotEmpty()) {
+                        setEffects(Effects(trackProcs, emptyList()))
                     }
                 }
                 .build()
@@ -860,9 +888,11 @@ internal object StudioMedia3Pipeline {
                             audioBitrate = aBps,
                             hasAudio = hasAudio,
                         )
+                        val iFrameSec = ir.iFrameIntervalSec ?: if (ir.targetSizeMb != null) 4.0f else 2.0f
                         val vSettingsBuilder = VideoEncoderSettings.Builder()
                             .setBitrate(targetBps)
-                            .setiFrameIntervalSeconds(if (ir.targetSizeMb != null) 4.0f else 2.0f)
+                            .setiFrameIntervalSeconds(iFrameSec)
+                        ir.maxBFrames?.let { vSettingsBuilder.setMaxBFrames(it) }
                         if (ir.targetSizeMb != null && isCbrBitrateModeSupported(resolvedVideoMime ?: "video/avc")) {
                             vSettingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                         }
@@ -1049,8 +1079,17 @@ internal object StudioMedia3Pipeline {
     }
 
     internal fun parseVerifyFrameTimes(spec: JSONObject, durationMs: Long): List<Long> {
-        val raw = spec.opt("verifyFrames") ?: return emptyList()
         val maxSafeMs = if (durationMs > 120L) durationMs - 80L else max(0L, durationMs)
+        val explicitArr = spec.optJSONArray("verifyTimesMs")
+        if (explicitArr != null && explicitArr.length() > 0) {
+            val out = ArrayList<Long>()
+            for (i in 0 until min(explicitArr.length(), 6)) {
+                val v = explicitArr.optDouble(i, -1.0)
+                if (v >= 0.0) out.add(v.toLong().coerceIn(0L, maxSafeMs))
+            }
+            return out.distinct().sorted()
+        }
+        val raw = spec.opt("verifyFrames") ?: return emptyList()
         return when (raw) {
             is Number -> {
                 val count = raw.toInt().coerceIn(0, 6)

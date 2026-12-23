@@ -3,83 +3,27 @@ package app.pi.bridge.studio
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.graphics.RectF
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.Message
-import android.view.View
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.annotation.OptIn
 import androidx.exifinterface.media.ExifInterface
-import androidx.media3.common.C
-import androidx.media3.common.Effect
-import androidx.media3.common.MediaItem
-import androidx.media3.common.OverlaySettings
-import androidx.media3.common.VideoCompositorSettings
-import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.common.audio.SpeedProvider
-import androidx.media3.common.util.Clock
-import androidx.media3.common.util.Size as Media3Size
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.effect.Presentation
 import androidx.media3.effect.StaticOverlaySettings
-import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.inspector.frame.FrameExtractor
-import androidx.media3.transformer.AudioEncoderSettings
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.DefaultAssetLoaderFactory
-import androidx.media3.transformer.DefaultAudioMixer
-import androidx.media3.transformer.DefaultDecoderFactory
-import androidx.media3.transformer.DefaultEncoderFactory
-import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
-import androidx.media3.transformer.Effects
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.ProgressHolder
-import androidx.media3.transformer.Transformer
-import androidx.media3.transformer.VideoEncoderSettings
-import app.pi.PiActivityTracker
 import app.pi.bridge.DeviceActionException
 import app.pi.bridge.DeviceDenial
 import app.pi.bridge.MediaJobManager
 import app.pi.bridge.MediaPathResolver
-import app.pi.bridge.WebViewLocalMediaResponder
-import app.pi.bridge.WebViewPdfExporter
 import app.pi.bridge.media.MediaAnalyzerEngine
 import app.pi.bridge.media.PiMuxerFactory
-import app.pi.ui.render.rich.svg.PiWebViewBootstrap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -94,10 +38,10 @@ object PiStudioEngine {
 
     const val STUDIO_CACHE_DIR = StudioSegmentCache.CACHE_DIR_NAME
 
-    // Bounded background-priority render pool prevents UI/streaming stutter and OOM storms.
+    // Balanced background-yielding render pool (LESS_FAVORABLE stays eligible for big/mid SoC cores).
     private val renderExecutor = Executors.newFixedThreadPool(2) { r ->
         Thread({
-            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE) }
             r.run()
         }, "PiStudioRender").apply { isDaemon = true }
     }
@@ -250,7 +194,15 @@ object PiStudioEngine {
                 val clip = scaledIr.videoClips[idx]
                 val probeDur = initialPlan.clipProbes.getOrNull(idx)?.durationMs ?: 0L
                 val effectiveDur = clip.durationMs
-                    ?: if (probeDur > 0L) ((probeDur - clip.inMs).coerceAtLeast(100L) / clip.speed).roundToLong() else 3000L
+                    ?: if (probeDur > 0L) {
+                        StudioMedia3Effects.computeSpeedMappedDurationMs(
+                            rawDurationMs = (probeDur - clip.inMs).coerceAtLeast(100L),
+                            baseSpeed = clip.speed,
+                            segments = clip.speedSegments,
+                        )
+                    } else {
+                        3000L
+                    }
                 val startMs = if (idx == 0 || clip.hasExplicitTimelineStart || scaledIr.sourceKind == "hyperframes_html") {
                     clip.timelineStartMs
                 } else {
@@ -410,6 +362,29 @@ object PiStudioEngine {
             }
         }
         for ((i, a) in ir.audioTracks.withIndex()) verifySourceExists("audioTracks[$i]", a.src)
+        for ((i, c) in ir.videoClips.withIndex()) {
+            for ((j, ef) in c.videoEffects.withIndex()) {
+                if (ef.path.isNotBlank()) verifySourceExists("clips[$i].effects[$j](${ef.type})", ef.path)
+            }
+        }
+        for ((j, ef) in ir.videoEffects.withIndex()) {
+            if (ef.path.isNotBlank()) verifySourceExists("effects[$j](${ef.type})", ef.path)
+        }
+        val outContainer = PiMuxerFactory.resolveContainer(ir.container, null)
+        val hasSkipSilenceOnVideo = !outContainer.isAudioOnly && ir.videoClips.isNotEmpty() && (
+            ir.audioEffects.any { it.type == "skip_silence" } ||
+                ir.videoClips.any { c -> c.audioEffects.any { it.type == "skip_silence" } }
+            )
+        if (hasSkipSilenceOnVideo) {
+            allIssues.add(
+                StudioTimelineIr.LintIssue(
+                    severity = "warning",
+                    rule = "skip-silence-on-video",
+                    message = "skip_silence（SilenceSkippingAudioProcessor）仅缩短音频时长而不会裁剪视频画面，在带视频的时间线上可能导致音画逐渐错位。",
+                    fix = "建议仅对纯音频导出（container='m4a'/'wav'）或独立配音轨使用 skip_silence。",
+                ),
+            )
+        }
 
         if (ir.hasHtmlGraphics && ir.assembledHtml != null && spec.optBoolean("layoutAudit", true)) {
             allIssues.addAll(StudioStillAndPdfRenderer.auditHtmlLayout(context.applicationContext, ir, compiled.baseDir))
@@ -466,7 +441,13 @@ object PiStudioEngine {
             }
             else -> Bitmap.CompressFormat.PNG
         }
-        val quality = spec.optInt("quality", if (ext == "png") 100 else 92).coerceIn(10, 100)
+        val defaultQ = if (ext == "png") 100 else 92
+        val rawQuality = when {
+            spec.has("imageQuality") && !spec.isNull("imageQuality") -> spec.optInt("imageQuality", defaultQ)
+            spec.opt("quality") is Number -> spec.optInt("quality", defaultQ)
+            else -> defaultQ
+        }
+        val quality = rawQuality.coerceIn(10, 100)
 
         fun saveFrame(bmp: Bitmap, outFile: File, tMs: Long): JSONObject {
             try {
@@ -721,50 +702,7 @@ object PiStudioEngine {
             if (ir.videoClips.isNotEmpty()) {
                 val sortedPairs = ir.videoClips.mapIndexed { idx, clip -> clip to plan.clipProbes.getOrNull(idx) }
                     .sortedBy { it.first.timelineStartMs }
-                for ((clip, probe) in sortedPairs) {
-                    if (!clip.hasAudio || clip.isImage) continue
-                    if (probe != null && probe.valid && !probe.hasAudio) continue
-                    val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
-                    val mBuilder = MediaItem.Builder().setUri(uri)
-                    val hasExplicitTrim = clip.inMs > 0L || clip.outMs != null || clip.hasExplicitDuration
-                    val effOutMs = if (hasExplicitTrim) {
-                        clip.outMs ?: clip.durationMs?.let { clip.inMs + (it * clip.speed).roundToLong().coerceAtLeast(1L) }
-                    } else {
-                        null
-                    }
-                    if (hasExplicitTrim) {
-                        val cfg = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(clip.inMs.coerceAtLeast(0L))
-                        if (effOutMs != null && effOutMs > clip.inMs) cfg.setEndPositionMs(effOutMs)
-                        mBuilder.setClippingConfiguration(cfg.build())
-                    }
-                    val procs = ArrayList<AudioProcessor>()
-                    val clipDur = clip.durationMs
-                        ?: effOutMs?.let { ((it - clip.inMs) / clip.speed).roundToLong().coerceAtLeast(0L) }
-                        ?: probe?.durationMs?.let { ((it - clip.inMs).coerceAtLeast(0L) / clip.speed).roundToLong() }
-                        ?: 0L
-                    val gainProc = StudioGpuEffects.StudioAudioGainFadeProcessor(
-                        volume = clip.volume,
-                        fadeInMs = clip.fadeInMs,
-                        fadeOutMs = clip.fadeOutMs,
-                        durationMs = clipDur,
-                        timelineStartMs = clip.timelineStartMs,
-                    )
-                    if (!gainProc.isNoOp()) procs.add(gainProc)
-                    val itemBuilder = EditedMediaItem.Builder(mBuilder.build())
-                        .setRemoveVideo(true)
-                        .apply {
-                            if (abs(clip.speed - 1f) > 0.01f) {
-                                setSpeed(StudioMedia3Pipeline.constantSpeedProvider(clip.speed))
-                            }
-                            if (procs.isNotEmpty()) setEffects(Effects(procs, emptyList()))
-                        }
-                    val seqBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
-                    if (clip.timelineStartMs > 0L) {
-                        seqBuilder.addGap(clip.timelineStartMs * 1000L)
-                    }
-                    seqBuilder.addItem(itemBuilder.build())
-                    audioSeqs.add(seqBuilder.build())
-                }
+                StudioMedia3Pipeline.appendDecoupledClipAudioSequences(context, baseDir, sortedPairs, audioSeqs)
             }
             StudioMedia3Pipeline.appendAudioTrackSequences(context, ir, baseDir, audioSeqs)
             if (audioSeqs.isEmpty()) {
@@ -775,7 +713,7 @@ object PiStudioEngine {
             MediaAnalyzerEngine.exportCompositionToWav(
                 context = context,
                 sequences = audioSeqs,
-                compositionAudioProcessors = emptyList(),
+                compositionAudioProcessors = StudioMedia3Effects.buildAudioProcessors(ir.audioEffects),
                 outputFile = outFile,
                 job = job,
             )
@@ -1009,6 +947,7 @@ object PiStudioEngine {
 
     fun trimMemory(context: Context, aggressive: Boolean) {
         StudioSegmentCache.clear(context, aggressive = aggressive)
+        StudioSmartPlanner.clearProbeCache()
         if (aggressive) {
             runCatching {
                 File(context.applicationContext.cacheDir, "studio_verify").deleteRecursively()
@@ -1018,6 +957,7 @@ object PiStudioEngine {
 
     fun clearCache(context: Context): JSONObject {
         val freed = StudioSegmentCache.clear(context, aggressive = true)
+        StudioSmartPlanner.clearProbeCache()
         runCatching {
             File(context.applicationContext.cacheDir, "studio_verify").deleteRecursively()
         }

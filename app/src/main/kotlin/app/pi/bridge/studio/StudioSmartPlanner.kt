@@ -286,8 +286,22 @@ object StudioSmartPlanner {
         return if (any) md.digest().joinToString("") { "%02x".format(it) }.take(16) else ""
     }
 
-    /** Fast (<2ms) header-only MediaExtractor probe for passthrough compatibility checks. */
+    private val probeCacheLock = Any()
+    private val probeCache = object : LinkedHashMap<String, StreamProbe>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamProbe>?): Boolean = size > 64
+    }
+
+    /** Clears cached stream header probes (wired into PiStudioEngine.trimMemory & clearCache). */
+    fun clearProbeCache() {
+        synchronized(probeCacheLock) { probeCache.clear() }
+    }
+
+    /** Fast (<2ms) header-only MediaExtractor probe for passthrough compatibility checks (cached by file fingerprint). */
     fun probeUri(context: Context, uri: Uri): StreamProbe {
+        val cacheKey = app.pi.bridge.media.MediaExecutionScheduler.computeSourceFingerprint(context, uri)
+        if (cacheKey != null) {
+            synchronized(probeCacheLock) { probeCache[cacheKey] }?.let { return it }
+        }
         val extractor = MediaExtractor()
         return try {
             val filePath = uri.path?.takeIf { uri.scheme == "file" && it.isNotBlank() }
@@ -375,7 +389,7 @@ object StudioSmartPlanner {
                     channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
                 }
             }
-            StreamProbe(
+            val probe = StreamProbe(
                 hasVideo = hasVideo,
                 videoMime = videoMime,
                 width = width,
@@ -397,6 +411,10 @@ object StudioSmartPlanner {
                 decoderSupported = decoderSupported,
                 decoderIssue = decoderIssue,
             )
+            if (cacheKey != null && probe.valid) {
+                synchronized(probeCacheLock) { probeCache[cacheKey] = probe }
+            }
+            probe
         } catch (_: Throwable) {
             StreamProbe(valid = false)
         } finally {
@@ -422,6 +440,9 @@ object StudioSmartPlanner {
         if (ir.hasHtmlGraphics) {
             return PassthroughDecision(false, false, false, "has_overlays_or_html")
         }
+        if (ir.videoEffects.isNotEmpty() || ir.hdrMode != "auto") {
+            return PassthroughDecision(false, false, false, "has_video_effects")
+        }
         if (ir.videoClips.isEmpty()) {
             return PassthroughDecision(false, false, false, "no_video_clips")
         }
@@ -430,6 +451,9 @@ object StudioSmartPlanner {
         }
         if (ir.videoClips.any { c ->
                 abs(c.speed - 1f) > 0.01f ||
+                    c.speedSegments.isNotEmpty() ||
+                    c.flattenSlowMotion ||
+                    c.videoEffects.isNotEmpty() ||
                     (c.rect != null && !c.rect.isFullFrame())
             }
         ) {
@@ -485,10 +509,16 @@ object StudioSmartPlanner {
             ref.audioMime != null &&
             !ref.audioMime.equals(ir.audioMime, ignoreCase = true)
         val hasAudioEdits = ir.audioTracks.isNotEmpty() ||
+            ir.audioEffects.isNotEmpty() ||
             ir.audioBitrate > 0 ||
             requestedAudioCodecChange ||
             ir.videoClips.any {
-                !it.hasAudio || abs(it.volume - 1f) > 0.01f || it.fadeInMs > 0L || it.fadeOutMs > 0L
+                !it.hasAudio ||
+                    abs(it.volume - 1f) > 0.01f ||
+                    it.fadeInMs > 0L ||
+                    it.fadeOutMs > 0L ||
+                    it.audioEffects.isNotEmpty() ||
+                    it.speedSegments.isNotEmpty()
             }
         val audioMimeCompatible = !ref.hasAudio ||
             (ref.audioMime?.lowercase() in MP4_COMPATIBLE_AUDIO_MIMES)

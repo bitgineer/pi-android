@@ -657,16 +657,16 @@ class DeviceBridgeRouter(
             }
 
             // --- Studio Engine (3-Tier Media3 Hardware Pipeline + Zero-Copy HyperFrames WebView OES) ---
-            "/app/studio/check", "/app/render/check" -> withStudioCapability {
+            "/app/studio/check" -> withStudioCapability {
                 app.pi.bridge.studio.PiStudioEngine.check(context, params)
             }
-            "/app/studio/still", "/app/render/still" -> withStudioCapability {
+            "/app/studio/still" -> withStudioCapability {
                 app.pi.bridge.studio.PiStudioEngine.still(context, params)
             }
-            "/app/studio/preview", "/app/render/preview" -> withStudioCapability {
+            "/app/studio/preview" -> withStudioCapability {
                 app.pi.bridge.studio.PiStudioEngine.startRender(context, params, previewMode = true)
             }
-            "/app/studio/render", "/app/render/video", "/app/video/compose" -> withStudioCapability {
+            "/app/studio/render" -> withStudioCapability {
                 app.pi.bridge.studio.PiStudioEngine.startRender(context, params, previewMode = false)
             }
             "/app/studio/pdf" -> withStudioCapability {
@@ -996,11 +996,6 @@ class DeviceBridgeRouter(
             "/app/studio/render",
             "/app/studio/pdf",
             "/app/studio/cache_clear",
-            "/app/render/check",
-            "/app/render/still",
-            "/app/render/preview",
-            "/app/render/video",
-            "/app/video/compose",
             "/app/browser/open",
             "/app/browser/snapshot",
             "/app/browser/eval",
