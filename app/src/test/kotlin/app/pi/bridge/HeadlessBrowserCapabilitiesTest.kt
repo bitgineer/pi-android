@@ -310,44 +310,106 @@ class HeadlessBrowserCapabilitiesTest {
     }
 
     @Test
-    fun buildBrowserRuntimeInitScript_wiresBridgeSecretStealthAndStreamingDownloadHooks() {
-        val stealthScript = buildBrowserRuntimeInitScript(
+    fun buildBrowserRuntimeInitScript_wiresZeroLeakStealthAndFallbackHooks() {
+        // Isolated-world mode: zero window.__pi* globals, native masking, stealth enabled
+        val isolatedStealth = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
             secret = "sec-123",
             stealth = true,
             desktop = true,
+            eventChannel = "pi_ev_sec",
+            binary = true,
         )
-        assertTrue(stealthScript.contains("window.__piRuntimeInstalled"))
-        assertTrue(stealthScript.contains("\"sec-123\""))
-        assertTrue(stealthScript.contains("window.__piBridge"))
-        assertTrue(stealthScript.contains("navigator, 'webdriver'"))
-        assertTrue(stealthScript.contains("Linux x86_64"))
-        assertTrue(stealthScript.contains("__piFetchBlobDownload"))
-        assertTrue(stealthScript.contains("__piStreamFetchDownload"))
-        assertTrue(stealthScript.contains("__piCancelBlobTransfer"))
-        assertTrue(stealthScript.contains("net_resp"))
-        assertTrue(stealthScript.contains("blob_start"))
-        assertTrue(stealthScript.contains("blob_chunk"))
-        assertTrue(stealthScript.contains("blob_end"))
-        assertTrue(stealthScript.contains("http_download_intent"))
-        assertTrue(stealthScript.contains("data_download"))
-        assertTrue(stealthScript.contains("HTMLAnchorElement.prototype.click"))
+        assertTrue(isolatedStealth.contains("\"sec-123\""))
+        assertTrue(isolatedStealth.contains("\"pi_ev_sec\""))
+        assertTrue(isolatedStealth.contains("maskNative"))
+        assertTrue(isolatedStealth.contains("PluginArray.prototype"))
+        assertTrue(isolatedStealth.contains("'webdriver'"))
+        assertTrue(isolatedStealth.contains("Linux x86_64"))
+        assertTrue(isolatedStealth.contains("net_resp"))
+        assertTrue(isolatedStealth.contains("http_download_intent"))
+        assertTrue(isolatedStealth.contains("data_download"))
+        assertTrue(isolatedStealth.contains("HTMLAnchorElement.prototype.click"))
+        // Zero legacy window.__pi* leaks!
+        assertFalse(isolatedStealth.contains("window.__piRuntimeInstalled"))
+        assertFalse(isolatedStealth.contains("window.__piFetchBlobDownload"))
 
         val mobileStealth = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
             secret = "sec-mob",
             stealth = true,
             desktop = false,
+            eventChannel = "pi_ev_mob",
         )
         assertTrue(mobileStealth.contains("Linux armv8l"))
 
+        // Stealth disabled must strip the entire stealth block completely
         val plainScript = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
             secret = "sec-456",
             stealth = false,
+            eventChannel = null,
         )
-        assertFalse(plainScript.contains("navigator, 'webdriver'"))
-        assertTrue(plainScript.contains("__piFetchBlobDownload"))
+        assertFalse(plainScript.contains("'webdriver'"))
+        assertFalse(plainScript.contains("PluginArray.prototype"))
         assertTrue(plainScript.contains("net_resp"))
+        assertTrue(plainScript.contains("PIBC"))
+    }
+
+    @Test
+    fun buildBrowserIsolatedWorldInitScript_embedsAgentWorldAndConfig() {
+        val script = buildBrowserIsolatedWorldInitScript(
+            bridgeName = "__piWorld",
+            secret = "world-sec-99",
+            eventChannel = "pi_ev_99",
+            binary = true,
+        )
+        assertTrue(script.contains("__PI_AGENT_CFG"))
+        assertTrue(script.contains("\"world-sec-99\""))
+        assertTrue(script.contains("\"pi_ev_99\""))
+        assertTrue(script.contains("world_ready"))
+        assertTrue(script.contains("checkVisibility"))
+        assertTrue(script.contains("fillForm"))
+        assertTrue(script.contains("smartSettle"))
+        assertTrue(script.contains("webMcpTools"))
+        assertTrue(script.contains("PIBC"))
+    }
+
+    @Test
+    fun parseBinaryBlobChunkFrame_parsesValidPibcFrameAndRejectsInvalidOnes() {
+        val secret = "sec-bin-42".toByteArray(Charsets.UTF_8)
+        val tid = "dl_abc123".toByteArray(Charsets.UTF_8)
+        val payload = byteArrayOf(1, 2, 3, 4, 5, 42, -1, 127)
+        val headerLen = 10 + secret.size + tid.size
+        val raw = ByteArray(headerLen + payload.size)
+        raw[0] = 0x50; raw[1] = 0x49; raw[2] = 0x42; raw[3] = 0x43 // "PIBC"
+        raw[4] = 0; raw[5] = 0; raw[6] = 0; raw[7] = 7 // seq = 7 (BE uint32)
+        raw[8] = secret.size.toByte()
+        System.arraycopy(secret, 0, raw, 9, secret.size)
+        raw[9 + secret.size] = tid.size.toByte()
+        System.arraycopy(tid, 0, raw, 10 + secret.size, tid.size)
+        System.arraycopy(payload, 0, raw, headerLen, payload.size)
+
+        val parsed = parseBinaryBlobChunkFrame(raw, "sec-bin-42")
+        assertNotNull(parsed)
+        assertEquals("dl_abc123", parsed!!.transferId)
+        assertEquals(7, parsed.seq)
+        assertEquals(headerLen, parsed.payloadOffset)
+        assertEquals(payload.size, parsed.payloadLength)
+        assertArrayEquals(
+            payload,
+            raw.copyOfRange(parsed.payloadOffset, parsed.payloadOffset + parsed.payloadLength),
+        )
+
+        // Wrong secret rejected
+        assertNull(parseBinaryBlobChunkFrame(raw, "wrong-secret"))
+
+        // Wrong magic rejected
+        val badMagic = raw.copyOf().apply { this[0] = 'X'.code.toByte() }
+        assertNull(parseBinaryBlobChunkFrame(badMagic, "sec-bin-42"))
+
+        // Truncated frame rejected
+        assertNull(parseBinaryBlobChunkFrame(raw.copyOf(8), "sec-bin-42"))
     }
 }
+

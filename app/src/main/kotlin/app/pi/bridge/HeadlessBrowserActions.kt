@@ -1,85 +1,272 @@
 package app.pi.bridge
 
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.Presentation
 import android.content.Context
-import android.content.MutableContextWrapper
-import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.graphics.drawable.ColorDrawable
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.Image
-import android.media.ImageReader
-import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.Looper
-import android.os.SystemClock
-import android.view.MotionEvent
-import android.view.PixelCopy
-import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
-import android.view.inputmethod.InputMethodManager
-import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
-import android.webkit.JsPromptResult
-import android.webkit.JsResult
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebStorage
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.Profile
-import androidx.webkit.ProfileStore
-import androidx.webkit.UserAgentMetadata
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
-import androidx.webkit.WebViewRenderProcess
-import androidx.webkit.WebViewRenderProcessClient
-import app.pi.PiActivityTracker
-import app.pi.ui.render.rich.svg.PiWebViewBootstrap
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import org.json.JSONTokener
-import android.widget.FrameLayout
-import android.widget.ImageView
 import java.io.BufferedOutputStream
-import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.FileOutputStream
-import java.lang.ref.WeakReference
-import java.util.ArrayDeque
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.ReentrantLock
 
-/** Agent tool command implementations (`open`, `snapshot`, `click`, `fill`, `screenshot`, etc.) for [HeadlessBrowserEngine]. */
+/**
+ * Agent tool command implementations (`open`, `snapshot`, `click`, `hover`, `check`, `uncheck`,
+ * `type`, `select`, `press_key`, `wait`, `scroll`, `back`/`forward`/`reload`, `eval`, `extract`,
+ * `screenshot`, `pdf`, `network`, `cookies`, `request_user`) for [HeadlessBrowserEngine].
+ *
+ * All DOM operations invoke the pre-compiled resident isolated-world engine (`agent_world.js`) via
+ * [callAgentOp] / [callAgentOpAsync] (~60B IPC, zero per-call JS interpolation, zero main-world
+ * pollution), with post-action Myers delta feedback (`includeDiff`), stuck-loop detection, live
+ * Compose visual cursor/box telemetry, and Action Timeline recording.
+ */
+
+// ------------------------------------------------ Shared Action Helpers ----
+
+internal fun parseSnapshotEpochParam(spec: JSONObject, parsedRef: ParsedBrowserRef?): Long? {
+    parsedRef?.epoch?.let { return it }
+    val raw = spec.optString("snapshotId").trim().removePrefix("s").removePrefix("S")
+    return raw.toLongOrNull()?.takeIf { it > 0L }
+}
+
+internal fun countConsoleErrors(session: BrowserSession): Int = synchronized(session.consoleLog) {
+    var n = 0
+    for (entry in session.consoleLog) {
+        if (entry.optString("level").equals("error", ignoreCase = true)) n++
+    }
+    n
+}
+
+internal fun HeadlessBrowserEngine.emitVisualFromAgentResult(
+    session: BrowserSession,
+    kind: String,
+    label: String,
+    raw: JSONObject,
+) {
+    if (!session.isHeaded) return
+    if (!raw.has("topX") || !raw.has("topY")) return
+    val rect = raw.optJSONObject("rect")
+    emitAgentVisualEvent(
+        session = session,
+        kind = kind,
+        label = label,
+        vpX = raw.optDouble("topX", 0.0),
+        vpY = raw.optDouble("topY", 0.0),
+        rectLeft = rect?.optDouble("left", 0.0) ?: 0.0,
+        rectTop = rect?.optDouble("top", 0.0) ?: 0.0,
+        rectW = rect?.optDouble("width", 0.0) ?: 0.0,
+        rectH = rect?.optDouble("height", 0.0) ?: 0.0,
+        vpW = raw.optDouble("vw", session.width.toDouble()),
+        vpH = raw.optDouble("vh", session.height.toDouble()),
+    )
+}
+
+/**
+ * Strips internal coordinate/viewport metadata emitted by `agent_world.js` for visual telemetry
+ * before returning compact JSON to the LLM.
+ */
+private fun stripVisualTelemetryFields(obj: JSONObject) {
+    obj.remove("topX")
+    obj.remove("topY")
+    obj.remove("rect")
+    obj.remove("vw")
+    obj.remove("vh")
+    obj.remove("vpOffsetX")
+    obj.remove("vpOffsetY")
+    obj.remove("vpScale")
+}
+
+private fun buildTargetArgs(
+    parsedRef: ParsedBrowserRef?,
+    expectedEpoch: Long?,
+    selector: String?,
+    role: String?,
+    name: String?,
+): JSONObject = JSONObject().apply {
+    if (parsedRef != null) put("ref", parsedRef.ref)
+    if (expectedEpoch != null) put("expectedEpoch", expectedEpoch)
+    if (selector != null) put("selector", selector)
+    if (role != null) put("role", role)
+    if (name != null) put("name", name)
+}
+
+/**
+ * Playwright-style post-action navigation auto-wait: if a click, form submit, or Enter key
+ * triggers a top-level navigation (`session.loading == true`), waits cleanly until interactive
+ * (or page load completion up to [maxWaitMs]) so the next AI step never races a half-loaded DOM.
+ */
+internal fun HeadlessBrowserEngine.awaitPostActionNavigationIfStarted(
+    session: BrowserSession,
+    beforeNavGen: Long,
+    initialWaitMs: Long,
+    maxWaitMs: Long = 10_000L,
+): Boolean {
+    val probeWait = initialWaitMs.coerceIn(0L, 60L)
+    if (probeWait > 0L) awaitSessionPause(session, probeWait)
+    val started = session.loading || session.navGeneration.get() > beforeNavGen
+    if (!started) {
+        val remInitial = (initialWaitMs - probeWait).coerceAtLeast(0L)
+        if (remInitial > 0L) awaitSessionPause(session, remInitial)
+        return false
+    }
+    val deadline = System.currentTimeMillis() + maxWaitMs
+    while (session.loading && System.currentTimeMillis() < deadline && !session.destroyed && !session.renderProcessGone) {
+        val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 80L)
+        if (pause > 0L && !awaitSessionPause(session, pause)) break
+    }
+    val settleMs = (initialWaitMs - probeWait).coerceIn(0L, 400L)
+    if (settleMs > 0L) awaitSessionPause(session, settleMs)
+    return true
+}
+
+internal fun HeadlessBrowserEngine.attachPostActionFeedback(
+    session: BrowserSession,
+    result: JSONObject,
+    beforeUrl: String,
+    beforeTitle: String,
+    beforeDialogs: Int,
+    actionSucceeded: Boolean = true,
+    beforeConsoleErrors: Int = -1,
+    beforeChildTabs: Int = -1,
+    beforeDownloads: Int = -1,
+    spec: JSONObject? = null,
+    actionName: String? = null,
+    actionDetail: String? = null,
+    actionStartMs: Long = 0L,
+    defaultIncludeDiff: Boolean = true,
+): JSONObject {
+    stripVisualTelemetryFields(result)
+    val meta = readPageMeta(session)
+    val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
+    val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
+    if (finalUrl.isNotEmpty()) {
+        session.currentUrl = finalUrl
+        session.recordVisitedOrigin(finalUrl)
+    }
+    if (finalTitle.isNotEmpty()) session.title = finalTitle
+    session.touch()
+    publishUiState()
+
+    if (!actionSucceeded) result.put("ok", false)
+    result.put("sessionId", session.id)
+    result.put("url", finalUrl)
+    result.put("title", finalTitle)
+    val urlChanged = beforeUrl.isNotEmpty() && finalUrl != beforeUrl
+    val titleChanged = beforeTitle.isNotEmpty() && finalTitle != beforeTitle
+    if (urlChanged) result.put("urlChanged", true)
+    if (titleChanged) result.put("titleChanged", true)
+    if (meta.optBoolean("modalActive", false)) result.put("modalActive", true)
+
+    val newDialogs = synchronized(session.dialogLog) {
+        val list = session.dialogLog.toList()
+        if (list.size > beforeDialogs) JSONArray(list.subList(beforeDialogs, list.size)) else null
+    }
+    if (newDialogs != null && newDialogs.length() > 0) result.put("newDialogs", newDialogs)
+
+    if (beforeConsoleErrors >= 0) {
+        val errs = synchronized(session.consoleLog) {
+            session.consoleLog.filter { it.optString("level").equals("error", ignoreCase = true) }
+        }
+        if (errs.size > beforeConsoleErrors) {
+            result.put("newConsoleErrors", JSONArray(errs.subList(beforeConsoleErrors, errs.size).takeLast(6)))
+        }
+    }
+
+    if (beforeChildTabs >= 0) {
+        val openedChild = synchronized(session.openedChildSessionIds) {
+            val list = session.openedChildSessionIds.toList()
+            if (list.size > beforeChildTabs) list.last() else null
+        }
+        if (openedChild != null) {
+            result.put("openedTabId", openedChild)
+            sessions[openedChild]?.let { child ->
+                if (child.currentUrl.isNotEmpty()) result.put("openedTabUrl", child.currentUrl)
+            }
+        }
+    }
+
+    if (beforeDownloads >= 0) {
+        val newDownloads = synchronized(session.downloads) {
+            val list = session.downloads.toList()
+            if (list.size > beforeDownloads) {
+                val arr = JSONArray()
+                for (rec in list.subList(beforeDownloads, list.size)) arr.put(rec.toJson())
+                arr
+            } else {
+                null
+            }
+        }
+        if (newDownloads != null && newDownloads.length() > 0) result.put("newDownloads", newDownloads)
+    }
+
+    // Piggyback Myers delta snapshot: eliminates 80%+ redundant snapshot() LLM turns!
+    var domChanged = urlChanged || titleChanged
+    val suppressed = spec?.optBoolean("_suppressAutoDiff", false) == true
+    val explicitIncludeDiff = spec != null && spec.has("includeDiff") && !spec.isNull("includeDiff")
+    val wantDiff = !suppressed && actionSucceeded && !session.destroyed && !session.renderProcessGone && (
+        if (explicitIncludeDiff) spec.optBoolean("includeDiff", false)
+        else defaultIncludeDiff && session.lastSnapshotTree != null
+    )
+    if (wantDiff) {
+        val prevTree = session.lastSnapshotTree
+        val snap = runInteractiveSnapshot(
+            session = session,
+            maxElements = session.lastSnapshotMaxElements,
+            maxChars = 0,
+            scope = session.lastSnapshotScope,
+            selector = null,
+            query = null,
+            drawSomBadges = false,
+            includeElementsJson = false,
+        )
+        val nextTree = snap.optString("tree", "")
+        if (nextTree.isNotEmpty() || prevTree != null) {
+            val diffRes = computeBrowserSnapshotDiff(prevTree, nextTree)
+            session.lastSnapshotTree = nextTree
+            domChanged = domChanged || diffRes.changed
+            snap.optString("snapshotId").takeIf { it.isNotEmpty() }?.let { result.put("snapshotId", it) }
+            result.put("domChanged", diffRes.changed)
+            if (diffRes.changed) {
+                result.put("diff", diffRes.diffText)
+                result.put("addedCount", diffRes.addedCount)
+                result.put("removedCount", diffRes.removedCount)
+            }
+            snap.optJSONObject("challengeDetected")?.let { result.put("challengeDetected", it) }
+        }
+    }
+
+    // Stuck / loop detection: warn AI when 3+ identical consecutive actions produce zero progress.
+    if (actionName != null) {
+        val detail = actionDetail ?: finalTitle.ifEmpty { finalUrl }
+        if (domChanged) {
+            session.clearActionFingerprints()
+        } else {
+            val fp = "$actionName|$detail|$finalUrl"
+            val consecutive = session.recordActionFingerprint(fp)
+            if (consecutive >= 3) {
+                result.put(
+                    "stuckWarning",
+                    "连续 $consecutive 次执行相同操作（$actionName）未产生页面变化，建议调用 snapshot() 刷新视图，或换用其他元素、坐标点击或 request_user。",
+                )
+            }
+        }
+        val elapsed = if (actionStartMs > 0L) (System.currentTimeMillis() - actionStartMs).coerceAtLeast(0L) else 0L
+        recordTimelineEntry(session, actionName, detail, ok = actionSucceeded, durationMs = elapsed)
+    }
+    return result
+}
+
+// ------------------------------------------------ Core Actions ----
 
 @SuppressLint("SetJavaScriptEnabled")
 internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject): JSONObject {
     pruneIdleSessions()
-    val openDeadlineMs = System.currentTimeMillis() + OPEN_BUDGET_MS
+    val startMs = System.currentTimeMillis()
+    val openDeadlineMs = startMs + OPEN_BUDGET_MS
     val rawUrl = spec.optString("url").trim()
     val htmlPath = spec.optString("htmlPath").trim()
     val inlineHtml = if (spec.has("html") && !spec.isNull("html")) spec.optString("html") else ""
@@ -103,8 +290,10 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
     val userAgent = spec.optString("userAgent").trim().takeIf { it.isNotEmpty() }
     val initScript = spec.optString("initScript").trim().takeIf { it.isNotEmpty() }
     val headers = parseHeaders(spec.optJSONObject("headers"))
-    val waitMs = spec.optLong("waitMs", 400L).coerceIn(0L, 30_000L)
+    val waitUntil = spec.optString("waitUntil", "interactive").trim().lowercase().ifEmpty { "interactive" }
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
     val waitForSelector = spec.optString("waitForSelector").trim().takeIf { it.isNotEmpty() }
+    val includeSnapshot = spec.optBoolean("includeSnapshot", false)
     val cookiesSpec = spec.optJSONObject("cookies")
     val hasBlockMedia = spec.has("blockMedia")
     val blockMedia = spec.optBoolean("blockMedia", false)
@@ -136,7 +325,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
             if (overlayMode == BrowserOverlayMode.Hidden) {
                 overlayMode = autoOverlayMode
             }
-            restoreFloatingOnChatReturn = false
+            restoreModeOnChatReturn = null
             lastActiveSessionId = existing.id
             publishUiState()
         }
@@ -159,7 +348,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
             )
             applyCookies(existing.cookieManager(), cookiesSpec, effectiveCookieUrl.ifEmpty { existing.currentUrl }, openDeadlineMs)
             if (openTarget != null) {
-                navigateToTarget(existing, openTarget, headers, waitMs, waitForSelector, openDeadlineMs)
+                navigateToTarget(existing, openTarget, headers, waitMs, waitForSelector, openDeadlineMs, waitUntil = waitUntil)
             }
         }
         existing
@@ -196,7 +385,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
             if (overlayMode == BrowserOverlayMode.Hidden) {
                 overlayMode = autoOverlayMode
             }
-            restoreFloatingOnChatReturn = false
+            restoreModeOnChatReturn = null
             publishUiState()
         } else if (activeOverlaySessionId == null || !sessions.containsKey(activeOverlaySessionId)) {
             activeOverlaySessionId = created.id
@@ -205,7 +394,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
         withSessionLock(created, actionLabel = "正在打开网页…") {
             applyCookies(created.cookieManager(), cookiesSpec, effectiveCookieUrl, openDeadlineMs)
             if (openTarget != null) {
-                navigateToTarget(created, openTarget, headers, waitMs, waitForSelector, openDeadlineMs)
+                navigateToTarget(created, openTarget, headers, waitMs, waitForSelector, openDeadlineMs, waitUntil = waitUntil)
             }
         }
         created
@@ -217,11 +406,30 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
     }
     publishUiState()
 
-    val meta = withSessionLock(session, actionLabel = "正在读取页面…") {
-        readPostActionMeta(session)
+    val snapOrMeta = withSessionLock(session, actionLabel = if (includeSnapshot) "正在分析页面结构…" else "正在读取页面…") {
+        if (includeSnapshot) {
+            val openMaxEl = spec.optInt("maxElements", 150).coerceIn(10, 400)
+            val openScope = normalizeSnapshotScope(spec.optString("scope").takeIf { it.isNotBlank() }, spec.optBoolean("viewportOnly", false))
+            val snap = runInteractiveSnapshot(
+                session = session,
+                maxElements = openMaxEl,
+                maxChars = if (spec.optBoolean("includeText", true)) spec.optInt("maxChars", 4_000).coerceIn(0, 40_000) else 0,
+                scope = openScope,
+                selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() },
+                query = spec.optString("query").trim().takeIf { it.isNotEmpty() },
+                drawSomBadges = false,
+                includeElementsJson = spec.optString("format").trim().equals("json", ignoreCase = true),
+            )
+            session.lastSnapshotTree = snap.optString("tree", "")
+            session.lastSnapshotScope = openScope
+            session.lastSnapshotMaxElements = openMaxEl
+            snap
+        } else {
+            readPageMeta(session)
+        }
     }
-    val finalUrl = meta.optString("url").ifEmpty { session.currentUrl }
-    val title = meta.optString("title")
+    val finalUrl = snapOrMeta.optString("url").ifEmpty { session.currentUrl }
+    val title = snapOrMeta.optString("title")
     if (finalUrl.isNotEmpty()) {
         session.currentUrl = finalUrl
         session.recordVisitedOrigin(finalUrl)
@@ -230,6 +438,14 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
         session.title = title
         publishUiState()
     }
+    recordTimelineEntry(
+        session = session,
+        action = "open",
+        detail = title.ifEmpty { finalUrl },
+        ok = session.lastError == null,
+        durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+    )
+
     return JSONObject().apply {
         put("sessionId", session.id)
         put("hardware", session.hardware && session.virtualDisplay != null)
@@ -237,6 +453,7 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
         put("overlayMode", overlayMode.name.lowercase())
         put("desktopMode", session.desktopMode)
         put("isolatedProfile", session.isolatedProfile)
+        put("isolatedWorld", session.supportsIsolatedWorld && session.isolatedReplyProxy.get() != null)
         put("stealth", session.stealth)
         put("ignoreHttpsErrors", session.ignoreHttpsErrors)
         put("offline", session.offline)
@@ -245,9 +462,28 @@ internal fun HeadlessBrowserEngine.openImpl(context: Context, spec: JSONObject):
         put("height", session.height)
         put("url", finalUrl)
         put("title", title.ifEmpty { session.title })
-        if (meta.optBoolean("modalActive", false)) put("modalActive", true)
+        if (session.lastHttpStatus > 0) put("httpStatus", session.lastHttpStatus)
+        if (session.fcpMs > 0L) put("fcpMs", session.fcpMs)
+        if (session.lcpMs > 0L) put("lcpMs", session.lcpMs)
+        if (snapOrMeta.optBoolean("modalActive", false)) put("modalActive", true)
         put("networkCount", synchronized(session.networkLog) { session.networkLog.size })
         session.lastError?.let { put("lastError", it) }
+        if (includeSnapshot) {
+            snapOrMeta.optString("snapshotId").takeIf { it.isNotEmpty() }?.let { put("snapshotId", it) }
+            snapOrMeta.optJSONObject("viewport")?.let { put("viewport", it) }
+            put("scope", snapOrMeta.optString("scope", "viewport"))
+            put("elementCount", snapOrMeta.optInt("elementCount", 0))
+            put("totalInteractive", snapOrMeta.optInt("totalInteractive", 0))
+            put("tree", snapOrMeta.optString("tree", ""))
+            snapOrMeta.optString("text").takeIf { it.isNotEmpty() }?.let { put("text", it) }
+            snapOrMeta.optJSONObject("hints")?.let { put("hints", it) }
+            snapOrMeta.optJSONObject("challengeDetected")?.let { put("challengeDetected", it) }
+            snapOrMeta.optJSONArray("scrollableContainers")?.let { put("scrollableContainers", it) }
+            snapOrMeta.optJSONArray("webMcpTools")?.let { put("webMcpTools", it) }
+            snapOrMeta.optJSONArray("elements")?.let { put("elements", it) }
+            put("consoleErrors", recentConsoleIssues(session))
+            put("dialogs", recentDialogs(session))
+        }
     }
 }
 
@@ -259,15 +495,16 @@ internal fun HeadlessBrowserEngine.evalImpl(spec: JSONObject): JSONObject {
     }
     val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
     val timeoutMs = spec.optLong("timeoutMs", 20_000L).coerceIn(1_000L, 60_000L)
+    val startMs = System.currentTimeMillis()
     return withSessionLock(session, actionLabel = "正在执行页面脚本…") {
         val rawResult = evalJsAsyncAware(session, script, timeoutMs)
-        // Sleep BEFORE reading final location.href so post-click/SPA navigations are reflected accurately.
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
-        val rawUrl = evalJsSync(session, "location.href", 3_000L)
+        val meta = readPageMeta(session)
         val parsedResult = decodeJsValue(rawResult)
-        val parsedUrl = (decodeJsValue(rawUrl) as? String)?.takeIf { it.isNotEmpty() } ?: session.currentUrl
+        val parsedUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
         if (parsedUrl.isNotEmpty()) session.currentUrl = parsedUrl
         session.touch()
+        recordTimelineEntry(session, "eval", script.take(40), ok = true, durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
         JSONObject().apply {
             put("sessionId", session.id)
             put("url", parsedUrl)
@@ -276,15 +513,11 @@ internal fun HeadlessBrowserEngine.evalImpl(spec: JSONObject): JSONObject {
     }
 }
 
-/**
- * Produces a compact, token-efficient ARIA + interactive snapshot of the live page (deep DOM,
- * open Shadow DOM + `<slot>`, and same-origin iframes) with automatic topmost modal/dialog
- * scoping, full ARIA state flags, keyword filtering (`query`), and optional diff mode (`diff`).
- */
 internal fun HeadlessBrowserEngine.snapshotImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
     val maxElements = spec.optInt("maxElements", 150).coerceIn(10, 400)
-    val maxChars = spec.optInt("maxChars", 4_000).coerceIn(400, 40_000)
+    val maxChars = spec.optInt("maxChars", 4_000).coerceIn(0, 40_000)
     val viewportOnly = spec.optBoolean("viewportOnly", false)
     val scope = normalizeSnapshotScope(spec.optString("scope").takeIf { it.isNotBlank() }, viewportOnly)
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
@@ -325,13 +558,23 @@ internal fun HeadlessBrowserEngine.snapshotImpl(spec: JSONObject): JSONObject {
         }
         if (query == null && roleFilter == null) {
             session.lastSnapshotTree = currentTree
+            session.lastSnapshotScope = scope
+            session.lastSnapshotMaxElements = maxElements
         }
         session.touch()
         publishUiState()
+        recordTimelineEntry(
+            session = session,
+            action = "snapshot",
+            detail = "${res.optString("snapshotId", "")} (${res.optInt("elementCount", 0)} els)".trim(),
+            ok = true,
+            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+        )
         res.apply {
             put("sessionId", session.id)
             put("headed", session.isHeaded)
             put("desktopMode", session.desktopMode)
+            put("isolatedWorld", session.supportsIsolatedWorld && session.isolatedReplyProxy.get() != null)
             put("consoleErrors", recentConsoleIssues(session))
             put("dialogs", recentDialogs(session))
             session.lastError?.let { put("lastError", it) }
@@ -339,141 +582,32 @@ internal fun HeadlessBrowserEngine.snapshotImpl(spec: JSONObject): JSONObject {
     }
 }
 
-private fun HeadlessBrowserEngine.readPostActionMeta(session: BrowserSession): JSONObject = parseJson(
-    evalJsSync(
-        session,
-        """
-        (() => {
-          let modal = false;
-          try {
-            const cands = document.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
-            for (let i = 0; i < cands.length; i++) {
-              const el = cands[i];
-              const r = el.getBoundingClientRect();
-              const cs = getComputedStyle(el);
-              if (r.width >= 60 && r.height >= 40 && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05) {
-                modal = true;
-                break;
-              }
-            }
-          } catch (_) {}
-          return JSON.stringify({ url: location.href, title: document.title || '', modalActive: modal });
-        })()
-        """.trimIndent(),
-        3_000L,
-    ),
-)
-
-/**
- * Playwright-style post-action navigation auto-wait: if a click, form submit, or Enter key
- * triggers a top-level navigation (`session.loading == true`), waits cleanly for page load
- * completion (up to [maxWaitMs]) so the next AI step never races into a half-loaded DOM.
- */
-internal fun HeadlessBrowserEngine.awaitPostActionNavigationIfStarted(
-    session: BrowserSession,
-    beforeNavGen: Long,
-    initialWaitMs: Long,
-    maxWaitMs: Long = 10_000L,
-): Boolean {
-    val probeWait = initialWaitMs.coerceIn(0L, 120L)
-    if (probeWait > 0L) awaitSessionPause(session, probeWait)
-    val started = session.loading || session.navGeneration.get() > beforeNavGen
-    if (!started) {
-        val remInitial = (initialWaitMs - probeWait).coerceAtLeast(0L)
-        if (remInitial > 0L) awaitSessionPause(session, remInitial)
-        return false
-    }
-    val deadline = System.currentTimeMillis() + maxWaitMs
-    while (session.loading && System.currentTimeMillis() < deadline && !session.destroyed && !session.renderProcessGone) {
-        val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 120L)
-        if (pause > 0L && !awaitSessionPause(session, pause)) break
-    }
-    val settleMs = (initialWaitMs - probeWait).coerceIn(0L, 400L)
-    if (settleMs > 0L) awaitSessionPause(session, settleMs)
-    return true
-}
-
-internal fun HeadlessBrowserEngine.attachPostActionFeedback(
-    session: BrowserSession,
-    res: JSONObject,
-    beforeUrl: String,
-    beforeTitle: String,
-    beforeDialogCount: Int,
-    succeeded: Boolean,
-    beforeChildCount: Int = -1,
-    beforeDownloadCount: Int = -1,
-): JSONObject {
-    val meta = readPostActionMeta(session)
-    val finalUrl = meta.optString("url").takeIf { it.isNotEmpty() } ?: session.currentUrl
-    val finalTitle = meta.optString("title").takeIf { it.isNotEmpty() } ?: session.title
-    if (finalUrl.isNotEmpty()) {
-        session.currentUrl = finalUrl
-        session.recordVisitedOrigin(finalUrl)
-    }
-    if (finalTitle.isNotEmpty()) session.title = finalTitle
-    session.touch()
-    publishUiState()
-    if (!succeeded) res.put("ok", false)
-    res.put("sessionId", session.id)
-    res.put("url", finalUrl)
-    res.put("title", finalTitle)
-    if (beforeUrl.isNotEmpty() && finalUrl != beforeUrl) res.put("urlChanged", true)
-    if (beforeTitle.isNotEmpty() && finalTitle != beforeTitle) res.put("titleChanged", true)
-    if (meta.optBoolean("modalActive", false)) res.put("modalActive", true)
-    val newDialogs = synchronized(session.dialogLog) {
-        val list = session.dialogLog.toList()
-        if (list.size > beforeDialogCount) JSONArray(list.subList(beforeDialogCount, list.size)) else null
-    }
-    if (newDialogs != null && newDialogs.length() > 0) res.put("newDialogs", newDialogs)
-    if (beforeChildCount >= 0) {
-        val openedChild = synchronized(session.openedChildSessionIds) {
-            val list = session.openedChildSessionIds.toList()
-            if (list.size > beforeChildCount) list.last() else null
-        }
-        if (openedChild != null) {
-            res.put("openedTabId", openedChild)
-            sessions[openedChild]?.let { child ->
-                if (child.currentUrl.isNotEmpty()) res.put("openedTabUrl", child.currentUrl)
-            }
-        }
-    }
-    if (beforeDownloadCount >= 0) {
-        val newDownloads = synchronized(session.downloads) {
-            val list = session.downloads.toList()
-            if (list.size > beforeDownloadCount) {
-                val arr = JSONArray()
-                for (rec in list.subList(beforeDownloadCount, list.size)) arr.put(rec.toJson())
-                arr
-            } else {
-                null
-            }
-        }
-        if (newDownloads != null && newDownloads.length() > 0) res.put("newDownloads", newDownloads)
-    }
-    return res
-}
-
 internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
     val hasCoords = spec.has("x") && spec.has("y")
-    if (ref == null && selector == null && !hasCoords) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "click 需要提供 ref、selector 或 (x, y) 坐标。"))
+    if (parsedRef == null && selector == null && role == null && name == null && !hasCoords) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "click 需要提供 ref、selector、role/name 或 (x, y) 坐标。"))
     }
-    val waitMs = spec.optLong("waitMs", 220L).coerceIn(0L, 30_000L)
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
     val explicitNativeTouch = spec.has("nativeTouch")
     val doubleClick = spec.optBoolean("doubleClick", false)
     val force = spec.optBoolean("force", false)
     val wantNativeTouch = spec.optBoolean("nativeTouch", !force && !doubleClick)
     val canAttemptNative = wantNativeTouch && (session.isHeaded || (session.hardware && session.presentation != null))
     val coordSpace = spec.optString("coordSpace").trim().takeIf { it.isNotEmpty() }
+    val expectedEpoch = parseSnapshotEpochParam(spec, parsedRef)
 
     return withSessionLock(session, actionLabel = "正在点击页面元素…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+        val beforeConsoleErr = countConsoleErrors(session)
         val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
         val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
         fun hasSideEffect(): Boolean =
@@ -483,195 +617,17 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                 synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size > beforeChildren } ||
                 synchronized(session.downloads) { session.downloads.size > beforeDownloads }
 
-        val res: JSONObject = if (ref != null || selector != null) {
-            fun buildRefClickScript(allowNative: Boolean, waitStable: Boolean): String {
-                val rectBlock = if (waitStable) {
-                    """
-                    const rect = typeof elWin.requestAnimationFrame === 'function'
-                      ? await new Promise((resolve) => {
-                          const deadline = performance.now() + 240;
-                          let prev = el.getBoundingClientRect();
-                          const step = () => {
-                            const cur = el.getBoundingClientRect();
-                            const ok = Math.abs(cur.left - prev.left) <= 1 && Math.abs(cur.top - prev.top) <= 1 &&
-                              Math.abs(cur.width - prev.width) <= 1 && Math.abs(cur.height - prev.height) <= 1;
-                            prev = cur;
-                            if (ok || performance.now() >= deadline) resolve(cur);
-                            else elWin.requestAnimationFrame(step);
-                          };
-                          elWin.requestAnimationFrame(step);
-                        })
-                      : el.getBoundingClientRect();
-                    """.trimIndent()
-                } else {
-                    "const rect = el.getBoundingClientRect();"
-                }
-                return """
-                    (${if (waitStable) "async " else ""}() => {
-                      ${buildTargetResolveJs(ref, selector)}
-                      if (!el) return JSON.stringify({ clicked: false, reason: __resolveReason, hint: __resolveHint });
-                      const elDoc = el.ownerDocument || document;
-                      const elWin = elDoc.defaultView || window;
-                      const forceClick = ${if (force) "true" else "false"};
-                      const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
-                      if (isDisabled && !forceClick) {
-                        return JSON.stringify({
-                          clicked: false,
-                          reason: 'element_disabled',
-                          tagName: el.tagName || '',
-                          hint: 'Target element is disabled. Fill required fields or enable it first, or pass force=true.'
-                        });
-                      }
-                      if (typeof el.scrollIntoView === 'function') {
-                        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                      }
-                      $rectBlock
-                      const cs = elWin.getComputedStyle(el);
-                      if ((!rect || rect.width < 1 || rect.height < 1 || cs.display === 'none' || cs.visibility === 'hidden') && !forceClick) {
-                        return JSON.stringify({
-                          clicked: false,
-                          reason: 'element_hidden_or_zero_size',
-                          tagName: el.tagName || '',
-                          hint: 'Target element is hidden or has zero size. Call snapshot() to inspect visible controls.'
-                        });
-                      }
-                      const samplePoints = [
-                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
-                        [rect.left + rect.width * 0.25, rect.top + rect.height * 0.5],
-                        [rect.left + rect.width * 0.75, rect.top + rect.height * 0.5],
-                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.25],
-                        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.75]
-                      ];
-                      const relatesTo = (hit, target) => {
-                        if (!hit) return false;
-                        if (hit === target) return true;
-                        if (target.contains && target.contains(hit)) return true;
-                        if (hit.contains && hit.contains(target)) return true;
-                        const lbl = hit.closest ? hit.closest('label') : null;
-                        if (lbl && lbl.control === target) return true;
-                        return false;
-                      };
-                      let hitX = samplePoints[0][0];
-                      let hitY = samplePoints[0][1];
-                      let unobstructed = forceClick;
-                      let topBlocker = null;
-                      if (!forceClick && typeof elDoc.elementFromPoint === 'function') {
-                        for (let i = 0; i < samplePoints.length; i++) {
-                          const px = samplePoints[i][0];
-                          const py = samplePoints[i][1];
-                          if (px < 0 || py < 0 || px > (elWin.innerWidth || 1280) || py > (elWin.innerHeight || 800)) continue;
-                          let hit = elDoc.elementFromPoint(px, py);
-                          while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
-                            const inner = hit.shadowRoot.elementFromPoint(px, py);
-                            if (!inner || inner === hit) break;
-                            hit = inner;
-                          }
-                          if (relatesTo(hit, el)) {
-                            hitX = px;
-                            hitY = py;
-                            unobstructed = true;
-                            break;
-                          }
-                          if (!topBlocker && hit) topBlocker = hit;
-                        }
-                      } else {
-                        unobstructed = true;
-                      }
-                      if (!unobstructed && topBlocker) {
-                        const bTag = (topBlocker.tagName || '').toLowerCase();
-                        const bId = topBlocker.id ? ('#' + topBlocker.id) : '';
-                        const bCls = typeof topBlocker.className === 'string' && topBlocker.className.trim()
-                          ? ('.' + topBlocker.className.trim().split(/\s+/).slice(0, 2).join('.'))
-                          : '';
-                        const bTxt = (topBlocker.innerText || topBlocker.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-                        return JSON.stringify({
-                          clicked: false,
-                          reason: 'element_occluded',
-                          occludedBy: '<' + bTag + bId + bCls + '>' + (bTxt ? (' "' + bTxt + '"') : ''),
-                          tagName: el.tagName || '',
-                          hint: 'Target is covered by another element (modal, cookie banner, dropdown, or sticky header). Call snapshot() to interact with the topmost overlay first, or pass force=true.'
-                        });
-                      }
-                      const topCx = __ox + hitX;
-                      const topCy = __oy + hitY;
-                      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-                      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-                      const vvp = window.visualViewport;
-                      if (${if (allowNative) "true" else "false"}) {
-                        window.__piNativeTapHit = false;
-                        const __onHit = () => { window.__piNativeTapHit = true; };
-                        const __evts = ['pointerdown', 'mousedown', 'touchstart', 'click'];
-                        for (const ev of __evts) {
-                          elWin.addEventListener(ev, __onHit, { capture: true, once: true });
-                          if (elWin !== window) window.addEventListener(ev, __onHit, { capture: true, once: true });
-                        }
-                        setTimeout(() => {
-                          for (const ev of __evts) {
-                            elWin.removeEventListener(ev, __onHit, true);
-                            if (elWin !== window) window.removeEventListener(ev, __onHit, true);
-                          }
-                        }, 500);
-                        return JSON.stringify({
-                          needNativeTouch: true,
-                          topX: topCx,
-                          topY: topCy,
-                          vw,
-                          vh,
-                          vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
-                          vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
-                          vpScale: vvp ? (vvp.scale || 1) : 1,
-                          rebound: __rebound,
-                          tagName: el.tagName || '',
-                          frame: __frame || '',
-                          text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                        });
-                      }
-                      const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
-                      const MouseEvt = elWin.MouseEvent || MouseEvent;
-                      const fireSingle = (detailCount) => {
-                        const baseInit = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, buttons: 1, detail: detailCount };
-                        el.dispatchEvent(new PtrEvt('pointerover', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
-                        el.dispatchEvent(new MouseEvt('mouseover', baseInit));
-                        el.dispatchEvent(new PtrEvt('pointerenter', { ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
-                        el.dispatchEvent(new MouseEvt('mouseenter', { ...baseInit, bubbles: false }));
-                        el.dispatchEvent(new MouseEvt('mousemove', baseInit));
-                        el.dispatchEvent(new PtrEvt('pointerdown', { ...baseInit, pointerId: 1, pointerType: 'mouse' }));
-                        el.dispatchEvent(new MouseEvt('mousedown', baseInit));
-                        if (typeof el.focus === 'function') {
-                          try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-                        }
-                        el.dispatchEvent(new PtrEvt('pointerup', { ...baseInit, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
-                        el.dispatchEvent(new MouseEvt('mouseup', { ...baseInit, buttons: 0 }));
-                        if (detailCount === 1 && typeof el.click === 'function') {
-                          el.click();
-                        } else {
-                          el.dispatchEvent(new MouseEvt('click', { ...baseInit, buttons: 0 }));
-                        }
-                      };
-                      fireSingle(1);
-                      if (${if (doubleClick) "true" else "false"}) {
-                        fireSingle(2);
-                        el.dispatchEvent(new MouseEvt('dblclick', { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: hitX, clientY: hitY, button: 0, detail: 2 }));
-                      }
-                      return JSON.stringify({
-                        clicked: true,
-                        doubleClick: ${if (doubleClick) "true" else "false"},
-                        rebound: __rebound,
-                        tagName: el.tagName || '',
-                        frame: __frame || '',
-                        text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                      });
-                    })()
-                """.trimIndent()
+        val res: JSONObject = if (parsedRef != null || selector != null || role != null || name != null) {
+            val baseArgs = buildTargetArgs(parsedRef, expectedEpoch, selector, role, name).apply {
+                put("force", force)
+                put("doubleClick", doubleClick)
+                put("allowNative", canAttemptNative)
+                put("autoWaitMs", if (force) 0 else 1200)
             }
-
-            val runAsyncStable = !force && session.supportsWebMessageListener
-            val firstScript = buildRefClickScript(allowNative = canAttemptNative, waitStable = runAsyncStable)
-            val raw = parseJson(
-                if (runAsyncStable) evalJsAsyncAware(session, firstScript, 6_000L)
-                else evalJsSync(session, firstScript, 5_000L),
-            )
+            val raw = callAgentOpAsync(session, "click", baseArgs, timeoutMs = 6_000L)
             if (raw.optBoolean("needNativeTouch", false)) {
+                val clickLabel = raw.optString("text").ifEmpty { parsedRef?.ref ?: name ?: selector ?: "Click" }
+                emitVisualFromAgentResult(session, "click", clickLabel, raw)
                 val vw = raw.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
                 val vh = raw.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
                 val offX = raw.optDouble("vpOffsetX", 0.0)
@@ -679,37 +635,37 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                 val vpScale = raw.optDouble("vpScale", 1.0)
                 dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh, offX, offY, vpScale)
                 if (doubleClick) {
-                    if (!awaitSessionPause(session, 60L)) return@withSessionLock raw
+                    if (!awaitSessionPause(session, 55L)) return@withSessionLock raw
                     dispatchNativeWebViewTap(session, raw.optDouble("topX", 0.0), raw.optDouble("topY", 0.0), vw, vh, offX, offY, vpScale)
                 }
                 val delivered = if (explicitNativeTouch) {
                     true
                 } else {
-                    awaitSessionPause(session, 45L)
-                    hasSideEffect() || evalJsSync(session, "Boolean(window.__piNativeTapHit)", 1_500L) == "true"
+                    awaitSessionPause(session, 40L)
+                    hasSideEffect() || callAgentOp(session, "checkNativeHit", timeoutMs = 1_500L).optBoolean("hit", false)
                 }
                 if (delivered) {
                     raw.remove("needNativeTouch")
-                    raw.remove("vpOffsetX"); raw.remove("vpOffsetY"); raw.remove("vpScale")
                     raw.put("clicked", true).put("nativeTouch", true)
                 } else {
-                    parseJson(evalJsSync(session, buildRefClickScript(allowNative = false, waitStable = false), 5_000L))
+                    val fallbackArgs = JSONObject(baseArgs.toString())
+                        .put("allowNative", false)
+                        .put("autoWaitMs", 0)
+                    callAgentOpAsync(session, "click", fallbackArgs, timeoutMs = 5_000L)
                 }
             } else {
+                if (raw.optBoolean("clicked", false)) {
+                    val clickLabel = raw.optString("text").ifEmpty { parsedRef?.ref ?: name ?: selector ?: "Click" }
+                    emitVisualFromAgentResult(session, "click", clickLabel, raw)
+                }
                 raw
             }
         } else {
             val rawX = spec.optDouble("x", 0.0)
             val rawY = spec.optDouble("y", 0.0)
-            val vpMeta = parseJson(
-                evalJsSync(
-                    session,
-                    "(() => { const vvp = window.visualViewport; return JSON.stringify({ vw: window.innerWidth || document.documentElement.clientWidth || ${session.width}, vh: window.innerHeight || document.documentElement.clientHeight || ${session.height}, offX: vvp ? (vvp.offsetLeft || 0) : 0, offY: vvp ? (vvp.offsetTop || 0) : 0, scale: vvp ? (vvp.scale || 1) : 1 }); })()",
-                    2_000L,
-                ),
-            )
-            val liveVw = vpMeta.optInt("vw", session.lastViewportWidth.takeIf { it > 0 } ?: session.width)
-            val liveVh = vpMeta.optInt("vh", session.lastViewportHeight.takeIf { it > 0 } ?: session.height)
+            val vpMeta = readPageMeta(session)
+            val liveVw = vpMeta.optInt("vw", session.lastViewportWidth.takeIf { it > 0 } ?: session.width).coerceAtLeast(1)
+            val liveVh = vpMeta.optInt("vh", session.lastViewportHeight.takeIf { it > 0 } ?: session.height).coerceAtLeast(1)
             val offX = vpMeta.optDouble("offX", 0.0)
             val offY = vpMeta.optDouble("offY", 0.0)
             val vpScale = vpMeta.optDouble("scale", 1.0)
@@ -722,29 +678,32 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                 viewportWidth = liveVw,
                 viewportHeight = liveVh,
             )
+            emitAgentVisualEvent(
+                session = session,
+                kind = "click",
+                label = "(${Math.round(vx)}, ${Math.round(vy)})",
+                vpX = vx,
+                vpY = vy,
+                vpW = liveVw.toDouble(),
+                vpH = liveVh.toDouble(),
+            )
             var nativeCoordRes: JSONObject? = null
             if (canAttemptNative) {
                 val probe = if (explicitNativeTouch) {
                     JSONObject()
                 } else {
-                    parseJson(
-                        evalJsSync(
-                            session,
-                            "(() => { window.__piNativeTapHit = false; const onH = () => { window.__piNativeTapHit = true; }; const evs = ['pointerdown','mousedown','touchstart','click']; for (const e of evs) window.addEventListener(e, onH, { capture: true, once: true }); setTimeout(() => { for (const e of evs) window.removeEventListener(e, onH, true); }, 500); const el = document.elementFromPoint ? document.elementFromPoint($vx, $vy) : null; return JSON.stringify({ isIframe: Boolean(el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')), tagName: el ? (el.tagName || '') : '', text: el ? (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120) : '' }); })()",
-                            2_000L,
-                        ),
-                    )
+                    callAgentOp(session, "probePoint", JSONObject().put("x", vx).put("y", vy), timeoutMs = 2_000L)
                 }
                 dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble(), offX, offY, vpScale)
                 if (doubleClick) {
-                    awaitSessionPause(session, 60L)
+                    awaitSessionPause(session, 55L)
                     dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble(), offX, offY, vpScale)
                 }
                 val delivered = explicitNativeTouch ||
                     probe.optBoolean("isIframe", false) ||
                     run {
-                        awaitSessionPause(session, 45L)
-                        hasSideEffect() || evalJsSync(session, "Boolean(window.__piNativeTapHit)", 1_500L) == "true"
+                        awaitSessionPause(session, 40L)
+                        hasSideEffect() || callAgentOp(session, "checkNativeHit", timeoutMs = 1_500L).optBoolean("hit", false)
                     }
                 if (delivered) {
                     nativeCoordRes = JSONObject()
@@ -753,86 +712,20 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                         .put("x", Math.round(vx))
                         .put("y", Math.round(vy))
                         .apply {
-                            val tag = probe.optString("tagName")
-                            if (tag.isNotEmpty()) put("tagName", tag)
-                            val txt = probe.optString("text")
-                            if (txt.isNotEmpty()) put("text", txt)
+                            probe.optString("tagName").takeIf { it.isNotEmpty() }?.let { put("tagName", it) }
+                            probe.optString("text").takeIf { it.isNotEmpty() }?.let { put("text", it) }
                         }
                 }
             }
             if (nativeCoordRes != null) {
                 nativeCoordRes
             } else {
-                val pointScript = """
-                    (() => {
-                      let doc = document;
-                      let win = window;
-                      let lx = $vx;
-                      let ly = $vy;
-                      let frameLabel = '';
-                      let el = null;
-                      let crossOriginIframe = false;
-                      for (let depth = 0; depth < 6; depth++) {
-                        el = doc.elementFromPoint ? doc.elementFromPoint(lx, ly) : null;
-                        if (!el) break;
-                        while (el && el.shadowRoot && el.shadowRoot.elementFromPoint) {
-                          const inner = el.shadowRoot.elementFromPoint(lx, ly);
-                          if (!inner || inner === el) break;
-                          el = inner;
-                        }
-                        if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
-                          const r = el.getBoundingClientRect();
-                          let childDoc = null;
-                          try { childDoc = el.contentDocument; } catch (_) {}
-                          if (childDoc && childDoc.elementFromPoint) {
-                            lx = lx - r.left - (el.clientLeft || 0);
-                            ly = ly - r.top - (el.clientTop || 0);
-                            doc = childDoc;
-                            win = el.contentWindow || win;
-                            frameLabel = el.id ? ('#' + el.id) : (el.name ? ('iframe[name="' + el.name + '"]') : 'iframe');
-                            continue;
-                          } else {
-                            crossOriginIframe = true;
-                            break;
-                          }
-                        }
-                        break;
-                      }
-                      if (crossOriginIframe) {
-                        return JSON.stringify({ needNativeTouch: true, crossOriginIframe: true, tagName: 'IFRAME' });
-                      }
-                      if (!el) return JSON.stringify({ clicked: false, reason: 'no_element_at_point' });
-                      const PtrEvt = win.PointerEvent || win.MouseEvent || MouseEvent;
-                      const MouseEvt = win.MouseEvent || MouseEvent;
-                      const init = { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly, button: 0, buttons: 1, detail: 1 };
-                      el.dispatchEvent(new PtrEvt('pointerover', { ...init, pointerId: 1, pointerType: 'mouse' }));
-                      el.dispatchEvent(new MouseEvt('mouseover', init));
-                      el.dispatchEvent(new PtrEvt('pointerdown', { ...init, pointerId: 1, pointerType: 'mouse' }));
-                      el.dispatchEvent(new MouseEvt('mousedown', init));
-                      if (typeof el.focus === 'function') {
-                        try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-                      }
-                      el.dispatchEvent(new PtrEvt('pointerup', { ...init, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
-                      el.dispatchEvent(new MouseEvt('mouseup', { ...init, buttons: 0 }));
-                      if (typeof el.click === 'function') {
-                        el.click();
-                      } else {
-                        el.dispatchEvent(new MouseEvt('click', { ...init, buttons: 0 }));
-                      }
-                      if (${if (doubleClick) "true" else "false"}) {
-                        el.dispatchEvent(new MouseEvt('dblclick', { ...init, buttons: 0, detail: 2 }));
-                      }
-                      return JSON.stringify({
-                        clicked: true,
-                        tagName: el.tagName || '',
-                        frame: frameLabel,
-                        x: Math.round($vx),
-                        y: Math.round($vy),
-                        text: (el.innerText || el.value || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                      });
-                    })()
-                """.trimIndent()
-                val raw = parseJson(evalJsSync(session, pointScript, 5_000L))
+                val raw = callAgentOp(
+                    session,
+                    "clickAtPoint",
+                    JSONObject().put("x", vx).put("y", vy).put("doubleClick", doubleClick),
+                    timeoutMs = 5_000L,
+                )
                 if (raw.optBoolean("needNativeTouch", false)) {
                     dispatchNativeWebViewTap(session, vx, vy, liveVw.toDouble(), liveVh.toDouble(), offX, offY, vpScale)
                     raw.remove("needNativeTouch")
@@ -842,6 +735,7 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
                 }
             }
         }
+
         val clickedOk = res.optBoolean("clicked", false)
         if (clickedOk) {
             val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
@@ -849,331 +743,142 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
         }
-        waitRafSettle(session)
+        waitSmartSettle(session)
         attachPostActionFeedback(
             session = session,
-            res = res,
+            result = res,
             beforeUrl = beforeUrl,
             beforeTitle = beforeTitle,
-            beforeDialogCount = beforeDialogs,
-            succeeded = clickedOk,
-            beforeChildCount = beforeChildren,
-            beforeDownloadCount = beforeDownloads,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = clickedOk,
+            beforeConsoleErrors = beforeConsoleErr,
+            beforeChildTabs = beforeChildren,
+            beforeDownloads = beforeDownloads,
+            spec = spec,
+            actionName = "click",
+            actionDetail = res.optString("text").ifEmpty { parsedRef?.ref ?: name ?: selector ?: "coords" }.take(50),
+            actionStartMs = startMs,
         )
     }
 }
 
-/**
- * Dispatches realistic hover pointer/mouse events (`pointerover`/`pointerenter`/`mouseover`/
- * `mouseenter`/`mousemove`) on a target element to reveal dropdown menus, tooltips, or
- * hover-only action buttons.
- */
 internal fun HeadlessBrowserEngine.hoverImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
-    if (ref == null && selector == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "hover 需要提供 ref 或 selector 参数。"))
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
+    if (parsedRef == null && selector == null && role == null && name == null) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "hover 需要提供 ref、selector 或 role/name 参数。"))
     }
-    val waitMs = spec.optLong("waitMs", 180L).coerceIn(0L, 15_000L)
-    val script = """
-        (() => {
-          ${buildTargetResolveJs(ref, selector)}
-          if (!el) return JSON.stringify({ hovered: false, reason: __resolveReason, hint: __resolveHint });
-          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-          const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-          const r = el.getBoundingClientRect();
-          const cx = r.left + r.width * 0.5;
-          const cy = r.top + r.height * 0.5;
-          const PtrEvt = elWin.PointerEvent || elWin.MouseEvent || MouseEvent;
-          const MouseEvt = elWin.MouseEvent || MouseEvent;
-          const init = { bubbles: true, cancelable: true, composed: true, view: elWin, clientX: cx, clientY: cy };
-          el.dispatchEvent(new PtrEvt('pointerover', { ...init, pointerId: 1, pointerType: 'mouse' }));
-          el.dispatchEvent(new MouseEvt('mouseover', init));
-          el.dispatchEvent(new PtrEvt('pointerenter', { ...init, bubbles: false, pointerId: 1, pointerType: 'mouse' }));
-          el.dispatchEvent(new MouseEvt('mouseenter', { ...init, bubbles: false }));
-          el.dispatchEvent(new MouseEvt('mousemove', init));
-          return JSON.stringify({
-            hovered: true,
-            rebound: __rebound,
-            tagName: el.tagName || '',
-            frame: __frame || '',
-            text: (el.innerText || el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-          });
-        })()
-    """.trimIndent()
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 15_000L)
+    val args = buildTargetArgs(parsedRef, parseSnapshotEpochParam(spec, parsedRef), selector, role, name)
     return withSessionLock(session, actionLabel = "正在悬停元素…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-        val res = parseJson(evalJsSync(session, script, 5_000L))
+        val beforeConsoleErr = countConsoleErrors(session)
+        val res = callAgentOp(session, "hover", args, timeoutMs = 5_000L)
+        if (res.optBoolean("hovered", false)) {
+            emitVisualFromAgentResult(session, "hover", res.optString("text").ifEmpty { parsedRef?.ref ?: name ?: "Hover" }, res)
+        }
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
-        waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("hovered", false))
+        waitSmartSettle(session)
+        attachPostActionFeedback(
+            session = session,
+            result = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = res.optBoolean("hovered", false),
+            beforeConsoleErrors = beforeConsoleErr,
+            spec = spec,
+            actionName = "hover",
+            actionDetail = parsedRef?.ref ?: name ?: selector ?: "hover",
+            actionStartMs = startMs,
+        )
     }
 }
 
-/**
- * Idempotent checkbox / switch / radio setter (`check` or `uncheck`): inspects live state first
- * and only clicks if the current state differs from [wantChecked], preventing accidental
- * double-toggles.
- */
 internal fun HeadlessBrowserEngine.checkUncheckImpl(spec: JSONObject, wantChecked: Boolean): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
-    if (ref == null && selector == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "${if (wantChecked) "check" else "uncheck"} 需要提供 ref 或 selector 参数。"))
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
+    val opName = if (wantChecked) "check" else "uncheck"
+    if (parsedRef == null && selector == null && role == null && name == null) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "$opName 需要提供 ref、selector 或 role/name 参数。"))
     }
-    val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 15_000L)
-    val wantJs = if (wantChecked) "true" else "false"
-    val script = """
-        (() => {
-          ${buildTargetResolveJs(ref, selector)}
-          if (!el) return JSON.stringify({ ok: false, reason: __resolveReason, hint: __resolveHint });
-          if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') {
-            return JSON.stringify({ ok: false, reason: 'element_disabled', tagName: el.tagName || '' });
-          }
-          const tag = (el.tagName || '').toLowerCase();
-          const inputType = (el.type || '').toLowerCase();
-          const role = (el.getAttribute('role') || '').toLowerCase();
-          const readState = () => {
-            if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) return Boolean(el.checked);
-            if (role === 'checkbox' || role === 'switch' || role === 'radio' || el.hasAttribute('aria-checked')) {
-              return el.getAttribute('aria-checked') === 'true';
-            }
-            return null;
-          };
-          const before = readState();
-          if (before === null) {
-            return JSON.stringify({ ok: false, reason: 'not_checkable', tagName: el.tagName || '', role });
-          }
-          const want = $wantJs;
-          if (before === want) {
-            return JSON.stringify({ ok: true, checked: before, changed: false, rebound: __rebound, frame: __frame || '' });
-          }
-          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-          const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-          const Evt = elWin.Event || Event;
-          if (typeof el.click === 'function') el.click();
-          let after = readState();
-          if (after !== want && tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
-            const InputCtor = elWin.HTMLInputElement || HTMLInputElement;
-            const setter = Object.getOwnPropertyDescriptor(InputCtor.prototype, 'checked')?.set;
-            if (setter) setter.call(el, want); else el.checked = want;
-            el.dispatchEvent(new Evt('input', { bubbles: true }));
-            el.dispatchEvent(new Evt('change', { bubbles: true }));
-            after = readState();
-          }
-          return JSON.stringify({ ok: after === want, checked: after, changed: before !== after, rebound: __rebound, frame: __frame || '' });
-        })()
-    """.trimIndent()
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 15_000L)
+    val args = buildTargetArgs(parsedRef, parseSnapshotEpochParam(spec, parsedRef), selector, role, name)
+        .put("wantChecked", wantChecked)
     return withSessionLock(session, actionLabel = if (wantChecked) "正在勾选选项…" else "正在取消勾选…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-        val res = parseJson(evalJsSync(session, script, 5_000L))
+        val beforeConsoleErr = countConsoleErrors(session)
+        val res = callAgentOp(session, "check", args, timeoutMs = 5_000L)
+        if (res.optBoolean("ok", false)) {
+            emitVisualFromAgentResult(session, "click", if (wantChecked) "Check" else "Uncheck", res)
+        }
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
-        waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("ok", false))
+        waitSmartSettle(session)
+        attachPostActionFeedback(
+            session = session,
+            result = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = res.optBoolean("ok", false),
+            beforeConsoleErrors = beforeConsoleErr,
+            spec = spec,
+            actionName = opName,
+            actionDetail = parsedRef?.ref ?: name ?: selector ?: opName,
+            actionStartMs = startMs,
+        )
     }
 }
 
 internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
-    if (ref == null && selector == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "type 需要提供 ref 或 selector 参数。"))
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
+    if (parsedRef == null && selector == null && role == null && name == null) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "type 需要提供 ref、selector 或 role/name 参数。"))
     }
     val text = spec.optString("text", "")
     val clear = spec.optBoolean("clear", true)
     val submit = spec.optBoolean("submit", false)
     val slowly = spec.optBoolean("slowly", false)
-    val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 30_000L)
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
     val canAttemptNativeIme = text.isNotEmpty() && (session.isHeaded || (session.hardware && session.presentation != null))
-    val useAsyncType = slowly || (canAttemptNativeIme && session.supportsWebMessageListener)
-    val qText = JSONObject.quote(text)
-    val script = """
-        (${if (useAsyncType) "async " else ""}() => {
-          ${buildTargetResolveJs(ref, selector)}
-          if (!el) return JSON.stringify({ typed: false, reason: __resolveReason, hint: __resolveHint });
-          if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') {
-            return JSON.stringify({ typed: false, reason: 'element_disabled', tagName: el.tagName || '' });
-          }
-          if (Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true') {
-            return JSON.stringify({ typed: false, reason: 'element_readonly', tagName: el.tagName || '' });
-          }
-          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-          const elDoc = el.ownerDocument || document;
-          const elWin = elDoc.defaultView || window;
-          const MouseEvt = elWin.MouseEvent || MouseEvent;
-          const r = el.getBoundingClientRect();
-          const cx = r.left + r.width * 0.5;
-          const cy = r.top + r.height * 0.5;
-          el.dispatchEvent(new MouseEvt('mousedown', { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
-          if (typeof el.focus === 'function') {
-            try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-          }
-          el.dispatchEvent(new MouseEvt('mouseup', { bubbles: true, cancelable: true, view: elWin, clientX: cx, clientY: cy }));
-          const Evt = elWin.Event || Event;
-          const InputEvt = elWin.InputEvent || Evt;
-          const KbdEvt = elWin.KeyboardEvent || KeyboardEvent;
-          const isPassword = (el.type || '').toLowerCase() === 'password';
-          const wantClear = ${if (clear) "true" else "false"};
-          const wantSlowly = ${if (slowly) "true" else "false"};
-          const textStr = $qText;
-          let actualVal = '';
+    val expectedEpoch = parseSnapshotEpochParam(spec, parsedRef)
+    val targetArgs = buildTargetArgs(parsedRef, expectedEpoch, selector, role, name)
+    val typeArgs = JSONObject(targetArgs.toString()).apply {
+        put("text", text)
+        put("clear", clear)
+        put("submit", submit)
+        put("slowly", slowly)
+        put("canAttemptNativeIme", canAttemptNativeIme)
+        put("autoWaitMs", 1000)
+    }
+    val opTimeoutMs = (5_000L + if (slowly) text.length * 25L else 0L).coerceAtMost(20_000L)
 
-          const setNativeValue = (node, val) => {
-            const TextAreaCtor = elWin.HTMLTextAreaElement || HTMLTextAreaElement;
-            const InputCtor = elWin.HTMLInputElement || HTMLInputElement;
-            const proto = node instanceof TextAreaCtor
-              ? TextAreaCtor.prototype
-              : (node instanceof InputCtor ? InputCtor.prototype : null);
-            const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
-            if (setter) setter.call(node, val);
-            else if ('value' in node) node.value = val;
-          };
-
-          if (el.isContentEditable) {
-            const sel = elWin.getSelection ? elWin.getSelection() : null;
-            if (sel && elDoc.createRange) {
-              const range = elDoc.createRange();
-              range.selectNodeContents(el);
-              if (!wantClear) range.collapse(false);
-              sel.removeAllRanges();
-              sel.addRange(range);
-            }
-            if (wantClear) {
-              try { el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'deleteContentBackward' })); } catch (_) {}
-              try { elDoc.execCommand('delete', false); } catch (_) {}
-            }
-            if (wantSlowly && textStr.length > 0 && textStr.length <= 200) {
-              for (let i = 0; i < textStr.length; i++) {
-                const ch = textStr[i];
-                el.dispatchEvent(new KbdEvt('keydown', { key: ch, bubbles: true, cancelable: true, composed: true }));
-                try { el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: ch })); } catch (_) {}
-                let ok = false;
-                try { ok = Boolean(elDoc.execCommand('insertText', false, ch)); } catch (_) {}
-                if (!ok) {
-                  el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch }));
-                }
-                el.dispatchEvent(new KbdEvt('keyup', { key: ch, bubbles: true, cancelable: true, composed: true }));
-                await new Promise(res => setTimeout(res, 15));
-              }
-            } else if (textStr.length > 0) {
-              let inserted = false;
-              try { el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: textStr })); } catch (_) {}
-              try { inserted = Boolean(elDoc.execCommand('insertText', false, textStr)); } catch (_) {}
-              if (!inserted) {
-                // Modern Lexical/Slate/ProseMirror editors listen to beforeinput/input without destructive textContent wipes.
-                if (sel && sel.rangeCount > 0) {
-                  try {
-                    const rng = sel.getRangeAt(0);
-                    rng.deleteContents();
-                    const tn = elDoc.createTextNode(textStr);
-                    rng.insertNode(tn);
-                    rng.setStartAfter(tn);
-                    rng.collapse(true);
-                    sel.removeAllRanges();
-                    sel.addRange(rng);
-                    inserted = true;
-                  } catch (_) {}
-                }
-                if (!inserted) el.textContent = wantClear ? textStr : ((el.innerText || el.textContent || '') + textStr);
-                el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: textStr }));
-              }
-            }
-            ${if (useAsyncType) "if (textStr.length > 0) await new Promise(res => (elWin.requestAnimationFrame || setTimeout)(res, 16));" else ""}
-            actualVal = (el.innerText || el.textContent || '');
-            const __norm = (s) => String(s || '').replace(/[\u200B\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
-            const __wantNorm = __norm(textStr);
-            if (${if (canAttemptNativeIme) "true" else "false"} && __wantNorm.length > 0 && !__norm(actualVal).includes(__wantNorm)) {
-              const rr = el.getBoundingClientRect();
-              const vvp = window.visualViewport;
-              return JSON.stringify({
-                needNativeIme: true,
-                topX: __ox + rr.left + rr.width * 0.5,
-                topY: __oy + rr.top + rr.height * 0.5,
-                vw: window.innerWidth || document.documentElement.clientWidth || 1280,
-                vh: window.innerHeight || document.documentElement.clientHeight || 800,
-                vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
-                vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
-                vpScale: vvp ? (vvp.scale || 1) : 1,
-                rebound: __rebound,
-                frame: __frame || '',
-                isPassword
-              });
-            }
-          } else if (wantSlowly && textStr.length > 0 && textStr.length <= 200) {
-            if (wantClear) {
-              setNativeValue(el, '');
-              el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
-            }
-            let cur = String(el.value || '');
-            for (let i = 0; i < textStr.length; i++) {
-              const ch = textStr[i];
-              const upper = ch.toUpperCase();
-              const kInit = { key: ch, keyCode: upper.charCodeAt(0), which: upper.charCodeAt(0), bubbles: true, cancelable: true, composed: true };
-              el.dispatchEvent(new KbdEvt('keydown', kInit));
-              try { el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: ch })); } catch (_) {}
-              cur += ch;
-              setNativeValue(el, cur);
-              try { el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch })); } catch (_) { el.dispatchEvent(new Evt('input', { bubbles: true })); }
-              el.dispatchEvent(new KbdEvt('keyup', kInit));
-              await new Promise(res => setTimeout(res, 15));
-            }
-            el.dispatchEvent(new Evt('change', { bubbles: true }));
-            actualVal = typeof el.value === 'string' ? el.value : '';
-          } else {
-            const nextVal = wantClear ? textStr : ((el.value || '') + textStr);
-            try {
-              el.dispatchEvent(new InputEvt('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: textStr }));
-            } catch (_) {}
-            setNativeValue(el, nextVal);
-            try {
-              el.dispatchEvent(new InputEvt('input', { bubbles: true, composed: true, inputType: 'insertText', data: textStr }));
-            } catch (_) {
-              el.dispatchEvent(new Evt('input', { bubbles: true }));
-            }
-            el.dispatchEvent(new Evt('change', { bubbles: true }));
-            actualVal = typeof el.value === 'string' ? el.value : '';
-          }
-
-          if (${if (submit) "true" else "false"}) {
-            const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-            const notCanceled = el.dispatchEvent(new KbdEvt('keydown', enterInit));
-            el.dispatchEvent(new KbdEvt('keypress', enterInit));
-            el.dispatchEvent(new KbdEvt('keyup', enterInit));
-            if (notCanceled && el.form) {
-              if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-              else if (typeof el.form.submit === 'function') el.form.submit();
-            }
-          }
-          const out = {
-            typed: true,
-            slowly: wantSlowly,
-            rebound: __rebound,
-            frame: __frame || '',
-            valueLength: actualVal.length
-          };
-          if (!isPassword) out.value = actualVal.slice(0, 120);
-          return JSON.stringify(out);
-        })()
-    """.trimIndent()
     return withSessionLock(session, actionLabel = "正在输入内容…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-        val raw = if (useAsyncType) {
-            evalJsAsyncAware(session, script, (5_000L + if (slowly) text.length * 25L else 0L).coerceAtMost(20_000L))
-        } else {
-            evalJsSync(session, script.replace("await new Promise(res => setTimeout(res, 15));", ""), 5_000L)
-        }
-        val res = parseJson(raw)
+        val beforeConsoleErr = countConsoleErrors(session)
+        val res = callAgentOpAsync(session, "type", typeArgs, timeoutMs = opTimeoutMs)
         if (res.optBoolean("needNativeIme", false)) {
+            emitVisualFromAgentResult(session, "type", text.take(24), res)
             val vw = res.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
             val vh = res.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
             dispatchNativeWebViewTap(
@@ -1186,31 +891,26 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
                 res.optDouble("vpOffsetY", 0.0),
                 res.optDouble("vpScale", 1.0),
             )
-            awaitSessionPause(session, 50L)
-            evalJsSync(
-                session,
-                """(() => { ${buildTargetResolveJs(ref, selector)} if (!el || !el.isContentEditable) return '0'; const elDoc = el.ownerDocument || document; const elWin = elDoc.defaultView || window; const sel = elWin.getSelection ? elWin.getSelection() : null; if (sel && elDoc.createRange) { const r = elDoc.createRange(); r.selectNodeContents(el); if (!${if (clear) "true" else "false"}) r.collapse(false); sel.removeAllRanges(); sel.addRange(r); } return '1'; })()""",
-                2_000L,
-            )
+            awaitSessionPause(session, 45L)
+            callAgentOp(session, "selectContentEditable", JSONObject(targetArgs.toString()).put("clear", clear), timeoutMs = 2_000L)
             val imeOk = dispatchNativeWebViewImeText(session, text)
-            awaitSessionPause(session, 50L)
+            awaitSessionPause(session, 45L)
             if (submit) {
                 dispatchNativeWebViewKeyEvent(session, parseBrowserKeyCombo("Enter"))
             }
-            val verify = parseJson(
-                evalJsSync(
-                    session,
-                    """(() => { ${buildTargetResolveJs(ref, selector)} const v = el ? (el.innerText || el.textContent || '') : ''; return JSON.stringify({ valueLength: v.length, value: v.slice(0, 120) }); })()""",
-                    2_000L,
-                ),
-            )
+            val verify = callAgentOp(session, "readEditableValue", targetArgs, timeoutMs = 2_000L)
             val isPwd = res.optBoolean("isPassword", false)
-            res.remove("needNativeIme"); res.remove("topX"); res.remove("topY"); res.remove("vw"); res.remove("vh")
-            res.remove("vpOffsetX"); res.remove("vpOffsetY"); res.remove("vpScale"); res.remove("isPassword")
-            res.put("typed", true).put("nativeIme", imeOk).put("slowly", slowly)
+            res.remove("needNativeIme")
+            res.remove("isPassword")
+            res.put("typed", true)
+                .put("nativeIme", imeOk)
+                .put("slowly", slowly)
                 .put("valueLength", verify.optInt("valueLength", 0))
             if (!isPwd) res.put("value", verify.optString("value", ""))
+        } else if (res.optBoolean("typed", false)) {
+            emitVisualFromAgentResult(session, "type", text.take(24), res)
         }
+
         val typedOk = res.optBoolean("typed", false)
         if (typedOk && submit) {
             val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
@@ -1218,198 +918,92 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
         }
-        waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, typedOk)
+        waitSmartSettle(session)
+        attachPostActionFeedback(
+            session = session,
+            result = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = typedOk,
+            beforeConsoleErrors = beforeConsoleErr,
+            spec = spec,
+            actionName = "type",
+            actionDetail = (parsedRef?.ref ?: name ?: selector ?: "input") + " (${text.length}c)",
+            actionStartMs = startMs,
+        )
     }
 }
 
 internal fun HeadlessBrowserEngine.selectImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
-    if (ref == null && selector == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "select 需要提供 ref 或 selector 参数。"))
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
+    if (parsedRef == null && selector == null && role == null && name == null) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "select 需要提供 ref、selector 或 role/name 参数。"))
     }
     val targetValue = if (spec.has("value") && !spec.isNull("value")) spec.optString("value") else null
     val targetLabel = spec.optString("label").trim().ifEmpty { spec.optString("text").trim() }.takeIf { it.isNotEmpty() }
     if (targetValue == null && targetLabel == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "select 需要提供 value 或 label/text 参数。"))
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "select 需要提供 value 或 label 参数。"))
     }
-    val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 30_000L)
-    val qVal = if (targetValue != null) JSONObject.quote(targetValue) else "null"
-    val qLabel = if (targetLabel != null) JSONObject.quote(targetLabel) else "null"
-    val script = """
-        (() => {
-          ${buildTargetResolveJs(ref, selector)}
-          if (!el) return JSON.stringify({ selected: false, reason: __resolveReason, hint: __resolveHint });
-          if (el.tagName !== 'SELECT') {
-            return JSON.stringify({
-              selected: false,
-              reason: 'not_a_select_element',
-              tagName: el.tagName || '',
-              hint: 'This is a custom dropdown rather than a native <select>. Click it to open options, then call snapshot(diff=true) and click the desired option ref.'
-            });
-          }
-          if (el.disabled) return JSON.stringify({ selected: false, reason: 'element_disabled' });
-          el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-          const wantVal = $qVal;
-          const wantLabel = $qLabel;
-          const opts = Array.from(el.options || []);
-          let match = null;
-          if (wantVal !== null) match = opts.find(o => o.value === wantVal) || null;
-          if (!match && wantLabel !== null) {
-            const wl = wantLabel.toLowerCase();
-            match = opts.find(o => (o.text || '').trim() === wantLabel)
-              || opts.find(o => (o.text || '').trim().toLowerCase().includes(wl))
-              || null;
-          }
-          if (!match) {
-            return JSON.stringify({
-              selected: false,
-              reason: 'option_not_found',
-              options: opts.slice(0, 30).map(o => ({ value: o.value, label: (o.text || '').trim() }))
-            });
-          }
-          const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-          const Evt = elWin.Event || Event;
-          const SelectCtor = elWin.HTMLSelectElement || HTMLSelectElement;
-          const setter = Object.getOwnPropertyDescriptor(SelectCtor.prototype, 'value')?.set;
-          if (setter) setter.call(el, match.value); else el.value = match.value;
-          match.selected = true;
-          el.dispatchEvent(new Evt('input', { bubbles: true }));
-          el.dispatchEvent(new Evt('change', { bubbles: true }));
-          return JSON.stringify({ selected: true, rebound: __rebound, frame: __frame || '', value: match.value, label: (match.text || '').trim() });
-        })()
-    """.trimIndent()
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
+    val args = buildTargetArgs(parsedRef, parseSnapshotEpochParam(spec, parsedRef), selector, role, name).apply {
+        if (targetValue != null) put("value", targetValue)
+        if (targetLabel != null) put("label", targetLabel)
+    }
     return withSessionLock(session, actionLabel = "正在选择下拉项…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
-        val res = parseJson(evalJsSync(session, script, 5_000L))
+        val beforeConsoleErr = countConsoleErrors(session)
+        val res = callAgentOp(session, "select", args, timeoutMs = 5_000L)
+        if (res.optBoolean("selected", false)) {
+            emitVisualFromAgentResult(session, "click", res.optString("label").ifEmpty { targetValue ?: "Select" }, res)
+        }
         if (waitMs > 0L) awaitSessionPause(session, waitMs)
-        waitRafSettle(session)
-        attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, res.optBoolean("selected", false))
+        waitSmartSettle(session)
+        attachPostActionFeedback(
+            session = session,
+            result = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = res.optBoolean("selected", false),
+            beforeConsoleErrors = beforeConsoleErr,
+            spec = spec,
+            actionName = "select",
+            actionDetail = targetLabel ?: targetValue ?: "select",
+            actionStartMs = startMs,
+        )
     }
 }
 
 internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
     val rawKey = spec.optString("key").trim()
     if (rawKey.isEmpty()) {
         throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "press_key 需要提供 key 参数（如 Enter / Escape / Tab / Control+a / Shift+Enter）。"))
     }
     val combo = parseBrowserKeyCombo(rawKey)
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
     val wantNativeKey = spec.optBoolean("nativeKey", true)
-    val waitMs = spec.optLong("waitMs", 150L).coerceIn(0L, 30_000L)
-    val qKey = JSONObject.quote(combo.key)
-    val qCode = JSONObject.quote(combo.code)
-    val targetBlock = if (ref != null || selector != null) {
-        """
-            ${buildTargetResolveJs(ref, selector)}
-            if (!el) return JSON.stringify({ pressed: false, reason: __resolveReason, hint: __resolveHint });
-            if (typeof el.focus === 'function') {
-              try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-            }
-        """.trimIndent()
-    } else {
-        """
-            let el = document.activeElement || document.body || document.documentElement;
-            for (let d = 0; d < 4 && el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME'); d++) {
-              let cd = null;
-              try { cd = el.contentDocument; } catch (_) {}
-              if (!cd || !cd.activeElement) break;
-              el = cd.activeElement;
-            }
-        """.trimIndent()
-    }
-    val syntheticScript = """
-        (() => {
-          $targetBlock
-          const elDoc = (el && el.ownerDocument) || document;
-          const elWin = (elDoc && elDoc.defaultView) || window;
-          const KbdEvt = elWin.KeyboardEvent || KeyboardEvent;
-          const Evt = elWin.Event || Event;
-          const init = {
-            key: $qKey,
-            code: $qCode,
-            keyCode: ${combo.keyCode},
-            which: ${combo.keyCode},
-            ctrlKey: ${combo.ctrlKey},
-            altKey: ${combo.altKey},
-            shiftKey: ${combo.shiftKey},
-            metaKey: ${combo.metaKey},
-            bubbles: true,
-            cancelable: true,
-            composed: true
-          };
-          const downNotCanceled = el.dispatchEvent(new KbdEvt('keydown', init));
-          el.dispatchEvent(new KbdEvt('keypress', init));
-          if (downNotCanceled && el) {
-            const lk = String(init.key || '').toLowerCase();
-            if ((init.ctrlKey || init.metaKey) && !init.altKey && lk === 'a') {
-              if (typeof el.select === 'function') {
-                el.select();
-              } else if (el.isContentEditable && elWin.getSelection && elDoc.createRange) {
-                const rng = elDoc.createRange();
-                rng.selectNodeContents(el);
-                const sel = elWin.getSelection();
-                sel.removeAllRanges();
-                sel.addRange(rng);
-              }
-            } else if (init.key === 'Tab' && !init.ctrlKey && !init.metaKey && !init.altKey) {
-              const focusables = Array.from(elDoc.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'))
-                .filter(n => { const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
-              if (focusables.length > 0) {
-                const idx = focusables.indexOf(el);
-                const nextIdx = init.shiftKey
-                  ? (idx <= 0 ? focusables.length - 1 : idx - 1)
-                  : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
-                try { focusables[nextIdx].focus(); } catch (_) {}
-              }
-            } else if (init.key === 'Backspace' && !init.ctrlKey && !init.metaKey && !init.altKey && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.readOnly && !el.disabled) {
-              const v = el.value || '';
-              const s = typeof el.selectionStart === 'number' ? el.selectionStart : v.length;
-              const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : v.length;
-              const nextVal = s !== e ? (v.slice(0, s) + v.slice(e)) : (s > 0 ? (v.slice(0, s - 1) + v.slice(s)) : v);
-              const proto = el.tagName === 'TEXTAREA' ? (elWin.HTMLTextAreaElement || HTMLTextAreaElement).prototype : (elWin.HTMLInputElement || HTMLInputElement).prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              if (setter) setter.call(el, nextVal); else el.value = nextVal;
-              el.dispatchEvent(new Evt('input', { bubbles: true }));
-            } else if (init.key === 'Enter' && init.shiftKey && !init.ctrlKey && !init.metaKey) {
-              if (el.tagName === 'TEXTAREA' && !el.readOnly && !el.disabled) {
-                const v = el.value || '';
-                const s = typeof el.selectionStart === 'number' ? el.selectionStart : v.length;
-                const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : v.length;
-                const nextVal = v.slice(0, s) + '\n' + v.slice(e);
-                const setter = Object.getOwnPropertyDescriptor((elWin.HTMLTextAreaElement || HTMLTextAreaElement).prototype, 'value')?.set;
-                if (setter) setter.call(el, nextVal); else el.value = nextVal;
-                el.dispatchEvent(new Evt('input', { bubbles: true }));
-              } else if (el.isContentEditable) {
-                try { elDoc.execCommand('insertLineBreak', false); } catch (_) {}
-              }
-            } else if (init.key === 'Enter' && !init.shiftKey && !init.ctrlKey && !init.metaKey && el.form) {
-              if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-              else if (typeof el.form.submit === 'function') el.form.submit();
-            }
-          }
-          el.dispatchEvent(new KbdEvt('keyup', init));
-          return JSON.stringify({
-            pressed: true,
-            nativeKey: false,
-            key: init.key,
-            code: init.code,
-            modifiers: { ctrl: init.ctrlKey, alt: init.altKey, shift: init.shiftKey, meta: init.metaKey },
-            targetTag: el ? (el.tagName || '') : ''
-          });
-        })()
-    """.trimIndent()
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 30_000L)
+    val targetArgs = buildTargetArgs(parsedRef, parseSnapshotEpochParam(spec, parsedRef), selector, role, name)
+
     return withSessionLock(session, actionLabel = "正在发送按键…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+        val beforeConsoleErr = countConsoleErrors(session)
         val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
         val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
 
@@ -1419,23 +1013,13 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
 
         var res: JSONObject? = null
         if (canAttemptNative) {
-            // Focus requested target + arm one-shot probe to verify Chromium delivered the real KeyEvent.
-            val prepScript = """
-                (() => {
-                  $targetBlock
-                  window.__piNativeKeyHit = false;
-                  const onK = () => { window.__piNativeKeyHit = true; };
-                  window.addEventListener('keydown', onK, { capture: true, once: true });
-                  setTimeout(() => window.removeEventListener('keydown', onK, true), 500);
-                  return JSON.stringify({ ready: true, targetTag: el ? (el.tagName || '') : '' });
-                })()
-            """.trimIndent()
-            val prep = parseJson(evalJsSync(session, prepScript, 3_000L))
-            if (!prep.optBoolean("ready", false) && (ref != null || selector != null)) {
+            val prep = callAgentOp(session, "prepNativeKey", targetArgs, timeoutMs = 3_000L)
+            val hasExplicitTarget = parsedRef != null || selector != null || role != null || name != null
+            if (!prep.optBoolean("ready", false) && hasExplicitTarget) {
                 res = prep
             } else if (dispatchNativeWebViewKeyEvent(session, combo)) {
-                awaitSessionPause(session, 45L)
-                val delivered = evalJsSync(session, "Boolean(window.__piNativeKeyHit)", 1_500L) == "true"
+                awaitSessionPause(session, 40L)
+                val delivered = callAgentOp(session, "checkNativeHit", timeoutMs = 1_500L).optBoolean("hit", false)
                 if (delivered || session.loading || session.navGeneration.get() > beforeNavGen) {
                     res = JSONObject().apply {
                         put("pressed", true)
@@ -1455,7 +1039,20 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
                 }
             }
         }
-        val finalRes = res ?: parseJson(evalJsSync(session, syntheticScript, 5_000L))
+        val finalRes = res ?: callAgentOp(
+            session = session,
+            op = "pressKey",
+            args = JSONObject(targetArgs.toString()).apply {
+                put("key", combo.key)
+                put("code", combo.code)
+                put("keyCode", combo.keyCode)
+                put("ctrlKey", combo.ctrlKey)
+                put("altKey", combo.altKey)
+                put("shiftKey", combo.shiftKey)
+                put("metaKey", combo.metaKey)
+            },
+            timeoutMs = 5_000L,
+        )
         val pressedOk = finalRes.optBoolean("pressed", false)
         if (pressedOk) {
             val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
@@ -1463,20 +1060,28 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
         }
-        waitRafSettle(session)
+        waitSmartSettle(session)
         attachPostActionFeedback(
             session = session,
-            res = finalRes,
+            result = finalRes,
             beforeUrl = beforeUrl,
             beforeTitle = beforeTitle,
-            beforeDialogCount = beforeDialogs,
-            succeeded = pressedOk,
-            beforeChildCount = beforeChildren,
-            beforeDownloadCount = beforeDownloads,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = pressedOk,
+            beforeConsoleErrors = beforeConsoleErr,
+            beforeChildTabs = beforeChildren,
+            beforeDownloads = beforeDownloads,
+            spec = spec,
+            actionName = "press_key",
+            actionDetail = rawKey,
+            actionStartMs = startMs,
         )
     }
 }
 
+/**
+ * Zero-polling event-driven wait (`MutationObserver` in `agent_world.js` + optional `networkIdleMs`).
+ */
 internal fun HeadlessBrowserEngine.waitImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
     val waitForSelector = spec.optString("waitForSelector").trim().ifEmpty { spec.optString("selector").trim() }.takeIf { it.isNotEmpty() }
@@ -1490,11 +1095,12 @@ internal fun HeadlessBrowserEngine.waitImpl(spec: JSONObject): JSONObject {
     val startMs = System.currentTimeMillis()
     val hasDomCondition = waitForSelector != null || waitForSelectorGone != null ||
         waitForText != null || waitForTextGone != null || waitForUrl != null
+
     return withSessionLock(session, actionLabel = "正在等待页面就绪…") {
         if (!hasDomCondition && networkIdleMs <= 0L) {
             val sleepMs = if (waitMs > 0L) waitMs else 1_000L
             awaitSessionPause(session, sleepMs)
-            val meta = readPostActionMeta(session)
+            val meta = readPageMeta(session)
             val url = meta.optString("url").ifEmpty { session.currentUrl }
             val title = meta.optString("title").ifEmpty { session.title }
             if (url.isNotEmpty()) session.currentUrl = url
@@ -1506,97 +1112,60 @@ internal fun HeadlessBrowserEngine.waitImpl(spec: JSONObject): JSONObject {
                 .put("url", url)
                 .put("title", title)
         }
+
         val deadline = startMs + timeoutMs
-        val qSel = waitForSelector?.let { JSONObject.quote(it) } ?: "null"
-        val qSelGone = waitForSelectorGone?.let { JSONObject.quote(it) } ?: "null"
-        val qText = waitForText?.let { JSONObject.quote(it) } ?: "null"
-        val qTextGone = waitForTextGone?.let { JSONObject.quote(it) } ?: "null"
-        val qUrl = waitForUrl?.let { JSONObject.quote(it) } ?: "null"
-        val checkJs = """
-            (() => {
-              const sel = $qSel;
-              const selGone = $qSelGone;
-              const txt = $qText;
-              const txtGone = $qTextGone;
-              const u = $qUrl;
-              const collectRoots = (rootNode, depth, out) => {
-                if (!rootNode || depth > 5 || out.length > 48) return;
-                out.push(rootNode);
-                const nodes = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
-                for (let i = 0; i < nodes.length && out.length <= 48; i++) {
-                  const n = nodes[i];
-                  if (n.shadowRoot) collectRoots(n.shadowRoot, depth + 1, out);
-                  if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
-                    let cd = null;
-                    try { cd = n.contentDocument; } catch (_) {}
-                    if (cd) collectRoots(cd, depth + 1, out);
-                  }
-                }
-              };
-              const roots = [];
-              collectRoots(document, 0, roots);
-              const isVis = (el) => {
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                const w = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-                const cs = w.getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
-              };
-              const rootText = (r) => {
-                if (r.body) return r.body.innerText || r.body.textContent || '';
-                return r.textContent || '';
-              };
-              let ok = true;
-              if (sel !== null) {
-                ok = roots.some(r => { try { return Boolean(r.querySelector && r.querySelector(sel)); } catch (_) { return false; } });
-              }
-              if (ok && selGone !== null) {
-                ok = !roots.some(r => { try { return Boolean(r.querySelector && isVis(r.querySelector(selGone))); } catch (_) { return false; } });
-              }
-              if (ok && txt !== null) {
-                ok = roots.some(r => rootText(r).includes(txt));
-              }
-              if (ok && txtGone !== null) {
-                ok = !roots.some(r => rootText(r).includes(txtGone));
-              }
-              if (ok && u !== null && !location.href.includes(u)) ok = false;
-              return JSON.stringify({ matched: ok, url: location.href, title: document.title || '' });
-            })()
-        """.trimIndent()
         var lastMeta = JSONObject()
-        var matched = false
-        while (System.currentTimeMillis() < deadline && !session.destroyed && !session.renderProcessGone) {
-            val now = System.currentTimeMillis()
-            val netQuiet = networkIdleMs <= 0L || (!session.loading && (now - session.lastNetworkEventMs) >= networkIdleMs)
-            if (hasDomCondition) {
-                val rem = (deadline - now).coerceIn(300L, 2_500L)
-                lastMeta = parseJson(evalJsSync(session, checkJs, rem))
-                if (lastMeta.optBoolean("matched", false) && netQuiet) {
-                    matched = true
+        var matched = true
+
+        if (hasDomCondition) {
+            val waitArgs = JSONObject().apply {
+                if (waitForSelector != null) put("waitForSelector", waitForSelector)
+                if (waitForSelectorGone != null) put("waitForSelectorGone", waitForSelectorGone)
+                if (waitForText != null) put("waitForText", waitForText)
+                if (waitForTextGone != null) put("waitForTextGone", waitForTextGone)
+                if (waitForUrl != null) put("waitForUrl", waitForUrl)
+                put("timeoutMs", timeoutMs)
+            }
+            lastMeta = callAgentOpAsync(session, "wait", waitArgs, timeoutMs = timeoutMs + 350L)
+            matched = lastMeta.optBoolean("matched", false)
+        }
+
+        if (matched && networkIdleMs > 0L) {
+            var netIdleReached = false
+            while (System.currentTimeMillis() < deadline && !session.destroyed && !session.renderProcessGone) {
+                val now = System.currentTimeMillis()
+                if (!session.loading && (now - session.lastNetworkEventMs) >= networkIdleMs) {
+                    netIdleReached = true
                     break
                 }
-            } else if (netQuiet) {
-                lastMeta = readPostActionMeta(session)
-                matched = true
-                break
+                val pause = (deadline - now).coerceIn(0L, 60L)
+                if (pause > 0L && !awaitSessionPause(session, pause)) break
             }
-            val pause = (deadline - System.currentTimeMillis()).coerceIn(0L, 120L)
-            if (pause > 0L && !awaitSessionPause(session, pause)) break
+            matched = netIdleReached
         }
+
         if (matched && waitMs > 0L) {
             awaitSessionPause(session, waitMs.coerceAtMost(5_000L))
         }
-        if (lastMeta.length() == 0) lastMeta = readPostActionMeta(session)
+        if (lastMeta.length() == 0) lastMeta = readPageMeta(session)
         val url = lastMeta.optString("url").ifEmpty { session.currentUrl }
         val title = lastMeta.optString("title").ifEmpty { session.title }
         if (url.isNotEmpty()) session.currentUrl = url
         if (title.isNotEmpty()) session.title = title
         publishUiState()
+        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        recordTimelineEntry(
+            session = session,
+            action = "wait",
+            detail = waitForSelector ?: waitForText ?: waitForUrl ?: "networkIdle",
+            ok = matched,
+            durationMs = elapsed,
+        )
         JSONObject().apply {
             put("sessionId", session.id)
             put("matched", matched)
             if (!matched) put("ok", false)
-            put("elapsedMs", System.currentTimeMillis() - startMs)
+            put("elapsedMs", elapsed)
             put("url", url)
             put("title", title)
         }
@@ -1605,8 +1174,10 @@ internal fun HeadlessBrowserEngine.waitImpl(spec: JSONObject): JSONObject {
 
 internal fun HeadlessBrowserEngine.navigateHistoryImpl(spec: JSONObject, action: String): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
     val timeoutMs = spec.optLong("timeoutMs", 12_000L).coerceIn(1_000L, 30_000L)
-    val waitMs = spec.optLong("waitMs", 250L).coerceIn(0L, 10_000L)
+    val waitMs = spec.optLong("waitMs", 0L).coerceIn(0L, 10_000L)
+    val waitUntil = spec.optString("waitUntil", "interactive").trim().lowercase().ifEmpty { "interactive" }
     val label = when (action) {
         "back" -> "正在返回上一页…"
         "forward" -> "正在前进到下一页…"
@@ -1614,8 +1185,11 @@ internal fun HeadlessBrowserEngine.navigateHistoryImpl(spec: JSONObject, action:
     }
     return withSessionLock(session, actionLabel = label) {
         val gen = session.navGeneration.incrementAndGet()
-        val waiter = NavWaiter(gen, CountDownLatch(1))
-        session.activeNav.getAndSet(waiter)?.latch?.countDown()
+        val waiter = NavWaiter(gen, CountDownLatch(1), waitUntil = waitUntil)
+        session.activeNav.getAndSet(waiter)?.let { prev ->
+            prev.dclLatch.countDown()
+            prev.latch.countDown()
+        }
         val triggered = AtomicBoolean(false)
         val triggerLatch = CountDownLatch(1)
         try {
@@ -1643,18 +1217,34 @@ internal fun HeadlessBrowserEngine.navigateHistoryImpl(spec: JSONObject, action:
             }
             triggerLatch.await(2_000L, TimeUnit.MILLISECONDS)
             if (triggered.get()) {
-                waiter.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                if (waitUntil == "interactive") {
+                    val dclOk = waiter.dclLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                    if (dclOk && !session.destroyed && !session.renderProcessGone) {
+                        if (!waiter.latch.await(250L, TimeUnit.MILLISECONDS)) {
+                            waitSmartSettle(session, maxSettleMs = 400L, quietMs = 100L)
+                        }
+                    }
+                } else {
+                    waiter.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                }
                 if (waitMs > 0L) awaitSessionPause(session, waitMs)
             }
         } finally {
             session.activeNav.compareAndSet(waiter, null)
         }
-        val meta = readPostActionMeta(session)
+        val meta = readPageMeta(session)
         val url = meta.optString("url").ifEmpty { session.currentUrl }
         val title = meta.optString("title").ifEmpty { session.title }
         if (url.isNotEmpty()) session.currentUrl = url
         if (title.isNotEmpty()) session.title = title
         mainHandler.post { syncNavFlagsOnMain(session) }
+        recordTimelineEntry(
+            session = session,
+            action = action,
+            detail = title.ifEmpty { url },
+            ok = triggered.get(),
+            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+        )
         JSONObject().apply {
             put("sessionId", session.id)
             put("action", action)
@@ -1669,149 +1259,49 @@ internal fun HeadlessBrowserEngine.navigateHistoryImpl(spec: JSONObject, action:
 
 internal fun HeadlessBrowserEngine.scrollImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val startMs = System.currentTimeMillis()
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
     val position = spec.optString("position").trim().lowercase()
     val hasDelta = spec.has("deltaX") || spec.has("deltaY")
     val dx = spec.optInt("deltaX", 0)
     val dy = spec.optInt("deltaY", 0)
-    val script = when {
-        (ref != null || selector != null) && (hasDelta || position == "top" || position == "bottom") -> {
-            """
-                (() => {
-                  ${buildTargetResolveJs(ref, selector)}
-                  if (!el) return JSON.stringify({ found: false, reason: __resolveReason, hint: __resolveHint });
-                  let box = el;
-                  while (box && box !== document.body && box !== document.documentElement) {
-                    const cs = getComputedStyle(box);
-                    const canY = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && box.scrollHeight > box.clientHeight + 2;
-                    const canX = (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && box.scrollWidth > box.clientWidth + 2;
-                    if (canY || canX) break;
-                    box = box.parentElement;
-                  }
-                  const target = (box && box !== document.body && box !== document.documentElement) ? box : null;
-                  if (target) {
-                    if (${JSONObject.quote(position)} === 'bottom') target.scrollTop = target.scrollHeight;
-                    else if (${JSONObject.quote(position)} === 'top') target.scrollTop = 0;
-                    else target.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                    return JSON.stringify({
-                      found: true,
-                      container: true,
-                      scrollX: Math.round(target.scrollLeft || 0),
-                      scrollY: Math.round(target.scrollTop || 0),
-                      scrollHeight: Math.round(target.scrollHeight || 0),
-                      pixelsAbove: Math.round(target.scrollTop || 0),
-                      pixelsBelow: Math.max(0, Math.round((target.scrollHeight || 0) - (target.scrollTop || 0) - (target.clientHeight || 0)))
-                    });
-                  }
-                  if (${JSONObject.quote(position)} === 'bottom') window.scrollTo({ left: 0, top: document.documentElement.scrollHeight, behavior: 'instant' });
-                  else if (${JSONObject.quote(position)} === 'top') window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-                  else window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  const sy = Math.round(window.scrollY||0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ found: true, container: false, scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
-                })()
-            """.trimIndent()
-        }
-        ref != null || selector != null -> {
-            """
-                (() => {
-                  ${buildTargetResolveJs(ref, selector)}
-                  if (!el) return JSON.stringify({ found: false, reason: __resolveReason, hint: __resolveHint });
-                  el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                  const h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0);
-                  const sy = Math.round(window.scrollY||0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ found: true, scrollX: Math.round(window.scrollX||0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
-                })()
-            """.trimIndent()
-        }
-        else -> {
-            val x = spec.optInt("x", 0)
-            val y = spec.optInt("y", 0)
-            val mode = when {
-                position == "bottom" -> "bottom"
-                position == "top" -> "top"
-                hasDelta -> "delta"
-                else -> "to"
-            }
-            """
-                (() => {
-                  const isScrollable = (el) => {
-                    if (!el || el === document.body || el === document.documentElement) return false;
-                    const cs = getComputedStyle(el);
-                    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-                    const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 4;
-                    const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 4;
-                    return canY || canX;
-                  };
-                  const findInnerScroller = () => {
-                    const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
-                    for (const pt of [[vw * 0.5, vh * 0.5], [vw * 0.5, vh * 0.35], [vw * 0.65, vh * 0.5]]) {
-                      let n = document.elementFromPoint(pt[0], pt[1]);
-                      while (n && n !== document.body && n !== document.documentElement) {
-                        if (isScrollable(n)) return n;
-                        n = n.parentElement;
-                      }
-                    }
-                    let best = null, bestArea = 0;
-                    const all = document.querySelectorAll('*');
-                    for (let i = 0; i < all.length && i < 1500; i++) {
-                      const el = all[i];
-                      if (!isScrollable(el)) continue;
-                      const r = el.getBoundingClientRect();
-                      const area = r.width * r.height;
-                      if (area > bestArea && r.width >= 160 && r.height >= 160) { best = el; bestArea = area; }
-                    }
-                    return best;
-                  };
-                  const mode = ${JSONObject.quote(mode)};
-                  const docEl = document.scrollingElement || document.documentElement;
-                  const winCanScroll = (docEl.scrollHeight > (window.innerHeight || 800) + 4) || (docEl.scrollWidth > (window.innerWidth || 1280) + 4);
-                  const beforeWinX = window.scrollX || 0, beforeWinY = window.scrollY || 0;
-                  let box = winCanScroll ? null : findInnerScroller();
-                  if (!box) {
-                    if (mode === 'bottom') window.scrollTo({ left: 0, top: docEl.scrollHeight, behavior: 'instant' });
-                    else if (mode === 'top') window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-                    else if (mode === 'delta') window.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                    else window.scrollTo({ left: $x, top: $y, behavior: 'instant' });
-                    if (Math.abs((window.scrollY || 0) - beforeWinY) < 1 && Math.abs((window.scrollX || 0) - beforeWinX) < 1) {
-                      box = findInnerScroller();
-                    }
-                  }
-                  if (box) {
-                    if (mode === 'bottom') box.scrollTop = box.scrollHeight;
-                    else if (mode === 'top') box.scrollTop = 0;
-                    else if (mode === 'delta') box.scrollBy({ left: $dx, top: $dy, behavior: 'instant' });
-                    else box.scrollTo({ left: $x, top: $y, behavior: 'instant' });
-                    return JSON.stringify({
-                      container: true,
-                      scrollX: Math.round(box.scrollLeft || 0),
-                      scrollY: Math.round(box.scrollTop || 0),
-                      scrollHeight: Math.round(box.scrollHeight || 0),
-                      pixelsAbove: Math.round(box.scrollTop || 0),
-                      pixelsBelow: Math.max(0, Math.round((box.scrollHeight || 0) - (box.scrollTop || 0) - (box.clientHeight || 0)))
-                    });
-                  }
-                  const h = Math.max(docEl.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
-                  const sy = Math.round(window.scrollY || 0);
-                  const vh = window.innerHeight || 800;
-                  return JSON.stringify({ container: false, scrollX: Math.round(window.scrollX || 0), scrollY: sy, scrollHeight: h, pixelsAbove: sy, pixelsBelow: Math.max(0, h - sy - vh) });
-                })()
-            """.trimIndent()
-        }
+    val args = buildTargetArgs(parsedRef, parseSnapshotEpochParam(spec, parsedRef), selector, role, name).apply {
+        if (position.isNotEmpty()) put("position", position)
+        put("hasDelta", hasDelta)
+        put("deltaX", dx)
+        put("deltaY", dy)
+        if (spec.has("x")) put("x", spec.optInt("x", 0))
+        if (spec.has("y")) put("y", spec.optInt("y", 0))
     }
     return withSessionLock(session, actionLabel = "正在滚动页面…") {
-        val res = parseJson(evalJsSync(session, script, 5_000L))
-        waitRafSettle(session)
-        session.touch()
-        res.put("sessionId", session.id)
+        val beforeUrl = session.currentUrl
+        val beforeTitle = session.title
+        val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+        val res = callAgentOp(session, "scroll", args, timeoutMs = 5_000L)
+        waitSmartSettle(session, maxSettleMs = 140L, quietMs = 40L)
+        val ok = !res.has("found") || res.optBoolean("found", true)
+        attachPostActionFeedback(
+            session = session,
+            result = res,
+            beforeUrl = beforeUrl,
+            beforeTitle = beforeTitle,
+            beforeDialogs = beforeDialogs,
+            actionSucceeded = ok,
+            spec = spec,
+            actionName = "scroll",
+            actionDetail = position.ifEmpty { if (hasDelta) "dx=$dx,dy=$dy" else (parsedRef?.ref ?: "scroll") },
+            actionStartMs = startMs,
+            defaultIncludeDiff = false,
+        )
     }
 }
 
 internal fun HeadlessBrowserEngine.pdfImpl(context: Context, spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
     val outFile = MediaPathResolver.resolveOutputFile(
         context,
         spec.optString("outputPath").takeIf { it.isNotBlank() },
@@ -1819,15 +1309,9 @@ internal fun HeadlessBrowserEngine.pdfImpl(context: Context, spec: JSONObject): 
     )
     val options = WebViewPdfExporter.parseOptions(spec)
     val meta = withSessionLock(session, actionLabel = "正在导出 PDF…") {
-        val metrics = parseJson(
-            evalJsSync(
-                session,
-                "JSON.stringify({ scrollH: Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0, window.innerHeight||${session.height}), viewH: window.innerHeight||${session.height}, scrollY: window.scrollY||0 })",
-                3_000L,
-            ),
-        )
+        val metrics = readPageMeta(session)
         val scrollH = metrics.optDouble("scrollH", session.height.toDouble())
-        val viewH = metrics.optDouble("viewH", session.height.toDouble()).coerceAtLeast(1.0)
+        val viewH = metrics.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
         val origScrollCssY = metrics.optInt("scrollY", 0)
         val pxPerCss = session.height.toDouble() / viewH
         val docHeightPx = Math.round(scrollH * pxPerCss).toInt().coerceAtLeast(session.height)
@@ -1841,15 +1325,16 @@ internal fun HeadlessBrowserEngine.pdfImpl(context: Context, spec: JSONObject): 
                 viewportHeightPx = session.height,
                 scrollToY = { targetYPx ->
                     val targetCssY = Math.round(targetYPx / pxPerCss).toInt()
-                    evalJsSync(session, "window.scrollTo({left:0,top:$targetCssY,behavior:'instant'})", 3_000L)
+                    callAgentOp(session, "scrollToY", JSONObject().put("y", targetCssY), timeoutMs = 3_000L)
                     waitRafSettle(session)
                 },
             )
         } finally {
-            runCatching { evalJsSync(session, "window.scrollTo({left:0,top:$origScrollCssY,behavior:'instant'})", 2_000L) }
+            runCatching { callAgentOp(session, "scrollToY", JSONObject().put("y", origScrollCssY), timeoutMs = 2_000L) }
         }
     }
     session.touch()
+    recordTimelineEntry(session, "pdf", outFile.name, ok = true, durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
     return JSONObject().apply {
         put("sessionId", session.id)
         put("path", MediaPathResolver.toGuestPath(context, outFile))
@@ -1864,12 +1349,26 @@ internal fun HeadlessBrowserEngine.pdfImpl(context: Context, spec: JSONObject): 
 
 internal fun HeadlessBrowserEngine.extractImpl(spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
+    val mode = spec.optString("extractMode").trim()
+        .ifEmpty { spec.optString("mode").trim() }
+        .ifEmpty { "markdown" }
     val includeHtml = spec.optBoolean("includeHtml", false)
     val maxLinks = spec.optInt("maxLinks", 200).coerceIn(0, 2000)
+    val maxChars = spec.optInt("maxChars", 24_000).coerceIn(500, 120_000)
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
     return withSessionLock(session, actionLabel = "正在提取页面内容…") {
-        val parsed = extractDom(session, includeHtml, maxLinks, selector, deadlineMs = null)
+        val parsed = extractDom(
+            session = session,
+            includeHtml = includeHtml,
+            maxLinks = maxLinks,
+            selector = selector,
+            deadlineMs = null,
+            mode = mode,
+            maxChars = maxChars,
+        )
         session.touch()
+        recordTimelineEntry(session, "extract", mode, ok = true, durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
         parsed.apply {
             put("sessionId", session.id)
             put("console", synchronized(session.consoleLog) { JSONArray(session.consoleLog.toList()) })
@@ -1880,6 +1379,7 @@ internal fun HeadlessBrowserEngine.extractImpl(spec: JSONObject): JSONObject {
 
 internal fun HeadlessBrowserEngine.screenshotImpl(context: Context, spec: JSONObject): JSONObject {
     val session = requireSession(spec.optString("sessionId"))
+    val startMs = System.currentTimeMillis()
     val format = spec.optString("format", "png").trim().lowercase()
     val fullPage = spec.optBoolean("fullPage", false)
     val annotate = spec.optBoolean("annotate", false)
@@ -1907,25 +1407,21 @@ internal fun HeadlessBrowserEngine.screenshotImpl(context: Context, spec: JSONOb
     var truncated = false
     var fullScrollHeightPx = session.height
     var annotatedTree: String? = null
+    var annotatedSnapshotId: String? = null
     var annotatedCount = 0
     var viewportW = session.width
     var viewportH = session.height
     var captureMethod = "software_canvas"
     val bmp = withSessionLock(session, actionLabel = if (annotate) "正在标注并截取网页…" else "正在截取网页…") {
         withFullViewportCaptureScope(session) { useOffscreen ->
-            val vpMeta = parseJson(
-                evalJsSync(
-                    session,
-                    "JSON.stringify({ vw: window.innerWidth || document.documentElement.clientWidth || ${session.width}, vh: window.innerHeight || document.documentElement.clientHeight || ${session.height} })",
-                    2_000L,
-                ),
-            )
+            val vpMeta = readPageMeta(session)
             viewportW = vpMeta.optInt("vw", session.width).coerceAtLeast(1)
             viewportH = vpMeta.optInt("vh", session.height).coerceAtLeast(1)
             if (annotate && !fullPage) {
+                val annMaxEl = spec.optInt("maxElements", 80).coerceIn(10, 200)
                 val snap = runInteractiveSnapshot(
                     session = session,
-                    maxElements = spec.optInt("maxElements", 80).coerceIn(10, 200),
+                    maxElements = annMaxEl,
                     maxChars = 0,
                     scope = "viewport",
                     selector = null,
@@ -1933,7 +1429,14 @@ internal fun HeadlessBrowserEngine.screenshotImpl(context: Context, spec: JSONOb
                     drawSomBadges = true,
                     includeElementsJson = false,
                 )
-                annotatedTree = snap.optString("tree").takeIf { it.isNotBlank() }
+                val tree = snap.optString("tree")
+                if (tree.isNotBlank()) {
+                    annotatedTree = tree
+                    session.lastSnapshotTree = tree
+                    session.lastSnapshotScope = "viewport"
+                    session.lastSnapshotMaxElements = annMaxEl
+                }
+                annotatedSnapshotId = snap.optString("snapshotId").takeIf { it.isNotBlank() }
                 annotatedCount = snap.optInt("elementCount", 0)
                 waitRafSettle(session)
             }
@@ -1974,6 +1477,13 @@ internal fun HeadlessBrowserEngine.screenshotImpl(context: Context, spec: JSONOb
         session.lastViewportHeight = viewportH
     }
     session.touch()
+    recordTimelineEntry(
+        session = session,
+        action = "screenshot",
+        detail = if (annotate) "SoM ($annotatedCount)" else if (fullPage) "fullPage" else "${outWidth}x${outHeight}",
+        ok = true,
+        durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+    )
     return JSONObject().apply {
         put("sessionId", session.id)
         put("hardware", captureMethod == "pixel_copy" || captureMethod == "virtual_display")
@@ -1982,6 +1492,7 @@ internal fun HeadlessBrowserEngine.screenshotImpl(context: Context, spec: JSONOb
         put("fullPage", fullPage)
         if (annotate && !fullPage) {
             put("annotated", true)
+            annotatedSnapshotId?.let { put("snapshotId", it) }
             put("elementCount", annotatedCount)
             annotatedTree?.let { put("tree", it) }
         }
@@ -2014,7 +1525,7 @@ internal fun HeadlessBrowserEngine.networkImpl(spec: JSONObject): JSONObject {
     // Stage 2: Full single-request inspection (headers + requestBody + up to 64 KB responseBody).
     if (requestId.isNotEmpty()) {
         val found = synchronized(session.networkLog) {
-            session.networkLog.lastOrNull { it.optString("id") == requestId }?.let { JSONObject(it.toString()) }
+            session.networkLog.lastOrNull { it.id == requestId }?.toFullJson()
         }
         session.touch()
         if (found == null) {
@@ -2031,42 +1542,21 @@ internal fun HeadlessBrowserEngine.networkImpl(spec: JSONObject): JSONObject {
         }
     }
 
-    // Stage 1: Compact list summary (saves LLM tokens; call network(requestId="req_N") for full body).
+    // Stage 1: Compact list summary (lazy JSON serialization from typed NetworkLogEntry).
     val items = synchronized(session.networkLog) {
         val snapshot = session.networkLog.toList()
         val filtered = if (filter.isEmpty()) {
             snapshot
         } else {
             snapshot.filter {
-                it.optString("url").lowercase().contains(filter) ||
-                    it.optString("method").lowercase().contains(filter)
+                it.url.lowercase().contains(filter) || it.method.lowercase().contains(filter)
             }
         }
-        if (clear) session.networkLog.clear()
-        filtered.takeLast(limit).map { entry ->
-            JSONObject().apply {
-                entry.optString("id").takeIf { it.isNotEmpty() }?.let { put("id", it) }
-                put("url", entry.optString("url"))
-                put("method", entry.optString("method", "GET"))
-                if (entry.has("status")) put("status", entry.optInt("status"))
-                entry.optString("statusText").takeIf { it.isNotEmpty() }?.let { put("statusText", it) }
-                entry.optString("contentType").takeIf { it.isNotEmpty() }?.let { put("contentType", it) }
-                entry.optString("transport").takeIf { it.isNotEmpty() }?.let { put("transport", it) }
-                if (entry.has("durationMs")) put("durationMs", entry.optLong("durationMs"))
-                if (entry.optBoolean("isMainFrame", false)) put("isMainFrame", true)
-                if (entry.optBoolean("blocked", false)) put("blocked", true)
-                if (entry.optBoolean("mocked", false)) put("mocked", true)
-                entry.optString("error").takeIf { it.isNotEmpty() }?.let { put("error", it) }
-                val reqBody = entry.optString("requestBody")
-                if (reqBody.isNotEmpty()) put("requestBodyBytes", reqBody.length)
-                val fullBody = entry.optString("body").ifEmpty { entry.optString("bodyPreview") }
-                if (fullBody.isNotEmpty()) {
-                    put("responseBodyBytes", fullBody.length)
-                    if (includeBodies) put("bodyPreview", fullBody.take(1024))
-                }
-                put("ts", entry.optLong("ts", 0L))
-            }
+        if (clear) {
+            session.networkLog.clear()
+            session.pendingNetByKey.clear()
         }
+        filtered.takeLast(limit).map { it.toSummaryJson(includeBodies = includeBodies) }
     }
     session.touch()
     return JSONObject().apply {
@@ -2079,7 +1569,6 @@ internal fun HeadlessBrowserEngine.networkImpl(spec: JSONObject): JSONObject {
 internal fun HeadlessBrowserEngine.cookiesImpl(spec: JSONObject): JSONObject {
     val url = spec.optString("url").trim()
     val sessionId = spec.optString("sessionId").trim()
-    // Never silently fall back to global CookieManager when caller explicitly targeted a sessionId.
     val session = if (sessionId.isNotEmpty()) requireSession(sessionId) else resolveActiveSessionOrNull()
     val targetUrl = url.ifEmpty { session?.currentUrl ?: "" }
     val cm = session?.cookieManager() ?: CookieManager.getInstance()
@@ -2099,11 +1588,12 @@ internal fun HeadlessBrowserEngine.cookiesImpl(spec: JSONObject): JSONObject {
 
 /**
  * Human-in-the-loop handoff: opens the live headed browser overlay for the user to solve
- * login / CAPTCHA / 2FA / confirmation, waits until the user taps Done or Cancel (or timeout),
- * then returns the updated page URL, title, and DOM summary to the AI.
+ * login / CAPTCHA / 2FA, waits until the user taps Done or Cancel (or timeout),
+ * then returns the updated page URL, title, and distilled summary to the AI.
  */
 internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONObject): JSONObject {
     requireBackgroundThread("requestUser")
+    val startMs = System.currentTimeMillis()
     val rawUrl = spec.optString("url").trim()
     val htmlPath = spec.optString("htmlPath").trim()
     val inlineHtml = if (spec.has("html") && !spec.isNull("html")) spec.optString("html") else ""
@@ -2130,7 +1620,7 @@ internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONO
     }
 
     val reason = spec.optString("reason").trim().ifEmpty {
-        "请在页面中完成操作（如登录、验证码或确认），完成后点击下方按钮继续。"
+        "请在页面中完成操作（如登录、验证码或验证），完成后点击下方按钮继续。"
     }
     val timeoutMs = spec.optLong("timeoutMs", DEFAULT_USER_REQUEST_TIMEOUT_MS)
         .coerceIn(15_000L, MAX_USER_REQUEST_TIMEOUT_MS)
@@ -2162,7 +1652,7 @@ internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONO
     if (autoOverlayMode != BrowserOverlayMode.Hidden && overlayMode == BrowserOverlayMode.Hidden) {
         overlayMode = autoOverlayMode
     }
-    restoreFloatingOnChatReturn = false
+    restoreModeOnChatReturn = null
     userTakeover = true
     lastActiveSessionId = session.id
     publishUiState()
@@ -2183,7 +1673,7 @@ internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONO
         } else {
             BrowserOverlayMode.Hidden
         }
-        restoreFloatingOnChatReturn = false
+        restoreModeOnChatReturn = null
         publishUiState()
     }
 
@@ -2197,15 +1687,30 @@ internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONO
     if (!session.destroyed && !session.renderProcessGone) {
         runCatching {
             val info = withSessionLock(session, actionLabel = "正在读取页面状态…", allowDuringUserTakeover = true) {
-                extractDom(session, includeHtml = false, maxLinks = 30, selector = null, deadlineMs = System.currentTimeMillis() + 8_000L)
+                extractDom(
+                    session = session,
+                    includeHtml = false,
+                    maxLinks = 20,
+                    selector = null,
+                    deadlineMs = System.currentTimeMillis() + 8_000L,
+                    mode = "markdown",
+                    maxChars = 3_000,
+                )
             }
             finalUrl = info.optString("url").ifEmpty { finalUrl }
             finalTitle = info.optString("title").ifEmpty { finalTitle }
-            textSnippet = info.optString("text").take(3_000)
+            textSnippet = info.optString("markdown").ifEmpty { info.optString("text") }.take(3_000)
             if (finalUrl.isNotEmpty()) session.currentUrl = finalUrl
             if (finalTitle.isNotEmpty()) session.title = finalTitle
         }
     }
+    recordTimelineEntry(
+        session = session,
+        action = "request_user",
+        detail = if (completed) "Done" else if (cancelled) "Cancelled" else "Timeout",
+        ok = completed,
+        durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+    )
     publishUiState()
 
     return JSONObject().apply {
@@ -2218,4 +1723,3 @@ internal fun HeadlessBrowserEngine.requestUserImpl(context: Context, spec: JSONO
         if (textSnippet.isNotEmpty()) put("text", textSnippet)
     }
 }
-

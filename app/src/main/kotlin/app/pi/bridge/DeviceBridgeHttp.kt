@@ -151,6 +151,7 @@ class DeviceBridgeHttpServer(
         ).apply { isDaemon = true }
     }
     private val requestCounter = AtomicInteger(0)
+    private val activeKeepAlive = AtomicInteger(0)
     private var acceptThread: Thread? = null
 
     fun start() {
@@ -200,6 +201,7 @@ class DeviceBridgeHttpServer(
                 break
             }
             try {
+                runCatching { client.tcpNoDelay = true }
                 controlPool.execute { dispatchClient(client) }
             } catch (rejected: Exception) {
                 runCatching { client.close() }
@@ -213,144 +215,191 @@ class DeviceBridgeHttpServer(
             path == "/app/audit" ||
             path.startsWith("/app/jobs")
 
-    private fun isLightMediaPath(path: String): Boolean =
+    private fun isFastPath(path: String): Boolean =
         path == "/app/media/list" ||
             path == "/app/media/albums" ||
             path == "/app/media/stats" ||
             path == "/app/media/thumbnail" ||
             path == "/app/media/inspect" ||
-            path == "/app/media/exif"
+            path == "/app/media/exif" ||
+            (
+                path.startsWith("/app/browser/") &&
+                    path != "/app/browser/request_user" &&
+                    path != "/app/browser/download" &&
+                    path != "/app/browser/batch"
+                )
 
     private fun dispatchClient(client: Socket) {
+        val buffered = BufferedInputStream(client.getInputStream())
         val parsed = try {
             client.soTimeout = 20_000
-            readRequest(client.getInputStream())
+            readRequest(buffered)
         } catch (_: Throwable) {
             runCatching { client.close() }
             return
         }
         if (parsed == null || isControlPlanePath(parsed.path)) {
-            handle(client, preParsed = parsed, hasPreParsed = true)
+            handle(client, buffered, preParsed = parsed, hasPreParsed = true, allowKeepAlive = false)
         } else {
-            val targetPool = if (isLightMediaPath(parsed.path)) lightPool else pool
+            val targetPool = if (isFastPath(parsed.path)) lightPool else pool
             try {
-                targetPool.execute { handle(client, preParsed = parsed, hasPreParsed = true) }
+                targetPool.execute {
+                    handle(client, buffered, preParsed = parsed, hasPreParsed = true, allowKeepAlive = true)
+                }
             } catch (_: Exception) {
                 runCatching { client.close() }
             }
         }
     }
 
+    private fun wantsKeepAlive(request: BridgeHttpRequest): Boolean {
+        val conn = request.header("connection")?.lowercase().orEmpty()
+        return !conn.contains("close")
+    }
+
     private fun handle(
         client: Socket,
+        bufferedInput: BufferedInputStream,
         preParsed: BridgeHttpRequest? = null,
         hasPreParsed: Boolean = false,
+        allowKeepAlive: Boolean = false,
     ) {
-        val id = requestCounter.incrementAndGet()
-        val startedAt = System.currentTimeMillis()
-        var request: BridgeHttpRequest? = null
+        var keepAliveSlotAcquired = false
+        var firstIteration = true
+        var servedCount = 0
         try {
-            client.soTimeout = 20_000
-            val parsed = if (hasPreParsed) preParsed else readRequest(client.getInputStream())
-            if (parsed == null) {
-                // A connection that carried no parseable request used to disappear
-                // without a trace: no response, no audit line. That makes "why is the
-                // bridge not answering?" unanswerable from the log, so the drop is
-                // recorded even though there is nobody to answer.
-                audit(
-                    BridgeAuditEvent(
-                        requestId = id,
-                        method = "?",
-                        path = "?",
-                        status = 400,
+            while (running.get() && servedCount < MAX_KEEP_ALIVE_REQUESTS) {
+                val id = requestCounter.incrementAndGet()
+                val startedAt = System.currentTimeMillis()
+                var request: BridgeHttpRequest? = null
+                try {
+                    val parsed = if (firstIteration && hasPreParsed) {
+                        firstIteration = false
+                        preParsed
+                    } else {
+                        firstIteration = false
+                        client.soTimeout = KEEP_ALIVE_IDLE_TIMEOUT_MS
+                        try {
+                            readRequest(bufferedInput)
+                        } catch (_: SocketTimeoutException) {
+                            // Normal idle keep-alive expiration between requests; close quietly.
+                            return
+                        }
+                    }
+                    if (parsed == null) {
+                        if (servedCount == 0) {
+                            audit(
+                                BridgeAuditEvent(
+                                    requestId = id,
+                                    method = "?",
+                                    path = "?",
+                                    status = 400,
+                                    ok = false,
+                                    note = "请求无法解析（空连接或请求头超过上限）",
+                                    denialCode = DeviceDenial.BAD_REQUEST,
+                                ),
+                            )
+                        }
+                        return
+                    }
+                    request = parsed
+                    servedCount++
+                    client.soTimeout = 20_000
+                    // Write-ahead: the start line lands *before* the handler runs, so a
+                    // request that dies inside a handler (a crash, an OOM kill, a process
+                    // restart mid-gesture) still leaves evidence of what was attempted.
+                    audit(parsed, id, phase = "start", status = 0, ok = true, note = "", durationMs = -1, facts = null)
+                    val response = when {
+                        !authorized(parsed) -> BridgeHttpResponse.denial(
+                            DeviceDenial(
+                                code = DeviceDenial.UNAUTHORIZED,
+                                reason = "设备桥 token 无效或缺失。",
+                                hint = "让维护者确认 token 文件与 App 一致（扩展会自动读取）。",
+                            ),
+                        )
+                        else -> handler(parsed)
+                    }
+                    var keepOpen = allowKeepAlive &&
+                        running.get() &&
+                        servedCount < MAX_KEEP_ALIVE_REQUESTS &&
+                        response.status in 200..299 &&
+                        wantsKeepAlive(parsed)
+                    if (keepOpen && !keepAliveSlotAcquired) {
+                        if (activeKeepAlive.incrementAndGet() <= MAX_CONCURRENT_KEEP_ALIVE) {
+                            keepAliveSlotAcquired = true
+                        } else {
+                            activeKeepAlive.decrementAndGet()
+                            keepOpen = false
+                        }
+                    }
+                    write(client.getOutputStream(), response, keepAlive = keepOpen)
+                    val facts = factsOf(response, parsed.path)
+                    audit(
+                        parsed,
+                        id,
+                        phase = "result",
+                        status = response.status,
+                        ok = response.status in 200..299,
+                        note = facts.note,
+                        durationMs = System.currentTimeMillis() - startedAt,
+                        facts = facts,
+                    )
+                    if (!keepOpen) return
+                } catch (timeout: SocketTimeoutException) {
+                    audit(
+                        request,
+                        id,
+                        phase = "result",
+                        status = 408,
                         ok = false,
-                        note = "请求无法解析（空连接或请求头超过上限）",
-                        denialCode = DeviceDenial.BAD_REQUEST,
-                    ),
-                )
-                return
+                        note = "请求超时",
+                        durationMs = System.currentTimeMillis() - startedAt,
+                        facts = null,
+                    )
+                    return
+                } catch (denial: DeviceActionException) {
+                    val response = BridgeHttpResponse.denial(denial.denial)
+                    runCatching { write(client.getOutputStream(), response, keepAlive = false) }
+                    val facts = factsOf(response, request?.path)
+                    audit(
+                        request,
+                        id,
+                        phase = "result",
+                        status = response.status,
+                        ok = false,
+                        note = facts.note,
+                        durationMs = System.currentTimeMillis() - startedAt,
+                        facts = facts,
+                    )
+                    return
+                } catch (error: Exception) {
+                    runCatching {
+                        write(
+                            client.getOutputStream(),
+                            BridgeHttpResponse.denial(
+                                DeviceDenial(
+                                    code = DeviceDenial.ERROR,
+                                    reason = "设备桥内部错误：${error.message}",
+                                ),
+                            ),
+                            keepAlive = false,
+                        )
+                    }
+                    audit(
+                        request,
+                        id,
+                        phase = "result",
+                        status = 500,
+                        ok = false,
+                        note = "${error::class.java.simpleName}: ${error.message}",
+                        durationMs = System.currentTimeMillis() - startedAt,
+                        facts = null,
+                    )
+                    return
+                }
             }
-            request = parsed
-            // Write-ahead: the start line lands *before* the handler runs, so a
-            // request that dies inside a handler (a crash, an OOM kill, a process
-            // restart mid-gesture) still leaves evidence of what was attempted.
-            // Without this, the last thing an agent did before killing the bridge
-            // was the one thing the audit could not show.
-            audit(parsed, id, phase = "start", status = 0, ok = true, note = "", durationMs = -1, facts = null)
-            val response = when {
-                !authorized(parsed) -> BridgeHttpResponse.denial(
-                    DeviceDenial(
-                        code = DeviceDenial.UNAUTHORIZED,
-                        reason = "设备桥 token 无效或缺失。",
-                        hint = "让维护者确认 token 文件与 App 一致（扩展会自动读取）。",
-                    ),
-                )
-                else -> handler(parsed)
-            }
-            write(client.getOutputStream(), response)
-            val facts = factsOf(response)
-            audit(
-                parsed,
-                id,
-                phase = "result",
-                status = response.status,
-                ok = response.status in 200..299,
-                note = facts.note,
-                durationMs = System.currentTimeMillis() - startedAt,
-                facts = facts,
-            )
-        } catch (timeout: SocketTimeoutException) {
-            audit(
-                request,
-                id,
-                phase = "result",
-                status = 408,
-                ok = false,
-                note = "请求超时",
-                durationMs = System.currentTimeMillis() - startedAt,
-                facts = null,
-            )
-        } catch (denial: DeviceActionException) {
-            // `readRequest` refuses an oversized body by throwing a BAD_REQUEST denial
-            // (`:277-284`). Falling into the generic branch below turned that 400 into
-            // a 500 "internal error" — the caller was told the bridge was broken when
-            // it had actually rejected the request on purpose.
-            val response = BridgeHttpResponse.denial(denial.denial)
-            runCatching { write(client.getOutputStream(), response) }
-            val facts = factsOf(response)
-            audit(
-                request,
-                id,
-                phase = "result",
-                status = response.status,
-                ok = false,
-                note = facts.note,
-                durationMs = System.currentTimeMillis() - startedAt,
-                facts = facts,
-            )
-        } catch (error: Exception) {
-            runCatching {
-                write(
-                    client.getOutputStream(),
-                    BridgeHttpResponse.denial(
-                        DeviceDenial(
-                            code = DeviceDenial.ERROR,
-                            reason = "设备桥内部错误：${error.message}",
-                        ),
-                    ),
-                )
-            }
-            audit(
-                request,
-                id,
-                phase = "result",
-                status = 500,
-                ok = false,
-                note = "${error::class.java.simpleName}: ${error.message}",
-                durationMs = System.currentTimeMillis() - startedAt,
-                facts = null,
-            )
         } finally {
+            if (keepAliveSlotAcquired) activeKeepAlive.decrementAndGet()
             runCatching { client.close() }
         }
     }
@@ -397,17 +446,11 @@ class DeviceBridgeHttpServer(
      * code). Read out of the response body rather than threaded through every
      * handler, because the body is already the contract the model sees.
      */
-    private fun factsOf(response: BridgeHttpResponse): ResponseFacts {
+    private fun factsOf(response: BridgeHttpResponse, path: String? = null): ResponseFacts {
         if (response.status in 200..299) {
-            // Avoid re-parsing multi-MB base64 screenshot / file payloads just to extract audit tags.
-            if (response.body.length > MAX_AUDIT_PARSE_BYTES) {
-                return ResponseFacts(
-                    note = "",
-                    denialCode = null,
-                    targetPackage = null,
-                    backend = null,
-                    exitCode = null,
-                )
+            // Browser responses never carry Shizuku package/exitCode tags; skip full JSON re-parse on hot path.
+            if (response.body.length > MAX_AUDIT_PARSE_BYTES || path?.startsWith("/app/browser/") == true) {
+                return EMPTY_OK_FACTS
             }
             val root = runCatching { JSONObject(response.body) }.getOrNull()
             val data = root?.optJSONObject("data") ?: root
@@ -554,18 +597,30 @@ class DeviceBridgeHttpServer(
         URLDecoder.decode(value, "UTF-8")
     }.getOrDefault(value)
 
-    private fun write(output: OutputStream, response: BridgeHttpResponse) {
+    private fun write(output: OutputStream, response: BridgeHttpResponse, keepAlive: Boolean = false) {
         val payload = response.body.toByteArray(Charsets.UTF_8)
-        val head = buildString {
+        val head = buildString(160) {
             append("HTTP/1.1 ").append(response.status).append(' ').append(statusText(response.status)).append("\r\n")
             append("Content-Type: ").append(response.contentType).append("\r\n")
             append("Content-Length: ").append(payload.size).append("\r\n")
             append("Cache-Control: no-store\r\n")
-            append("Connection: close\r\n")
+            if (keepAlive) {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=4, max=").append(MAX_KEEP_ALIVE_REQUESTS).append("\r\n")
+            } else {
+                append("Connection: close\r\n")
+            }
             append("\r\n")
+        }.toByteArray(Charsets.ISO_8859_1)
+        if (payload.size <= 64 * 1024) {
+            val combined = ByteArray(head.size + payload.size)
+            System.arraycopy(head, 0, combined, 0, head.size)
+            System.arraycopy(payload, 0, combined, head.size, payload.size)
+            output.write(combined)
+        } else {
+            output.write(head)
+            output.write(payload)
         }
-        output.write(head.toByteArray(Charsets.ISO_8859_1))
-        output.write(payload)
         output.flush()
     }
 
@@ -587,6 +642,16 @@ class DeviceBridgeHttpServer(
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 8 * 1024 * 1024
         private const val MAX_AUDIT_PARSE_BYTES = 64 * 1024
+        private const val KEEP_ALIVE_IDLE_TIMEOUT_MS = 4_000
+        private const val MAX_KEEP_ALIVE_REQUESTS = 64
+        private const val MAX_CONCURRENT_KEEP_ALIVE = 2
+        private val EMPTY_OK_FACTS = ResponseFacts(
+            note = "",
+            denialCode = null,
+            targetPackage = null,
+            backend = null,
+            exitCode = null,
+        )
     }
 }
 

@@ -340,6 +340,54 @@ internal fun parseDataUriPayload(dataUri: String, maxBytes: Int = MAX_INLINE_DAT
     return ParsedDataUri(mime, bytes)
 }
 
+internal data class ParsedBinaryChunk(
+    val transferId: String,
+    val seq: Int,
+    val payloadOffset: Int,
+    val payloadLength: Int,
+)
+
+/**
+ * Parses a `"PIBC"` binary `ArrayBuffer` WebMessage chunk emitted by `agent_world.js` or
+ * `page_runtime.js` with zero payload copy:
+ *   [0..3] = "PIBC" (0x50 0x49 0x42 0x43)
+ *   [4..7] = big-endian uint32 seq
+ *   [8]    = secretLen (uint8)
+ *   [9..9+secretLen-1] = UTF-8 secret
+ *   [9+secretLen] = transferIdLen (uint8)
+ *   [10+secretLen..10+secretLen+transferIdLen-1] = UTF-8 transferId
+ *   [headerLen..] = raw binary chunk bytes
+ */
+internal fun parseBinaryBlobChunkFrame(
+    bytes: ByteArray,
+    expectedSecret: String,
+): ParsedBinaryChunk? {
+    if (bytes.size < 10) return null
+    if (bytes[0].toInt() != 0x50 || bytes[1].toInt() != 0x49 ||
+        bytes[2].toInt() != 0x42 || bytes[3].toInt() != 0x43
+    ) {
+        return null
+    }
+    val seq = ((bytes[4].toInt() and 0xFF) shl 24) or
+        ((bytes[5].toInt() and 0xFF) shl 16) or
+        ((bytes[6].toInt() and 0xFF) shl 8) or
+        (bytes[7].toInt() and 0xFF)
+    val secLen = bytes[8].toInt() and 0xFF
+    if (bytes.size < 10 + secLen) return null
+    val secret = String(bytes, 9, secLen, Charsets.UTF_8)
+    if (secret != expectedSecret) return null
+    val tidLen = bytes[9 + secLen].toInt() and 0xFF
+    val payloadOffset = 10 + secLen + tidLen
+    if (tidLen <= 0 || bytes.size < payloadOffset) return null
+    val transferId = String(bytes, 10 + secLen, tidLen, Charsets.UTF_8)
+    return ParsedBinaryChunk(
+        transferId = transferId,
+        seq = seq,
+        payloadOffset = payloadOffset,
+        payloadLength = bytes.size - payloadOffset,
+    )
+}
+
 internal fun resolveUniqueDownloadFile(dir: File, safeName: String): File {
     val initial = File(dir, safeName)
     if (!initial.exists()) return initial
@@ -445,15 +493,7 @@ internal fun HeadlessBrowserEngine.cancelDownloadImpl(downloadId: String): Boole
                 }
             }
             if (!session.destroyed && !session.renderProcessGone) {
-                val qId = JSONObject.quote(transferId)
-                mainHandler.post {
-                    runCatching {
-                        session.webView.evaluateJavascript(
-                            "if(typeof window.__piCancelBlobTransfer==='function'){window.__piCancelBlobTransfer($qId);}",
-                            null,
-                        )
-                    }
-                }
+                callAgentOpFireAndForget(session, "cancelBlob", JSONObject().put("transferId", transferId))
             }
         }
     }
@@ -528,20 +568,15 @@ internal fun HeadlessBrowserEngine.onWebViewDownloadTriggered(
 
     if (url.startsWith("blob:", ignoreCase = true)) {
         val suggested = inferDownloadFilename(url, contentDisposition, mimeType, fallbackPrefix = "blob")
-        val qUrl = JSONObject.quote(url)
-        val qName = JSONObject.quote(suggested)
-        val qMime = JSONObject.quote(mimeType.orEmpty())
-        val triggerJs = """
-            (() => {
-              if (typeof window.__piFetchBlobDownload === 'function') {
-                window.__piFetchBlobDownload($qUrl, $qName, $qMime);
-              }
-            })()
-        """.trimIndent()
-        mainHandler.post {
-            if (!session.destroyed && !session.renderProcessGone) {
-                runCatching { session.webView.evaluateJavascript(triggerJs, null) }
-            }
+        if (!session.destroyed && !session.renderProcessGone) {
+            callAgentOpFireAndForget(
+                session,
+                "fetchBlob",
+                JSONObject()
+                    .put("url", url)
+                    .put("filename", suggested)
+                    .put("mimeType", mimeType.orEmpty()),
+            )
         }
         return
     }
@@ -734,16 +769,8 @@ internal fun HeadlessBrowserEngine.onBlobStreamStart(
             record.error = t.message ?: t::class.java.simpleName
             record.doneLatch.countDown()
             updateDownloadNotice(record)
-            val qId = JSONObject.quote(transferId)
-            mainHandler.post {
-                if (!session.destroyed && !session.renderProcessGone) {
-                    runCatching {
-                        session.webView.evaluateJavascript(
-                            "if(typeof window.__piCancelBlobTransfer==='function'){window.__piCancelBlobTransfer($qId);}",
-                            null,
-                        )
-                    }
-                }
+            if (!session.destroyed && !session.renderProcessGone) {
+                callAgentOpFireAndForget(session, "cancelBlob", JSONObject().put("transferId", transferId))
             }
         }
     }
@@ -768,30 +795,78 @@ internal fun HeadlessBrowserEngine.onBlobStreamChunk(
         }
         try {
             val bytes = Base64.getDecoder().decode(base64)
-            val nextBytes = record.bytes + bytes.size.toLong()
-            if (nextBytes > stream.maxBytes) {
-                throw IOException("下载体积超过可用空间安全上限（${stream.maxBytes / (1024 * 1024)} MB）。")
-            }
-            stream.out.write(bytes)
-            record.bytes = nextBytes
-            val now = System.currentTimeMillis()
-            val elapsedMs = (now - stream.startedAtMs).coerceAtLeast(1L)
-            record.speedBytesPerSec = (nextBytes * 1000L) / elapsedMs
-            if (now - stream.lastUiPublishMs >= PROGRESS_UI_THROTTLE_MS) {
-                stream.lastUiPublishMs = now
-                updateDownloadNotice(record)
-            }
+            writeChunkToBlobStream(session, stream, bytes, 0, bytes.size)
         } catch (t: Throwable) {
-            session.activeBlobStreams.remove(transferId)
+            failBlobStream(session, stream, t)
+        }
+    }
+}
+
+/**
+ * Zero-Base64 binary `ArrayBuffer` chunk handler for WebView `WEB_MESSAGE_ARRAY_BUFFER` streams.
+ * Parses the `"PIBC"` header and streams raw bytes directly to `.part` on [blobStreamIoExecutor].
+ */
+internal fun HeadlessBrowserEngine.onBlobBinaryChunk(
+    session: BrowserSession,
+    frame: ByteArray,
+) {
+    val parsed = parseBinaryBlobChunkFrame(frame, session.msgBridge.secret) ?: return
+    if (parsed.payloadLength <= 0) return
+
+    blobStreamIoExecutor.execute {
+        val stream = session.activeBlobStreams[parsed.transferId] ?: return@execute
+        val record = stream.record
+        if (record.cancelled.get()) {
+            session.activeBlobStreams.remove(parsed.transferId)
             runCatching { stream.out.close() }
             runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
-            if (!record.cancelled.get()) {
-                record.status = "failed"
-                record.error = t.message ?: t::class.java.simpleName
-                record.doneLatch.countDown()
-                updateDownloadNotice(record)
-            }
+            return@execute
         }
+        try {
+            writeChunkToBlobStream(session, stream, frame, parsed.payloadOffset, parsed.payloadLength)
+        } catch (t: Throwable) {
+            failBlobStream(session, stream, t)
+        }
+    }
+}
+
+private fun HeadlessBrowserEngine.writeChunkToBlobStream(
+    session: BrowserSession,
+    stream: ActiveBlobStream,
+    buf: ByteArray,
+    offset: Int,
+    length: Int,
+) {
+    val record = stream.record
+    val nextBytes = record.bytes + length.toLong()
+    if (nextBytes > stream.maxBytes) {
+        throw IOException("下载体积超过可用空间安全上限（${stream.maxBytes / (1024 * 1024)} MB）。")
+    }
+    stream.out.write(buf, offset, length)
+    record.bytes = nextBytes
+    val now = System.currentTimeMillis()
+    val elapsedMs = (now - stream.startedAtMs).coerceAtLeast(1L)
+    record.speedBytesPerSec = (nextBytes * 1000L) / elapsedMs
+    if (now - stream.lastUiPublishMs >= PROGRESS_UI_THROTTLE_MS) {
+        stream.lastUiPublishMs = now
+        updateDownloadNotice(record)
+    }
+}
+
+private fun HeadlessBrowserEngine.failBlobStream(
+    session: BrowserSession,
+    stream: ActiveBlobStream,
+    t: Throwable,
+) {
+    session.activeBlobStreams.remove(stream.transferId)
+    runCatching { stream.out.close() }
+    runCatching { if (stream.partFile.exists()) stream.partFile.delete() }
+    val record = stream.record
+    if (!record.cancelled.get()) {
+        record.status = "failed"
+        record.error = t.message ?: t::class.java.simpleName
+        record.doneLatch.countDown()
+        updateDownloadNotice(record)
     }
 }
 
@@ -1058,22 +1133,15 @@ private fun HeadlessBrowserEngine.triggerInPageFetchFallback(
     if (session.destroyed || session.renderProcessGone || !session.supportsWebMessageListener) return false
     val transferId = "ft_${UUID.randomUUID().toString().replace("-", "").take(8)}"
     record.activeTransferId = transferId
-    val qUrl = JSONObject.quote(url)
-    val qName = JSONObject.quote(record.filename)
-    val qId = JSONObject.quote(transferId)
-    val qRecId = JSONObject.quote(record.id)
-    val js = """
-        (() => {
-          if (typeof window.__piStreamFetchDownload === 'function') {
-            window.__piStreamFetchDownload($qUrl, $qName, $qId, $qRecId);
-          }
-        })()
-    """.trimIndent()
-    mainHandler.post {
-        if (!session.destroyed && !session.renderProcessGone) {
-            runCatching { session.webView.evaluateJavascript(js, null) }
-        }
-    }
+    callAgentOpFireAndForget(
+        session,
+        "streamFetch",
+        JSONObject()
+            .put("url", url)
+            .put("filename", record.filename)
+            .put("transferId", transferId)
+            .put("recordId", record.id),
+    )
     return true
 }
 
@@ -1290,16 +1358,18 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
     requireBackgroundThread("download")
     val session = requireSession(spec.optString("sessionId"))
     val rawUrl = spec.optString("url").trim()
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
     val outputPath = spec.optString("outputPath").trim().takeIf { it.isNotEmpty() }
     val saveToPublic = spec.optBoolean("saveToPublicDownload", false)
     val timeoutMs = spec.optLong("timeoutMs", 45_000L).coerceIn(2_000L, 300_000L)
     val requestCwd = MediaPathResolver.currentRequestCwd() ?: session.requestCwd
 
-    if (rawUrl.isEmpty() && ref == null && selector == null) {
+    if (rawUrl.isEmpty() && parsedRef == null && selector == null && role == null && name == null) {
         throw DeviceActionException(
-            DeviceDenial(DeviceDenial.BAD_REQUEST, "download 需要提供 url、ref 或 selector 参数。"),
+            DeviceDenial(DeviceDenial.BAD_REQUEST, "download 需要提供 url、ref、selector 或 role/name 参数。"),
         )
     }
 
@@ -1325,17 +1395,15 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
                     requestCwd = requestCwd,
                 ),
             )
-            val qUrl = JSONObject.quote(rawUrl)
-            val qName = JSONObject.quote(suggestedName)
-            mainHandler.post {
-                if (!session.destroyed && !session.renderProcessGone) {
-                    runCatching {
-                        session.webView.evaluateJavascript(
-                            "if(typeof window.__piFetchBlobDownload==='function'){window.__piFetchBlobDownload($qUrl,$qName,'');}",
-                            null,
-                        )
-                    }
-                }
+            if (!session.destroyed && !session.renderProcessGone) {
+                callAgentOpFireAndForget(
+                    session,
+                    "fetchBlob",
+                    JSONObject()
+                        .put("url", rawUrl)
+                        .put("filename", suggestedName)
+                        .put("mimeType", ""),
+                )
             }
             val startDeadline = System.currentTimeMillis() + timeoutMs
             val triggered = triggerLatch.await(timeoutMs.coerceAtMost(20_000L), TimeUnit.MILLISECONDS)
@@ -1353,6 +1421,7 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             }
             val remaining = (startDeadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
             val completed = blobRec.doneLatch.await(remaining, TimeUnit.MILLISECONDS)
+            recordTimelineEntry(session, "download", blobRec.filename, ok = blobRec.status == "completed", durationMs = (System.currentTimeMillis() - blobRec.createdAtMs).coerceAtLeast(0L))
             return blobRec.toJson().apply {
                 put("downloaded", blobRec.status == "completed")
                 if (!completed) put("timedOut", true)
@@ -1396,6 +1465,7 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
             )
         }
         val completed = record.doneLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        recordTimelineEntry(session, "download", record.filename, ok = record.status == "completed", durationMs = (System.currentTimeMillis() - record.createdAtMs).coerceAtLeast(0L))
         val out = record.toJson()
         out.put("downloaded", record.status == "completed")
         if (!completed) {
@@ -1405,7 +1475,7 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
         return out
     }
 
-    // Mode B: Click ref/selector and wait for DownloadListener / <a download> / blob stream to fire.
+    // Mode B: Click ref/selector/role/name and wait for DownloadListener / <a download> / blob stream to fire.
     val triggerLatch = CountDownLatch(1)
     val prevRec = session.latestTriggeredDownload.get()
     val deadlineMs = System.currentTimeMillis() + timeoutMs
@@ -1420,9 +1490,13 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
     val clickRes = try {
         val clickSpec = JSONObject().apply {
             put("sessionId", session.id)
-            if (ref != null) put("ref", ref)
+            if (parsedRef != null) put("ref", spec.optString("ref"))
             if (selector != null) put("selector", selector)
-            put("waitMs", 300L)
+            if (role != null) put("role", role)
+            if (name != null) put("name", name)
+            spec.optString("snapshotId").trim().takeIf { it.isNotEmpty() }?.let { put("snapshotId", it) }
+            put("waitMs", 250L)
+            put("_suppressAutoDiff", true)
         }
         clickImpl(clickSpec)
     } catch (t: Throwable) {
@@ -1451,6 +1525,7 @@ internal fun HeadlessBrowserEngine.downloadImpl(context: Context, spec: JSONObje
     }
     val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
     val finished = dlRec.doneLatch.await(remainingMs, TimeUnit.MILLISECONDS)
+    recordTimelineEntry(session, "download", dlRec.filename, ok = dlRec.status == "completed", durationMs = (System.currentTimeMillis() - dlRec.createdAtMs).coerceAtLeast(0L))
     return dlRec.toJson().apply {
         put("downloaded", dlRec.status == "completed")
         if (!finished) put("timedOut", true)
@@ -1528,15 +1603,18 @@ internal fun HeadlessBrowserEngine.downloadsImpl(context: Context, spec: JSONObj
 
 /**
  * Uploads one or more local files (`files: string[]` or `file: string`) into an `<input type="file">`
- * or custom upload trigger button (`ref` / `selector`) via WebView's native `onShowFileChooser` hook.
+ * or custom upload trigger button (`ref` / `selector` / `role`+`name`) via WebView's native `onShowFileChooser` hook.
  */
 internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject): JSONObject {
     requireBackgroundThread("upload")
     val session = requireSession(spec.optString("sessionId"))
-    val ref = normalizeBrowserRef(spec.optString("ref"))
+    val parsedRef = parseBrowserRef(spec.optString("ref"))
     val selector = spec.optString("selector").trim().takeIf { it.isNotEmpty() }
-    if (ref == null && selector == null) {
-        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "upload 需要提供 ref 或 selector 参数。"))
+    val role = spec.optString("role").trim().takeIf { it.isNotEmpty() }
+    val name = spec.optString("name").trim().takeIf { it.isNotEmpty() }
+    val explicitEpoch = parseSnapshotEpochParam(spec, parsedRef)
+    if (parsedRef == null && selector == null && role == null && name == null) {
+        throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "upload 需要提供 ref、selector 或 role/name 参数。"))
     }
     val rawFiles = ArrayList<String>()
     spec.optJSONArray("files")?.let { arr ->
@@ -1566,7 +1644,7 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
         )
     }
 
-    val waitMs = spec.optLong("waitMs", 350L).coerceIn(0L, 15_000L)
+    val waitMs = spec.optLong("waitMs", 200L).coerceIn(0L, 15_000L)
     val consumedLatch = CountDownLatch(1)
     session.pendingUploadUris.set(resolvedUris.toTypedArray())
     session.pendingUploadConsumedLatch.set(consumedLatch)
@@ -1576,62 +1654,20 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
             val beforeUrl = session.currentUrl
             val beforeTitle = session.title
             val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
+            val beforeConsoleErr = countConsoleErrors(session)
+            val beforeTabs = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
+            val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
+
             fun prepareUploadTarget(forcePinInnerInput: Boolean): JSONObject {
-                val js = """
-                    (() => {
-                      if (window.__piUploadRestore) { try { window.__piUploadRestore(); } catch(_){} }
-                      ${buildTargetResolveJs(ref, selector)}
-                      if (!el) return JSON.stringify({ triggered: false, reason: __resolveReason, hint: __resolveHint });
-                      const elDoc = el.ownerDocument || document;
-                      const elWin = elDoc.defaultView || window;
-                      const isFileInput = (n) => n && n.tagName === 'INPUT' && (n.type || '').toLowerCase() === 'file';
-                      const innerFile = isFileInput(el) ? el : (el.querySelector ? el.querySelector('input[type="file"]') : null);
-                      const target = (${if (forcePinInnerInput) "true" else "false"} && innerFile) ? innerFile : el;
-                      if (typeof target.scrollIntoView === 'function') {
-                        target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                      }
-                      const r = target.getBoundingClientRect();
-                      const cs = elWin.getComputedStyle(target);
-                      const hidden = !r || r.width < 2 || r.height < 2 || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01;
-                      let hitX = __ox + (r ? r.left + r.width * 0.5 : 0);
-                      let hitY = __oy + (r ? r.top + r.height * 0.5 : 0);
-                      const pinTarget = (hidden || ${if (forcePinInnerInput) "true" else "false"}) ? (innerFile || target) : null;
-                      if (pinTarget && isFileInput(pinTarget)) {
-                        const prevCss = pinTarget.style.cssText;
-                        const hiddenAncs = [];
-                        for (let a = pinTarget.parentElement; a && a !== elDoc.documentElement; a = a.parentElement) {
-                          if (elWin.getComputedStyle(a).display === 'none') {
-                            hiddenAncs.push([a, a.style.display]);
-                            a.style.setProperty('display', 'block', 'important');
-                          }
-                        }
-                        pinTarget.style.cssText = prevCss + ';position:fixed!important;left:16px!important;top:16px!important;width:48px!important;height:48px!important;opacity:0.01!important;display:block!important;visibility:visible!important;pointer-events:auto!important;z-index:2147483647!important;';
-                        window.__piUploadRestore = () => {
-                          try { pinTarget.style.cssText = prevCss; } catch(_){}
-                          for (const [a, d] of hiddenAncs) { try { a.style.display = d; } catch(_){} }
-                          window.__piUploadRestore = null;
-                        };
-                        hitX = __ox + 40;
-                        hitY = __oy + 40;
-                      }
-                      const vvp = window.visualViewport;
-                      return JSON.stringify({
-                        triggered: true,
-                        topX: hitX,
-                        topY: hitY,
-                        vw: window.innerWidth || document.documentElement.clientWidth || 1280,
-                        vh: window.innerHeight || document.documentElement.clientHeight || 800,
-                        vpOffsetX: vvp ? (vvp.offsetLeft || 0) : 0,
-                        vpOffsetY: vvp ? (vvp.offsetTop || 0) : 0,
-                        vpScale: vvp ? (vvp.scale || 1) : 1,
-                        canRetryInnerFile: Boolean(innerFile) && !${if (forcePinInnerInput) "true" else "false"} && !(pinTarget && isFileInput(pinTarget)),
-                        tagName: target.tagName || '',
-                        rebound: __rebound,
-                        frame: __frame || ''
-                      });
-                    })()
-                """.trimIndent()
-                return parseJson(evalJsSync(session, js, 5_000L))
+                val args = JSONObject().apply {
+                    if (parsedRef != null) put("ref", parsedRef.ref)
+                    if (explicitEpoch != null) put("expectedEpoch", explicitEpoch)
+                    if (selector != null) put("selector", selector)
+                    if (role != null) put("role", role)
+                    if (name != null) put("name", name)
+                    put("forcePinInnerInput", forcePinInnerInput)
+                }
+                return callAgentOp(session, "prepUploadTarget", args, 5_000L)
             }
 
             fun tapPrepared(prep: JSONObject) {
@@ -1653,6 +1689,15 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
                 if (!prep.optBoolean("triggered", false)) {
                     return@withSessionLock prep.put("uploaded", false).put("ok", false)
                 }
+                emitAgentVisualEvent(
+                    session = session,
+                    kind = "upload",
+                    label = "${resolvedUris.size} file(s)",
+                    vpX = prep.optDouble("topX", 40.0),
+                    vpY = prep.optDouble("topY", 40.0),
+                    vpW = prep.optDouble("vw", session.width.toDouble()),
+                    vpH = prep.optDouble("vh", session.height.toDouble()),
+                )
                 tapPrepared(prep)
                 consumed = consumedLatch.await(1_800L, TimeUnit.MILLISECONDS)
                 if (!consumed && prep.optBoolean("canRetryInnerFile", false)) {
@@ -1663,11 +1708,11 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
                     }
                 }
             } finally {
-                runCatching { evalJsSync(session, "window.__piUploadRestore&&window.__piUploadRestore();", 1_500L) }
+                runCatching { callAgentOp(session, "restoreUploadTarget", timeoutMs = 1_500L) }
             }
 
             if (waitMs > 0L) awaitSessionPause(session, waitMs)
-            waitRafSettle(session)
+            waitSmartSettle(session)
             val res = JSONObject().apply {
                 put("uploaded", consumed)
                 put("fileCount", resolvedUris.size)
@@ -1677,7 +1722,20 @@ internal fun HeadlessBrowserEngine.uploadImpl(context: Context, spec: JSONObject
                     put("hint", "原生触摸点击后未触发系统文件选择器，请确认 ref/selector 指向的是 <input type=\"file\"> 或实际触发文件选择的上传按钮。")
                 }
             }
-            attachPostActionFeedback(session, res, beforeUrl, beforeTitle, beforeDialogs, consumed)
+            attachPostActionFeedback(
+                session = session,
+                result = res,
+                beforeUrl = beforeUrl,
+                beforeTitle = beforeTitle,
+                beforeDialogs = beforeDialogs,
+                actionSucceeded = consumed,
+                beforeConsoleErrors = beforeConsoleErr,
+                beforeChildTabs = beforeTabs,
+                beforeDownloads = beforeDownloads,
+                spec = spec,
+                actionName = "upload",
+                actionDetail = rawFiles.joinToString(", ") { it.substringAfterLast('/') }.take(60),
+            )
         }
     } finally {
         session.pendingUploadUris.set(null)
