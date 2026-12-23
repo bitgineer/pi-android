@@ -381,7 +381,8 @@ const StudioVideoEffectSpec = Type.Object(
 		sigma: Type.Optional(Type.Number({ description: "blur/blur_bg: Gaussian sigma 0.1..64 (def 8 / 20)" })),
 		numStdDev: Type.Optional(Type.Number({ description: "blur/blur_bg: kernel std devs 0.5..4 (def 2)" })),
 		targetFps: Type.Optional(Type.Number({ description: "fps: FrameDropEffect target fps 0.5..120 (def 24)" })),
-		text: Type.Optional(Type.String({ description: "text: static text overlay content" })),
+		inputFps: Type.Optional(Type.Number({ description: "fps: optional source fps hint for exact integer simple frame-drop" })),
+		text: Type.Optional(Type.String({ description: "text: overlay text (supports {time}, {timecode}, {seconds} via native CanvasOverlay)" })),
 		color: Type.Optional(Type.String({ description: "text: foreground hex color (def #FFFFFF)" })),
 		backgroundColor: Type.Optional(Type.String({ description: "text: optional background pill hex color" })),
 		sizePx: Type.Optional(Type.Number({ description: "text: font size px 10..256 (def 48)" })),
@@ -422,7 +423,7 @@ const StudioAudioEffectSpec = Type.Object(
 		outputChannels: Type.Optional(Type.Number({ description: "channel_mix(matrix): output channel count 1..8 (def 2)" })),
 		matrix: Type.Optional(Type.Array(Type.Number(), { description: "channel_mix(matrix): flat row-major gains (in*out)" })),
 		channels: Type.Optional(Type.Array(Type.Number(), { description: "channel_map: output channel indices (e.g. [0,0])" })),
-		gain: Type.Optional(Type.Number({ description: "gain_curve: base linear gain 0..4.0 (def 1.0)" })),
+		gain: Type.Optional(Type.Number({ description: "gain_curve: base linear gain 0..1.0 (def 1.0; use clip gain for boost >1.0)" })),
 		fades: Type.Optional(Type.Array(StudioAudioFadeSpec, { description: "gain_curve: scheduled fade spans" })),
 	},
 	{ description: "Native Media3 audio processor" },
@@ -440,7 +441,7 @@ const StudioClipSpec = Type.Object(
 		speed: Type.Optional(Type.Number({ description: "Constant speed 0.25..8.0 (def 1.0)" })),
 		speedSegments: Type.Optional(Type.Array(StudioSpeedSegmentSpec, { description: "Variable speed curve segments" })),
 		maintainPitch: Type.Optional(Type.Boolean({ description: "Keep original voice pitch during speed change (def true)" })),
-		flattenSlowMotion: Type.Optional(Type.Boolean({ description: "Flatten 120/240fps phone slow-motion metadata markers" })),
+		flattenSlowMotion: Type.Optional(Type.Boolean({ description: "Flatten 120/240fps slow-motion metadata (single untrimmed clip only)" })),
 		muteAudio: Type.Optional(Type.Boolean({ description: "Strip clip native audio track" })),
 		gain: Type.Optional(Type.Number({ description: "Clip audio linear gain 0..4.0 (def 1.0)" })),
 		fadeInMs: Type.Optional(Type.Number({ description: "Clip audio fade-in ms" })),
@@ -521,12 +522,16 @@ const StudioParams = Type.Object({
 	),
 	iFrameIntervalSec: Type.Optional(Type.Number({ description: "render: keyframe interval seconds 0.5..30" })),
 	maxBFrames: Type.Optional(Type.Number({ description: "render: max B-frames 0..8" })),
+	portraitEncoding: Type.Optional(Type.Boolean({ description: "render: encode portrait video natively without 90-deg rotation metadata" })),
+	retainUltraHdr: Type.Optional(Type.Boolean({ description: "render: preserve HDR from Ultra HDR images on Android 14+ (HDR_MODE_KEEP_HDR)" })),
+	resumeFromPath: Type.Optional(Type.String({ description: "render: prior partial MP4 path for Media3 Transformer.resume() (single-sequence MP4)" })),
 	container: Type.Optional(
 		StringEnum(["mp4", "fmp4", "m4a", "aac", "ogg", "webm", "wav"] as const, { description: "render: container (def mp4)" }),
 	),
 	format: Type.Optional(
-		StringEnum(["png", "jpg", "webp"] as const, { description: "still: image format (def png)" }),
+		StringEnum(["png", "jpg", "webp"] as const, { description: "still: image format (def png; jpg when enableUltraHdr=true)" }),
 	),
+	enableUltraHdr: Type.Optional(Type.Boolean({ description: "still: extract Ultra HDR JPEG with Gainmap on Android 14+" })),
 	layoutAudit: Type.Optional(Type.Boolean({ description: "check: run Blink layout/contrast audit on HTML (def true)" })),
 	sync: Type.Optional(Type.Boolean({ description: "render/preview: wait synchronously instead of background job" })),
 	verifyFrames: Type.Optional(Type.Number({ description: "render/preview: evenly spaced self-check frame count 1..6" })),
@@ -1160,7 +1165,7 @@ export default async function (pi: ExtensionAPI) {
 		outputSchema: StudioOutputSchema,
 		prepareArguments(raw) {
 			if (!raw || typeof raw !== "object") return raw as Static<typeof StudioParams>;
-			const obj = normalizePathFields(raw as Record<string, unknown>, ["htmlPath", "projectDir", "outputPath", "outputDir"]);
+			const obj = normalizePathFields(raw as Record<string, unknown>, ["htmlPath", "projectDir", "outputPath", "outputDir", "resumeFromPath"]);
 			const normalizeEffects = (arr: unknown) =>
 				Array.isArray(arr)
 					? arr.map((e) => (e && typeof e === "object" ? normalizePathFields(e as Record<string, unknown>, ["path"]) : e))

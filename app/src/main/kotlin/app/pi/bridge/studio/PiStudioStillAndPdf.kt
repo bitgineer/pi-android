@@ -41,6 +41,8 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Size as Media3Size
+import android.graphics.Gainmap
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.StaticOverlaySettings
@@ -94,7 +96,7 @@ import kotlin.math.roundToLong
 /**
  * Still-frame compositor, Blink layout auditor, and PDF exporter extracted from [PiStudioEngine].
  */
-@OptIn(UnstableApi::class)
+@OptIn(UnstableApi::class, ExperimentalApi::class)
 internal object StudioStillAndPdfRenderer {
 
     private val UPSTREAM_AUDIT_ASSET_FILES: List<String> = listOf(
@@ -619,13 +621,16 @@ internal object StudioStillAndPdfRenderer {
      * decodes active `<video>` / `<img>` clip(s) at `timeMs` matching Media3 `LAYOUT_SCALE_TO_FIT`,
      * and composites the true-alpha HyperFrames HTML overlay on top.
      */
+    private val GLOBAL_NON_SPATIAL_EFFECT_TYPES = setOf("brightness", "contrast", "hsl", "rgb", "filter", "lut")
+
     internal fun renderDirectStillBitmap(
         context: Context,
         compiled: PiStudioEngine.CompiledStudioJob,
         timeMs: Long,
+        enableUltraHdr: Boolean = false,
     ): Bitmap {
         var out: Bitmap? = null
-        renderDirectStillBatch(context, compiled, listOf(timeMs)) { _, _, bmp -> out = bmp }
+        renderDirectStillBatch(context, compiled, listOf(timeMs), enableUltraHdr = enableUltraHdr) { _, _, bmp -> out = bmp }
         return out ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染未生成图像。", stage = "still"))
     }
 
@@ -633,6 +638,7 @@ internal object StudioStillAndPdfRenderer {
         context: Context,
         compiled: PiStudioEngine.CompiledStudioJob,
         timesMs: List<Long>,
+        enableUltraHdr: Boolean = false,
         onFrame: (index: Int, timeMs: Long, bitmap: Bitmap) -> Unit,
     ) {
         if (timesMs.isEmpty()) return
@@ -650,22 +656,69 @@ internal object StudioStillAndPdfRenderer {
         }
 
         fun compositeFrame(idx: Int, timeMs: Long, overlayBmp: Bitmap?) {
+            val activeClips = if (hasVideo) selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs) else emptyList()
+            // Fast Ultra HDR direct delivery: when enableUltraHdr is active on API 34+ and there's a single
+            // full-frame video clip without HTML overlay, deliver the Gainmap-bearing Bitmap directly
+            // without flattening onto an SDR ARGB_8888 Canvas.
+            if (enableUltraHdr &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                overlayBmp == null &&
+                activeClips.size == 1 &&
+                !activeClips[0].isImage &&
+                StudioMedia3Pipeline.isFullFrameRect(activeClips[0].rect)
+            ) {
+                val clip = activeClips[0]
+                val localMs = (timeMs - clip.timelineStartMs).coerceAtLeast(0L)
+                val srcTimeMs = clip.inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(localMs, clip.speed, clip.speedSegments)
+                val directBmp = decodeClipSourceBitmap(
+                    context = context,
+                    baseDir = compiled.baseDir,
+                    clip = clip,
+                    srcTimeMs = srcTimeMs,
+                    targetW = ir.width,
+                    targetH = ir.height,
+                    clipEffects = clip.videoEffects,
+                    clipActiveAtMs = localMs,
+                    globalEffects = ir.videoEffects,
+                    globalActiveAtMs = timeMs,
+                    enableUltraHdr = true,
+                )
+                if (directBmp != null) {
+                    onFrame(idx, timeMs, directBmp)
+                    return
+                }
+            }
+
             val canvasBmp = Bitmap.createBitmap(ir.width, ir.height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBmp)
             canvas.drawColor(ir.backgroundColorArgb)
             var delivered = false
             try {
-                if (hasVideo) {
-                    val activeClips = selectActiveClipsAtTime(ir.videoClips, timeMs, ir.durationMs)
-                    val applyGlobalInExtractor = activeClips.size == 1 && ir.videoEffects.isNotEmpty()
+                if (activeClips.isNotEmpty()) {
+                    val globalForClip = if (activeClips.size == 1) {
+                        ir.videoEffects
+                    } else {
+                        ir.videoEffects.filter { it.type in GLOBAL_NON_SPATIAL_EFFECT_TYPES }
+                    }
                     for (clip in activeClips) {
                         val localMs = (timeMs - clip.timelineStartMs).coerceAtLeast(0L)
                         val srcTimeMs = clip.inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(localMs, clip.speed, clip.speedSegments)
                         val effRect = clip.rect ?: StudioTimelineIr.NormalizedRect()
                         val targetW = (effRect.w * ir.width).roundToInt().coerceIn(64, ir.width)
                         val targetH = (effRect.h * ir.height).roundToInt().coerceIn(64, ir.height)
-                        val extraEffects = if (applyGlobalInExtractor) clip.videoEffects + ir.videoEffects else clip.videoEffects
-                        decodeClipSourceBitmap(context, compiled.baseDir, clip, srcTimeMs, targetW, targetH, extraEffects)?.let { raw ->
+                        decodeClipSourceBitmap(
+                            context = context,
+                            baseDir = compiled.baseDir,
+                            clip = clip,
+                            srcTimeMs = srcTimeMs,
+                            targetW = targetW,
+                            targetH = targetH,
+                            clipEffects = clip.videoEffects,
+                            clipActiveAtMs = localMs,
+                            globalEffects = globalForClip,
+                            globalActiveAtMs = timeMs,
+                            enableUltraHdr = false,
+                        )?.let { raw ->
                             try {
                                 drawClipBitmapFitToCanvas(canvas, raw, ir.width, ir.height, clip.rect)
                             } finally {
@@ -731,7 +784,11 @@ internal object StudioStillAndPdfRenderer {
         srcTimeMs: Long,
         targetW: Int = 1920,
         targetH: Int = 1920,
-        videoEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
+        clipEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
+        clipActiveAtMs: Long = 0L,
+        globalEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
+        globalActiveAtMs: Long = 0L,
+        enableUltraHdr: Boolean = false,
     ): Bitmap? {
         val uri = StudioSmartPlanner.resolveMediaUri(context, baseDir, clip.src)
         return if (clip.isImage) {
@@ -754,24 +811,107 @@ internal object StudioStillAndPdfRenderer {
             val evenW = roundToEvenDim(targetW)
             val evenH = roundToEvenDim(targetH)
             val tsMs = srcTimeMs.coerceAtLeast(0L)
-            val preEffects = videoEffects.filter { !it.isOverlay() }
-            val overlayEffects = videoEffects.filter { it.isOverlay() }
+            val clipPre = clipEffects.filter { !it.isOverlay() }
+            val clipOverlays = clipEffects.filter { it.isOverlay() }
+            val globalPre = globalEffects.filter { !it.isOverlay() }
+            val globalOverlays = globalEffects.filter { it.isOverlay() }
             val extractorEffects = buildList<Effect> {
-                if (preEffects.isNotEmpty()) addAll(StudioMedia3Effects.buildVideoEffects(context, preEffects, baseDir))
+                if (clipPre.isNotEmpty()) {
+                    addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = clipPre,
+                            baseDir = baseDir,
+                            referenceWidth = evenW,
+                            referenceHeight = evenH,
+                            activeAtMs = clipActiveAtMs,
+                        ),
+                    )
+                }
+                if (globalPre.isNotEmpty()) {
+                    addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = globalPre,
+                            baseDir = baseDir,
+                            referenceWidth = evenW,
+                            referenceHeight = evenH,
+                            activeAtMs = globalActiveAtMs,
+                        ),
+                    )
+                }
                 add(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT))
-                if (overlayEffects.isNotEmpty()) addAll(StudioMedia3Effects.buildVideoEffects(context, overlayEffects, baseDir))
+                if (clipOverlays.isNotEmpty()) {
+                    addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = clipOverlays,
+                            baseDir = baseDir,
+                            referenceWidth = evenW,
+                            referenceHeight = evenH,
+                            activeAtMs = clipActiveAtMs,
+                        ),
+                    )
+                }
+                if (globalOverlays.isNotEmpty()) {
+                    addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = globalOverlays,
+                            baseDir = baseDir,
+                            referenceWidth = evenW,
+                            referenceHeight = evenH,
+                            activeAtMs = globalActiveAtMs,
+                        ),
+                    )
+                }
             }
-            // Primary: official Media3 FrameExtractor (hardware GPU decode + HDR->SDR tone-map + GPU effects & scale)
+            // Primary: official Media3 FrameExtractor serialized via MediaExecutionScheduler.withFrameExtractorLock
+            // so concurrent stills/renders never race on MediaCodec/EGL surfaces.
             val media3Bmp = runCatching {
-                FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
-                    .setSeekParameters(SeekParameters.EXACT)
-                    .setEffects(extractorEffects)
-                    .build()
-                    .use { extractor ->
+                app.pi.bridge.media.MediaExecutionScheduler.withFrameExtractorLock {
+                    val builder = FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
+                        .setSeekParameters(SeekParameters.EXACT)
+                        .setEffects(extractorEffects)
+                    if (enableUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        builder.setEnableUltraHdr(true)
+                    }
+                    builder.build().use { extractor ->
                         val frame = extractor.getFrame(tsMs).get(12L, TimeUnit.SECONDS)
                         val src = frame.bitmap
-                        if (!src.isRecycled) src.copy(Bitmap.Config.ARGB_8888, false) else null
+                        if (!src.isRecycled) {
+                            val copied = src.copy(Bitmap.Config.ARGB_8888, false)
+                            if (copied != null && enableUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                src.gainmap?.let { gm ->
+                                    val gmBmp = gm.gainmapContents.copy(
+                                        gm.gainmapContents.config ?: Bitmap.Config.ARGB_8888,
+                                        false,
+                                    )
+                                    if (gmBmp != null) {
+                                        val cloned = Gainmap(gmBmp).apply {
+                                            val rMin = gm.ratioMin
+                                            val rMax = gm.ratioMax
+                                            val gam = gm.gamma
+                                            val eSdr = gm.epsilonSdr
+                                            val eHdr = gm.epsilonHdr
+                                            setRatioMin(rMin[0], rMin[1], rMin[2])
+                                            setRatioMax(rMax[0], rMax[1], rMax[2])
+                                            setGamma(gam[0], gam[1], gam[2])
+                                            setEpsilonSdr(eSdr[0], eSdr[1], eSdr[2])
+                                            setEpsilonHdr(eHdr[0], eHdr[1], eHdr[2])
+                                            setMinDisplayRatioForHdrTransition(gm.minDisplayRatioForHdrTransition)
+                                            setDisplayRatioForFullHdr(gm.displayRatioForFullHdr)
+                                        }
+                                        copied.gainmap = cloned
+                                    }
+                                }
+                            }
+                            copied
+                        } else {
+                            null
+                        }
                     }
+                }
             }.getOrNull()
             if (media3Bmp != null) return media3Bmp
 
@@ -853,21 +993,23 @@ internal object StudioStillAndPdfRenderer {
         val dstH = roundToEvenDim(((dispH.toDouble() * dstW) / dispW.coerceAtLeast(1).toDouble()).roundToInt().coerceAtLeast(64))
 
         runCatching {
-            FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
-                .setSeekParameters(SeekParameters.EXACT)
-                .setEffects(listOf(Presentation.createForWidthAndHeight(dstW, dstH, Presentation.LAYOUT_SCALE_TO_FIT)))
-                .build()
-                .use { extractor ->
-                    for (ts in timestampsMs) {
-                        runCatching {
-                            val frame = extractor.getFrame(ts.coerceAtLeast(0L)).get(10L, TimeUnit.SECONDS)
-                            val bmp = frame.bitmap
-                            if (!bmp.isRecycled) {
-                                out[ts] = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            app.pi.bridge.media.MediaExecutionScheduler.withFrameExtractorLock {
+                FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
+                    .setSeekParameters(SeekParameters.EXACT)
+                    .setEffects(listOf(Presentation.createForWidthAndHeight(dstW, dstH, Presentation.LAYOUT_SCALE_TO_FIT)))
+                    .build()
+                    .use { extractor ->
+                        for (ts in timestampsMs) {
+                            runCatching {
+                                val frame = extractor.getFrame(ts.coerceAtLeast(0L)).get(10L, TimeUnit.SECONDS)
+                                val bmp = frame.bitmap
+                                if (!bmp.isRecycled) {
+                                    out[ts] = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                                }
                             }
                         }
                     }
-                }
+            }
         }
 
         val missing = timestampsMs.filter { !out.containsKey(it) }

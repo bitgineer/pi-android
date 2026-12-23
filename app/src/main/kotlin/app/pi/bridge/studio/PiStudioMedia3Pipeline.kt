@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
@@ -18,6 +19,7 @@ import androidx.media3.common.SpeedParameters
 import androidx.media3.common.VideoCompositorSettings
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.Clock
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.Size as Media3Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
@@ -61,7 +63,7 @@ import kotlin.math.roundToLong
  * Media3 Transformer composition builder, overlay lane planner, and error/result formatters
  * extracted from [PiStudioEngine].
  */
-@OptIn(UnstableApi::class)
+@OptIn(UnstableApi::class, ExperimentalApi::class)
 internal object StudioMedia3Pipeline {
 
     /**
@@ -209,15 +211,18 @@ internal object StudioMedia3Pipeline {
             "tone_map_mediacodec" -> return Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
             "keep" -> if (!hasSdrOnlyEffects) return Composition.HDR_MODE_KEEP_HDR
         }
+        val retainUltraHdrActive = ir.retainUltraHdr &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ir.videoClips.any { it.isImage }
         val hasHdrVideo = probes.any { p ->
             p != null && p.valid && p.hasVideo &&
                 (p.colorTransfer == C.COLOR_TRANSFER_HLG || p.colorTransfer == C.COLOR_TRANSFER_ST2084)
         }
-        if (!hasHdrVideo) return Composition.HDR_MODE_KEEP_HDR
+        if (!hasHdrVideo && !retainUltraHdrActive) return Composition.HDR_MODE_KEEP_HDR
         val hasSdrOrImage = ir.hasHtmlGraphics ||
             hasSdrOnlyEffects ||
             hasMultiLaneOverlay ||
-            ir.videoClips.any { it.isImage } ||
+            (!retainUltraHdrActive && ir.videoClips.any { it.isImage }) ||
             probes.any { p ->
                 p != null && p.valid && p.hasVideo &&
                     p.colorTransfer != C.COLOR_TRANSFER_HLG && p.colorTransfer != C.COLOR_TRANSFER_ST2084
@@ -242,7 +247,9 @@ internal object StudioMedia3Pipeline {
             val mBuilder = MediaItem.Builder().setUri(uri)
             val hasExplicitTrim = clip.inMs > 0L || clip.outMs != null || clip.hasExplicitDuration
             val effOutMs = if (hasExplicitTrim) {
-                clip.outMs ?: clip.durationMs?.let { clip.inMs + (it * clip.speed).roundToLong().coerceAtLeast(1L) }
+                clip.outMs ?: clip.durationMs?.let {
+                    clip.inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(it, clip.speed, clip.speedSegments).coerceAtLeast(1L)
+                }
             } else {
                 null
             }
@@ -272,7 +279,7 @@ internal object StudioMedia3Pipeline {
             seqBuilder.addItem(
                 EditedMediaItem.Builder(mBuilder.build())
                     .setRemoveVideo(true)
-                    .setFlattenForSlowMotion(clip.flattenSlowMotion)
+                    .setFlattenForSlowMotion(clip.flattenSlowMotion && !hasExplicitTrim && clipPairs.size == 1)
                     .apply {
                         if (speedProvider != null) setSpeed(SpeedParameters(speedProvider, clip.maintainPitch))
                         if (procs.isNotEmpty()) setEffects(Effects(procs, emptyList()))
@@ -311,7 +318,9 @@ internal object StudioMedia3Pipeline {
             val mediaItemBuilder = MediaItem.Builder().setUri(uri)
             val hasExplicitTrim = !clip.isImage && (clip.inMs > 0L || clip.outMs != null || clip.hasExplicitDuration)
             val effOutMs = if (hasExplicitTrim) {
-                clip.outMs ?: clip.durationMs?.let { clip.inMs + (it * clip.speed).roundToLong().coerceAtLeast(1L) }
+                clip.outMs ?: clip.durationMs?.let {
+                    clip.inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(it, clip.speed, clip.speedSegments).coerceAtLeast(1L)
+                }
             } else {
                 null
             }
@@ -343,16 +352,46 @@ internal object StudioMedia3Pipeline {
                 }
             }
 
+            val clipRefW = if (probe != null && probe.valid && probe.width > 0) {
+                if (probe.rotation % 180 != 0) probe.height else probe.width
+            } else {
+                ir.width
+            }
+            val clipRefH = if (probe != null && probe.valid && probe.height > 0) {
+                if (probe.rotation % 180 != 0) probe.width else probe.height
+            } else {
+                ir.height
+            }
+            val clipSourceFps = probe?.frameRate ?: 0f
+
             val combinedVideoEffects = ArrayList<Effect>(perClipVideoEffects.size + clip.videoEffects.size)
             if (!isPassthrough && clip.videoEffects.isNotEmpty()) {
                 val preEffects = clip.videoEffects.filter { !it.isOverlay() }
                 val overlayEffects = clip.videoEffects.filter { it.isOverlay() }
                 if (preEffects.isNotEmpty()) {
-                    combinedVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, preEffects, baseDir))
+                    combinedVideoEffects.addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = preEffects,
+                            baseDir = baseDir,
+                            referenceWidth = clipRefW,
+                            referenceHeight = clipRefH,
+                            sourceFps = clipSourceFps,
+                        ),
+                    )
                 }
                 combinedVideoEffects.addAll(perClipVideoEffects)
                 if (overlayEffects.isNotEmpty()) {
-                    combinedVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, overlayEffects, baseDir))
+                    combinedVideoEffects.addAll(
+                        StudioMedia3Effects.buildVideoEffects(
+                            context = context,
+                            specs = overlayEffects,
+                            baseDir = baseDir,
+                            referenceWidth = ir.width,
+                            referenceHeight = ir.height,
+                            sourceFps = clipSourceFps,
+                        ),
+                    )
                 }
             } else {
                 combinedVideoEffects.addAll(perClipVideoEffects)
@@ -361,10 +400,13 @@ internal object StudioMedia3Pipeline {
             if (clip.isImage) {
                 mediaItemBuilder.setImageDurationMs((clip.durationMs ?: 3000L).coerceAtLeast(100L))
             }
+            val allowFlattenSlowMo = clip.flattenSlowMotion && !hasExplicitTrim && ir.videoClips.size == 1
             val editedBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
                 .setRemoveAudio(!keepAudio)
-                .setFlattenForSlowMotion(clip.flattenSlowMotion)
-            if (clip.isImage) {
+                .setFlattenForSlowMotion(allowFlattenSlowMo)
+            if (clip.isImage || StudioMedia3Effects.hasSpeedUp(clip.speed, clip.speedSegments)) {
+                // Media3 EditedMediaItem.setFrameRate drops excess frames on sped-up video (e.g. 60fps x 8x = 480fps)
+                // so hardware encoders aren't overwhelmed and image clips emit at target fps.
                 editedBuilder.setFrameRate(ir.fps)
             }
             if (!clip.isImage) {
@@ -578,13 +620,20 @@ internal object StudioMedia3Pipeline {
 
         val compBuilder = Composition.Builder(sequences)
         val globalAudioProcs = if (applyAudioEffects && ir.audioEffects.isNotEmpty()) {
-            StudioMedia3Effects.buildAudioProcessors(ir.audioEffects)
+            StudioMedia3Effects.buildAudioProcessors(ir.audioEffects, timeOffsetMs = segmentOffsetMs)
         } else {
             emptyList()
         }
 
         if (!container.isAudioOnly && !isPassthrough) {
-            compBuilder.setHdrMode(resolveCompositionHdrMode(ir, plan.clipProbes, useMultiTrackCompositor))
+            val resolvedHdrMode = resolveCompositionHdrMode(ir, plan.clipProbes, useMultiTrackCompositor)
+            compBuilder.setHdrMode(resolvedHdrMode)
+            if (ir.retainUltraHdr &&
+                resolvedHdrMode == Composition.HDR_MODE_KEEP_HDR &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+            ) {
+                compBuilder.experimentalSetRetainHdrFromUltraHdrImage(true)
+            }
 
             if (useMultiTrackCompositor) {
                 val hiddenOverlay = StaticOverlaySettings.Builder().setAlphaScale(0f).build()
@@ -613,14 +662,33 @@ internal object StudioMedia3Pipeline {
                 )
             }
 
+            val globalSourceFps = plan.clipProbes.firstOrNull { it.valid && it.hasVideo && it.frameRate > 0f }?.frameRate ?: 0f
             val globalVideoEffects = ArrayList<Effect>()
             val globalPreEffects = ir.videoEffects.filter { !it.isOverlay() }
             val globalOverlays = ir.videoEffects.filter { it.isOverlay() }
             if (globalPreEffects.isNotEmpty()) {
-                globalVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, globalPreEffects, baseDir))
+                globalVideoEffects.addAll(
+                    StudioMedia3Effects.buildVideoEffects(
+                        context = context,
+                        specs = globalPreEffects,
+                        baseDir = baseDir,
+                        referenceWidth = ir.width,
+                        referenceHeight = ir.height,
+                        sourceFps = globalSourceFps,
+                        timeOffsetMs = segmentOffsetMs,
+                    ),
+                )
             }
-            val globalChangesSize = globalPreEffects.any { it.type in setOf("crop", "scale_rotate", "blur_bg") }
-            if (!useMultiTrackCompositor || globalChangesSize) {
+            val globalSizingTypes = setOf("crop", "scale_rotate", "blur_bg", "lanczos")
+            val lastSizing = globalPreEffects.lastOrNull { it.type in globalSizingTypes }
+            val endsWithExactCanvasLanczos = lastSizing != null &&
+                lastSizing.type == "lanczos" &&
+                lastSizing.width == ir.width &&
+                lastSizing.height == ir.height &&
+                lastSizing.startMs == null &&
+                lastSizing.endMs == null
+            val globalChangesSize = lastSizing != null
+            if ((!useMultiTrackCompositor || globalChangesSize) && !endsWithExactCanvasLanczos) {
                 globalVideoEffects.add(
                     Presentation.createForWidthAndHeight(
                         ir.width,
@@ -673,7 +741,17 @@ internal object StudioMedia3Pipeline {
             }
 
             if (globalOverlays.isNotEmpty()) {
-                globalVideoEffects.addAll(StudioMedia3Effects.buildVideoEffects(context, globalOverlays, baseDir))
+                globalVideoEffects.addAll(
+                    StudioMedia3Effects.buildVideoEffects(
+                        context = context,
+                        specs = globalOverlays,
+                        baseDir = baseDir,
+                        referenceWidth = ir.width,
+                        referenceHeight = ir.height,
+                        sourceFps = globalSourceFps,
+                        timeOffsetMs = segmentOffsetMs,
+                    ),
+                )
             }
 
             if (frameTap != null) {
@@ -773,6 +851,23 @@ internal object StudioMedia3Pipeline {
         }
     }.getOrDefault(false)
 
+    /**
+     * Checks whether Media3 `Transformer.resume(composition, outputPath, oldFilePath)` is valid
+     * (MP4 output, single sequence, no speed-changing effects, existing non-empty prior file).
+     */
+    internal fun canResumeTransformerExport(
+        ir: StudioTimelineIr.TimelineIr,
+        composition: Composition,
+        container: PiMuxerFactory.OutputContainer,
+        resumeFromFile: File?,
+    ): Boolean {
+        if (resumeFromFile == null || !resumeFromFile.isFile || resumeFromFile.length() <= 0L) return false
+        if (container != PiMuxerFactory.OutputContainer.MP4) return false
+        if (composition.sequences.size != 1) return false
+        if (ir.videoClips.any { abs(it.speed - 1f) > 0.001f || it.speedSegments.isNotEmpty() }) return false
+        return true
+    }
+
     internal fun runTransformerSync(
         context: Context,
         composition: Composition,
@@ -784,12 +879,14 @@ internal object StudioMedia3Pipeline {
         progressMin: Int,
         progressMax: Int,
         bitrateOverrideBps: Int? = null,
+        resumeFromFile: File? = null,
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
         val doneLatch = CountDownLatch(1)
         val errorRef = AtomicReference<Throwable?>(null)
         val transformerRef = AtomicReference<Transformer?>(null)
         val pollerRef = AtomicReference<Runnable?>(null)
+        val stagedResumeRef = AtomicReference<File?>(null)
         val cancelled = AtomicBoolean(job.isCancelled)
 
         job.addCancelHook {
@@ -867,9 +964,17 @@ internal object StudioMedia3Pipeline {
                 val hasAudio = hasOutputAudio(ir, plan)
                 val needAudioEncoderSettings = !plan.passthrough.canTransmuxAudio || forceAudioReencode
                 if (!isPassthrough || needAudioEncoderSettings) {
+                    val useCodecDbLiteBitrate = !isPassthrough &&
+                        !container.isAudioOnly &&
+                        bitrateOverrideBps == null &&
+                        ir.bitrate <= 0 &&
+                        ir.targetSizeMb == null &&
+                        ir.quality.equals("balanced", ignoreCase = true)
                     val encBuilder = DefaultEncoderFactory.Builder(context)
                         .setEnableFallback(true)
+                        .setEnableFormatFallback(true)
                         .setEnableCodecDbLite(true)
+                        .setEnableCodecDbLiteBitrate(useCodecDbLiteBitrate)
                     val aBps = StudioSmartPlanner.resolveEffectiveAudioBitrate(
                         explicitAudioBitrate = ir.audioBitrate,
                         targetSizeMb = ir.targetSizeMb,
@@ -877,21 +982,23 @@ internal object StudioMedia3Pipeline {
                         hasAudio = hasAudio,
                     )
                     if (!isPassthrough && !container.isAudioOnly) {
-                        val targetBps = bitrateOverrideBps ?: StudioSmartPlanner.resolveTargetBitrate(
-                            width = ir.width,
-                            height = ir.height,
-                            fps = ir.fps,
-                            quality = ir.quality,
-                            explicitBitrate = ir.bitrate,
-                            targetSizeMb = ir.targetSizeMb,
-                            durationMs = ir.durationMs,
-                            audioBitrate = aBps,
-                            hasAudio = hasAudio,
-                        )
                         val iFrameSec = ir.iFrameIntervalSec ?: if (ir.targetSizeMb != null) 4.0f else 2.0f
                         val vSettingsBuilder = VideoEncoderSettings.Builder()
-                            .setBitrate(targetBps)
                             .setiFrameIntervalSeconds(iFrameSec)
+                        if (!useCodecDbLiteBitrate) {
+                            val targetBps = bitrateOverrideBps ?: StudioSmartPlanner.resolveTargetBitrate(
+                                width = ir.width,
+                                height = ir.height,
+                                fps = ir.fps,
+                                quality = ir.quality,
+                                explicitBitrate = ir.bitrate,
+                                targetSizeMb = ir.targetSizeMb,
+                                durationMs = ir.durationMs,
+                                audioBitrate = aBps,
+                                hasAudio = hasAudio,
+                            )
+                            vSettingsBuilder.setBitrate(targetBps)
+                        }
                         ir.maxBFrames?.let { vSettingsBuilder.setMaxBFrames(it) }
                         if (ir.targetSizeMb != null && isCbrBitrateModeSupported(resolvedVideoMime ?: "video/avc")) {
                             vSettingsBuilder.setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -906,6 +1013,9 @@ internal object StudioMedia3Pipeline {
                     builder.setEncoderFactory(encBuilder.build())
                     if (!isPassthrough && !container.isAudioOnly) {
                         builder.setEnsureFileStartsOnVideoFrameEnabled(true)
+                        if (ir.portraitEncoding) {
+                            builder.setPortraitEncodingEnabled(true)
+                        }
                     }
                 }
                 if (isPassthrough && plan.passthrough.canSmartTrim && container == PiMuxerFactory.OutputContainer.MP4) {
@@ -919,8 +1029,30 @@ internal object StudioMedia3Pipeline {
                     doneLatch.countDown()
                     return@post
                 }
-                if (outFile.exists()) outFile.delete()
-                transformer.start(composition, outFile.absolutePath)
+                val canResume = canResumeTransformerExport(ir, composition, container, resumeFromFile)
+                var stagedResumeFile: File? = null
+                if (canResume && resumeFromFile != null) {
+                    val effectiveOld = if (resumeFromFile.canonicalPath == outFile.canonicalPath) {
+                        val staged = File(outFile.parentFile, ".${outFile.name}.resume_src.mp4")
+                        if (staged.exists()) staged.delete()
+                        if (!outFile.renameTo(staged)) {
+                            outFile.copyTo(staged, overwrite = true)
+                            outFile.delete()
+                        }
+                        stagedResumeFile = staged
+                        staged
+                    } else {
+                        if (outFile.exists()) outFile.delete()
+                        resumeFromFile
+                    }
+                    transformer.resume(composition, outFile.absolutePath, effectiveOld.absolutePath)
+                } else {
+                    if (outFile.exists()) outFile.delete()
+                    transformer.start(composition, outFile.absolutePath)
+                }
+                if (stagedResumeFile != null) {
+                    stagedResumeRef.set(stagedResumeFile)
+                }
 
                 val holder = ProgressHolder()
                 val poller = object : Runnable {
@@ -952,6 +1084,7 @@ internal object StudioMedia3Pipeline {
             throw DeviceActionException(DeviceDenial(DeviceDenial.BAD_REQUEST, "渲染线程被中断，任务已中止。", stage = "render"))
         } finally {
             pollerRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+            stagedResumeRef.getAndSet(null)?.let { runCatching { if (it.exists()) it.delete() } }
         }
 
         if (!completed) {

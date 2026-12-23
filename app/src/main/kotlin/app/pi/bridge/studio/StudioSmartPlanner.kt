@@ -54,6 +54,7 @@ object StudioSmartPlanner {
         val csdHash: String = "",
         val chromaSubsampling: String = "",
         val bitDepth: Int = 8,
+        val frameRate: Float = 0f,
         val decoderSupported: Boolean = true,
         val decoderIssue: String? = null,
     )
@@ -328,6 +329,7 @@ object StudioSmartPlanner {
 
             var chromaSubsampling = ""
             var bitDepth = 8
+            var frameRate = 0f
             var decoderSupported = true
             var decoderIssue: String? = null
 
@@ -344,6 +346,11 @@ object StudioSmartPlanner {
                     width = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else 0
                     height = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
                     rotation = if (fmt.containsKey(MediaFormat.KEY_ROTATION)) fmt.getInteger(MediaFormat.KEY_ROTATION) else 0
+                    if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        frameRate = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                            ?: runCatching { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }.getOrNull()
+                            ?: 0f
+                    }
                     profile = if (fmt.containsKey(MediaFormat.KEY_PROFILE)) fmt.getInteger(MediaFormat.KEY_PROFILE) else -1
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         if (fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
@@ -408,6 +415,7 @@ object StudioSmartPlanner {
                 csdHash = csdHash,
                 chromaSubsampling = chromaSubsampling,
                 bitDepth = bitDepth,
+                frameRate = frameRate,
                 decoderSupported = decoderSupported,
                 decoderIssue = decoderIssue,
             )
@@ -442,6 +450,9 @@ object StudioSmartPlanner {
         }
         if (ir.videoEffects.isNotEmpty() || ir.hdrMode != "auto") {
             return PassthroughDecision(false, false, false, "has_video_effects")
+        }
+        if (ir.iFrameIntervalSec != null || ir.maxBFrames != null || ir.portraitEncoding || ir.retainUltraHdr) {
+            return PassthroughDecision(false, false, false, "custom_encoder_settings")
         }
         if (ir.videoClips.isEmpty()) {
             return PassthroughDecision(false, false, false, "no_video_clips")

@@ -133,6 +133,9 @@ object StudioTimelineIr {
         val hdrMode: String = "auto",
         val iFrameIntervalSec: Float? = null,
         val maxBFrames: Int? = null,
+        val portraitEncoding: Boolean = false,
+        val retainUltraHdr: Boolean = false,
+        val resumeFromPath: String? = null,
         val videoClips: List<VideoClipIr> = emptyList(),
         val audioTracks: List<AudioTrackIr> = emptyList(),
         val videoEffects: List<StudioMedia3Effects.VideoEffectSpec> = emptyList(),
@@ -153,7 +156,7 @@ object StudioTimelineIr {
         fun contentFingerprint(): String {
             val md = MessageDigest.getInstance("SHA-256")
             fun feed(s: String) = md.update(s.toByteArray(Charsets.UTF_8))
-            feed("$compositionId|$width|$height|$authoredWidth|$authoredHeight|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hdrMode|$iFrameIntervalSec|$maxBFrames|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
+            feed("$compositionId|$width|$height|$authoredWidth|$authoredHeight|$fps|$durationMs|$container|$videoMime|$audioMime|$quality|$bitrate|$audioBitrate|$targetSizeMb|$backgroundColorArgb|$hdrMode|$iFrameIntervalSec|$maxBFrames|$portraitEncoding|$retainUltraHdr|$hasHtmlGraphics|$htmlIsStaticPromotable|$staticHtmlFadeInMs|$staticHtmlFadeOutMs|")
             for (c in videoClips) {
                 feed("V:${c.id}:${c.src}:${c.isImage}:${c.timelineStartMs}:${c.inMs}:${c.outMs}:${c.durationMs}:${c.speed}:${c.maintainPitch}:${c.flattenSlowMotion}:${c.hasAudio}:${c.volume}:${c.fadeInMs}:${c.fadeOutMs}:${c.rect}:${c.zIndex}|")
                 for (sp in c.speedSegments) feed("${sp.fingerprint()}|")
@@ -602,6 +605,9 @@ object StudioTimelineIr {
         val iFrameIntervalSec = (optPositiveDouble(outObj, "iFrameIntervalSec") ?: optPositiveDouble(overrides, "iFrameIntervalSec"))
             ?.toFloat()?.coerceIn(0.5f, 30f)
         val maxBFrames = parseOptionalNonNegativeInt(outObj, "maxBFrames") ?: parseOptionalNonNegativeInt(overrides, "maxBFrames")
+        val portraitEncoding = outObj?.optBoolean("portraitEncoding", false) == true || overrides?.optBoolean("portraitEncoding", false) == true
+        val retainUltraHdr = outObj?.optBoolean("retainUltraHdr", false) == true || overrides?.optBoolean("retainUltraHdr", false) == true
+        val resumeFromPath = optNonNullString(outObj, "resumeFromPath") ?: optNonNullString(overrides, "resumeFromPath")
 
         return TimelineIr(
             compositionId = compId,
@@ -624,6 +630,9 @@ object StudioTimelineIr {
             hdrMode = hdrMode,
             iFrameIntervalSec = iFrameIntervalSec,
             maxBFrames = maxBFrames?.coerceIn(0, 8),
+            portraitEncoding = portraitEncoding,
+            retainUltraHdr = retainUltraHdr,
+            resumeFromPath = resumeFromPath,
             videoClips = videoClips,
             audioTracks = audioTracks,
             videoEffects = globalVideoEffects,
@@ -731,15 +740,30 @@ object StudioTimelineIr {
                     )
                 }
                 val explicitDurMs = optPositiveLong(obj, "durationMs")
-                val outMs: Long? = when {
-                    rawOutMs != null && rawOutMs > inMs -> rawOutMs
-                    !isImage && explicitDurMs != null -> inMs + (explicitDurMs * speed).roundToLong().coerceAtLeast(1L)
-                    else -> null
-                }
                 val speedSegments = if (isImage) {
                     emptyList()
                 } else {
                     StudioMedia3Effects.parseSpeedSegments(obj.optJSONArray("speedSegments"), "clips[$i].speedSegments", issues)
+                }
+                val outMs: Long? = when {
+                    rawOutMs != null && rawOutMs > inMs -> rawOutMs
+                    !isImage && explicitDurMs != null -> inMs + StudioMedia3Effects.mapOutputTimeToSourceMs(
+                        outputLocalMs = explicitDurMs,
+                        baseSpeed = speed,
+                        segments = speedSegments,
+                    ).coerceAtLeast(1L)
+                    else -> null
+                }
+                val flattenSlowMotion = obj.optBoolean("flattenSlowMotion", false)
+                if (flattenSlowMotion && (inMs > 0L || rawOutMs != null || explicitDurMs != null)) {
+                    issues.add(
+                        LintIssue(
+                            severity = "error",
+                            rule = "flatten-slow-motion-with-trim",
+                            message = "clips[$i] 的 flattenSlowMotion 与裁剪（inMs/outMs/durationMs）不可同时使用（Media3 EditedMediaItem 限制）。",
+                            fix = "如需展开慢动作元数据，请去掉裁剪参数先导出，或先保留原始帧率裁剪。",
+                        ),
+                    )
                 }
                 val clipVideoEffects = StudioMedia3Effects.parseVideoEffects(obj.optJSONArray("effects"), "clips[$i].effects", issues)
                 val clipAudioEffects = StudioMedia3Effects.parseAudioEffects(obj.optJSONArray("audioEffects"), "clips[$i].audioEffects", issues)
@@ -781,7 +805,7 @@ object StudioTimelineIr {
                     speed = speed,
                     speedSegments = speedSegments,
                     maintainPitch = obj.optBoolean("maintainPitch", true),
-                    flattenSlowMotion = obj.optBoolean("flattenSlowMotion", false),
+                    flattenSlowMotion = flattenSlowMotion,
                     hasAudio = !muted && obj.optBoolean("hasAudio", !isImage),
                     volume = vol,
                     fadeInMs = obj.optLong("fadeInMs", 0L).coerceAtLeast(0L),
@@ -796,6 +820,16 @@ object StudioTimelineIr {
             }
         }
 
+        if (videoClips.size > 1 && videoClips.any { it.flattenSlowMotion }) {
+            issues.add(
+                LintIssue(
+                    severity = "error",
+                    rule = "flatten-slow-motion-multi-clip",
+                    message = "flattenSlowMotion 仅支持单片段 Composition（Media3 EditedMediaItem 限制），当前包含 ${videoClips.size} 个视频片段。",
+                    fix = "请单独对慢动作素材开启 flattenSlowMotion 导出后再拼接。",
+                ),
+            )
+        }
         val audioTracks = parseAudioTracksJson(spec.optJSONArray("audioTracks") ?: spec.optJSONArray("audio"), issues)
         val globalVideoEffects = StudioMedia3Effects.parseVideoEffects(spec.optJSONArray("effects"), "effects", issues)
         val globalAudioEffects = StudioMedia3Effects.parseAudioEffects(spec.optJSONArray("audioEffects"), "audioEffects", issues)
@@ -803,6 +837,9 @@ object StudioTimelineIr {
         val iFrameIntervalSec = (optPositiveDouble(outObj, "iFrameIntervalSec") ?: optPositiveDouble(spec, "iFrameIntervalSec"))
             ?.toFloat()?.coerceIn(0.5f, 30f)
         val maxBFrames = parseOptionalNonNegativeInt(outObj, "maxBFrames") ?: parseOptionalNonNegativeInt(spec, "maxBFrames")
+        val portraitEncoding = outObj?.optBoolean("portraitEncoding", false) == true || spec.optBoolean("portraitEncoding", false)
+        val retainUltraHdr = outObj?.optBoolean("retainUltraHdr", false) == true || spec.optBoolean("retainUltraHdr", false)
+        val resumeFromPath = optNonNullString(outObj, "resumeFromPath") ?: optNonNullString(spec, "resumeFromPath")
 
         val explicitDur = optPositiveLong(outObj, "durationMs") ?: optPositiveLong(spec, "durationMs")
         val audioEnd = audioTracks.maxOfOrNull { it.timelineStartMs + (it.durationMs ?: 0L) } ?: 0L
@@ -851,6 +888,9 @@ object StudioTimelineIr {
             hdrMode = hdrMode,
             iFrameIntervalSec = iFrameIntervalSec,
             maxBFrames = maxBFrames?.coerceIn(0, 8),
+            portraitEncoding = portraitEncoding,
+            retainUltraHdr = retainUltraHdr,
+            resumeFromPath = resumeFromPath,
             videoClips = videoClips,
             audioTracks = audioTracks,
             videoEffects = globalVideoEffects,

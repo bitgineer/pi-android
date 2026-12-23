@@ -386,6 +386,59 @@ object PiStudioEngine {
             )
         }
 
+        val hasSdrOnlyEffects = ir.videoEffects.any { it.requiresSdrToneMap() } ||
+            ir.videoClips.any { c -> c.videoEffects.any { it.requiresSdrToneMap() } }
+        if (ir.hdrMode == "keep" && hasSdrOnlyEffects) {
+            allIssues.add(
+                StudioTimelineIr.LintIssue(
+                    severity = "warning",
+                    rule = "hdr-keep-with-sdr-effect",
+                    message = "已指定 hdrMode='keep'，但时间线包含仅支持 SDR 的特效（如 bitmap/dynamic text/filter/blur_bg/lut），Media3 将自动降级为 OpenGL HDR->SDR 色调映射。",
+                    fix = "如需保留 10-bit HDR 输出，请移除 SDR 特效或改用静态纯文本 text 叠加。",
+                ),
+            )
+        }
+        for ((i, c) in ir.videoClips.withIndex()) {
+            val probe = plan.clipProbes.getOrNull(i)
+            val ch = probe?.channelCount ?: 0
+            if (ch > 0) {
+                for ((j, aef) in c.audioEffects.withIndex()) {
+                    if (aef.type == "channel_map" && aef.channels.any { it >= ch }) {
+                        allIssues.add(
+                            StudioTimelineIr.LintIssue(
+                                severity = "error",
+                                rule = "channel-map-out-of-bounds",
+                                message = "clips[$i].audioEffects[$j](channel_map) 包含超出源声道数($ch)的索引（有效 0..${ch - 1}）。",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        if (!ir.resumeFromPath.isNullOrBlank()) {
+            val resumeFile = runCatching {
+                val u = StudioSmartPlanner.resolveMediaUri(context, compiled.baseDir, ir.resumeFromPath)
+                u.path?.takeIf { u.scheme == "file" }?.let { File(it) }
+            }.getOrNull()
+            if (resumeFile == null || !resumeFile.isFile || resumeFile.length() <= 0L) {
+                allIssues.add(
+                    StudioTimelineIr.LintIssue(
+                        severity = "warning",
+                        rule = "resume-source-missing",
+                        message = "resumeFromPath 指向的文件不存在或为空（${ir.resumeFromPath}），将自动回退为全量导出。",
+                    ),
+                )
+            } else if (outContainer != PiMuxerFactory.OutputContainer.MP4) {
+                allIssues.add(
+                    StudioTimelineIr.LintIssue(
+                        severity = "warning",
+                        rule = "resume-requires-mp4",
+                        message = "Media3 Transformer.resume 仅支持 MP4 容器，当前容器为 ${outContainer.id}，将自动回退为全量导出。",
+                    ),
+                )
+            }
+        }
+
         if (ir.hasHtmlGraphics && ir.assembledHtml != null && spec.optBoolean("layoutAudit", true)) {
             allIssues.addAll(StudioStillAndPdfRenderer.auditHtmlLayout(context.applicationContext, ir, compiled.baseDir))
         }
@@ -414,6 +467,7 @@ object PiStudioEngine {
     fun still(context: Context, spec: JSONObject): JSONObject {
         val compiled = compileAndPlan(context, spec, previewMode = false)
         val ir = compiled.ir
+        val enableUltraHdr = spec.optBoolean("enableUltraHdr", false)
         val explicitFormat = spec.optString("format", "").trim().lowercase(Locale.US)
         val format = explicitFormat.ifBlank {
             val hint = spec.optString("outputPath", "")
@@ -423,6 +477,8 @@ object PiStudioEngine {
             when {
                 hint.endsWith(".jpg") || hint.endsWith(".jpeg") -> "jpg"
                 hint.endsWith(".webp") -> "webp"
+                hint.endsWith(".png") -> "png"
+                enableUltraHdr -> "jpg"
                 else -> "png"
             }
         }
@@ -450,6 +506,9 @@ object PiStudioEngine {
         val quality = rawQuality.coerceIn(10, 100)
 
         fun saveFrame(bmp: Bitmap, outFile: File, tMs: Long): JSONObject {
+            val actualW = bmp.width
+            val actualH = bmp.height
+            val hasGainmap = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bmp.hasGainmap()
             try {
                 FileOutputStream(outFile).use { fos -> bmp.compress(compressFmt, quality, fos) }
             } finally {
@@ -463,10 +522,11 @@ object PiStudioEngine {
                 .put("hostPath", outFile.absolutePath)
                 .put("bytes", fileLen)
                 .put("sizeBytes", fileLen)
-                .put("width", ir.width)
-                .put("height", ir.height)
+                .put("width", actualW)
+                .put("height", actualH)
                 .put("timeMs", tMs)
                 .put("format", ext)
+                .put("hasGainmap", hasGainmap)
         }
 
         val rawTimes = spec.optJSONArray("timesMs") ?: spec.optJSONArray("timestampsMs")
@@ -487,6 +547,7 @@ object PiStudioEngine {
                     context = context.applicationContext,
                     compiled = compiled,
                     timesMs = resolved.map { it.first },
+                    enableUltraHdr = enableUltraHdr,
                 ) { idx, tMs, bmp ->
                     val explicitItem = outPaths?.optString(idx, "")?.trim().orEmpty()
                     val file = if (explicitItem.isNotEmpty()) {
@@ -513,7 +574,12 @@ object PiStudioEngine {
             raw = explicitOut.ifBlank { ".pi-studio-tmp/studio_still_${System.currentTimeMillis()}.$ext" },
             defaultName = "studio_still_${System.currentTimeMillis()}.$ext",
         ).apply { parentFile?.mkdirs() }
-        val bmp = StudioStillAndPdfRenderer.renderDirectStillBitmap(context.applicationContext, compiled, timeMs)
+        val bmp = StudioStillAndPdfRenderer.renderDirectStillBitmap(
+            context.applicationContext,
+            compiled,
+            timeMs,
+            enableUltraHdr = enableUltraHdr,
+        )
         val result = saveFrame(bmp, outFile, timeMs)
         StudioMedia3Pipeline.attachWarnings(result, ir, compiled.plan, listOfNotNull(stillTimeWarning))
         return result
@@ -743,6 +809,12 @@ object PiStudioEngine {
             segmentDurationMs = segmentDurationMs,
         )
 
+        val resumeFile = ir.resumeFromPath?.takeIf { it.isNotBlank() && segmentOffsetMs == 0L }?.let { raw ->
+            runCatching {
+                val u = StudioSmartPlanner.resolveMediaUri(context, baseDir, raw)
+                u.path?.takeIf { u.scheme == "file" }?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }
+            }.getOrNull()
+        }
         StudioMedia3Pipeline.runTransformerSync(
             context = context,
             composition = composition,
@@ -753,6 +825,7 @@ object PiStudioEngine {
             job = job,
             progressMin = 5,
             progressMax = if (ir.targetSizeMb != null) 78 else 96,
+            resumeFromFile = resumeFile,
         )
 
         // Closed-loop size-budget convergence: when targetSizeMb is specified and hardware encoder

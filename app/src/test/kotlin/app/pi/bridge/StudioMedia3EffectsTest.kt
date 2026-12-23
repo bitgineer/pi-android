@@ -156,10 +156,10 @@ class StudioMedia3EffectsTest {
         assertTrue(processors[6] is ChannelMappingAudioProcessor)
         assertTrue(processors[7] is GainProcessor)
 
-        // Verify pan matrices cover ALL 1..6 input channels cleanly with exact constant-power gains
+        // Verify pan matrices cover ALL 1..8 input channels (including 7.0 / 7.1) cleanly with constant-power gains
         val centerMats = StudioMedia3Effects.buildPanMatrices(0f)
-        assertEquals(6, centerMats.size)
-        assertEquals((1..6).toList(), centerMats.map { it.inputChannelCount })
+        assertEquals(8, centerMats.size)
+        assertEquals((1..8).toList(), centerMats.map { it.inputChannelCount })
         assertTrue(centerMats.all { it.outputChannelCount == 2 })
         assertTrue(centerMats[1].isIdentity) // 2ch center pan is exact identity
         val hardLeft = StudioMedia3Effects.buildPanMatrices(-1f)
@@ -361,5 +361,130 @@ class StudioMedia3EffectsTest {
         )
         assertEquals(listOf(300L, 1500L, 4920L), times)
         StudioSmartPlanner.clearProbeCache()
+    }
+
+    // ----------------------------------------- 6. Audit Fixes & Media3 1.11.1 Edge Cases ----
+
+    @Test
+    fun `gain_curve rejects gain above 1_0 to prevent Media3 GainProcessor short wrap-around`() {
+        val arr = JSONArray()
+            .put(JSONObject().put("type", "gain_curve").put("gain", 1.5))
+            .put(JSONObject().put("type", "gain_curve").put("gain", -0.1))
+        val issues = mutableListOf<StudioTimelineIr.LintIssue>()
+        assertTrue(StudioMedia3Effects.parseAudioEffects(arr, "audioEffects", issues).isEmpty())
+        assertEquals(2, issues.size)
+        assertTrue(issues.all { it.rule == "invalid-gain-curve" && it.severity == "error" })
+    }
+
+    @Test
+    fun `flattenSlowMotion rejects trim and multi-clip timelines per Media3 EditedMediaItem contract`() {
+        val trimmedSpec = JSONObject().put(
+            "clips",
+            JSONArray().put(
+                JSONObject()
+                    .put("source", "/workspace/slomo.mp4")
+                    .put("inMs", 500)
+                    .put("flattenSlowMotion", true),
+            ),
+        )
+        val trimmedIr = StudioTimelineIr.parseTimelineJson(trimmedSpec)
+        assertTrue(trimmedIr.hasBlockingErrors())
+        assertTrue(trimmedIr.issues.any { it.rule == "flatten-slow-motion-with-trim" })
+
+        val multiSpec = JSONObject().put(
+            "clips",
+            JSONArray()
+                .put(JSONObject().put("source", "/workspace/slomo.mp4").put("flattenSlowMotion", true))
+                .put(JSONObject().put("source", "/workspace/b.mp4")),
+        )
+        val multiIr = StudioTimelineIr.parseTimelineJson(multiSpec)
+        assertTrue(multiIr.hasBlockingErrors())
+        assertTrue(multiIr.issues.any { it.rule == "flatten-slow-motion-multi-clip" })
+    }
+
+    @Test
+    fun `speedSegments with explicit durationMs computes outMs via mapOutputTimeToSourceMs`() {
+        // 0..2s @ 0.5x (outputs 4s) + 2..end @ 2.0x => 5s output requires 2s + 2s = 4s source!
+        val spec = JSONObject().put(
+            "clips",
+            JSONArray().put(
+                JSONObject()
+                    .put("source", "/workspace/a.mp4")
+                    .put("inMs", 1000)
+                    .put("durationMs", 5000)
+                    .put(
+                        "speedSegments",
+                        JSONArray()
+                            .put(JSONObject().put("startMs", 0).put("endMs", 2000).put("speed", 0.5))
+                            .put(JSONObject().put("startMs", 2000).put("speed", 2.0)),
+                    ),
+            ),
+        )
+        val ir = StudioTimelineIr.parseTimelineJson(spec)
+        assertFalse(ir.hasBlockingErrors())
+        assertEquals(5000L, ir.videoClips[0].outMs)
+        assertTrue(StudioMedia3Effects.hasSpeedUp(1.0f, ir.videoClips[0].speedSegments))
+        assertFalse(StudioMedia3Effects.hasSpeedUp(0.5f, emptyList()))
+    }
+
+    @Test
+    fun `custom encoder flags disable Tier 0 passthrough and update contentFingerprint`() {
+        val baseSpec = JSONObject().put("clips", JSONArray().put(JSONObject().put("source", "/workspace/a.mp4")))
+        val baseIr = StudioTimelineIr.parseTimelineJson(baseSpec)
+        for ((k, v) in listOf(
+            "iFrameIntervalSec" to 1.0,
+            "maxBFrames" to 0,
+            "portraitEncoding" to true,
+            "retainUltraHdr" to true,
+        )) {
+            val modified = JSONObject(baseSpec.toString()).put(k, v)
+            val ir = StudioTimelineIr.parseTimelineJson(modified)
+            val pass = StudioSmartPlanner.evaluatePassthrough(ir, listOf(sampleSdrProbe()), explicitResize = false)
+            assertFalse("Expected passthrough disabled when $k=$v", pass.canTransmuxVideo)
+            assertEquals("custom_encoder_settings", pass.reason)
+            assertNotEquals("Expected fingerprint change when $k=$v", baseIr.contentFingerprint(), ir.contentFingerprint())
+        }
+    }
+
+    @Test
+    fun `dynamic CanvasOverlay text, HDR static text, 4K blur_bg clamping, simple FrameDrop, and isActiveAt work accurately`() {
+        // Static text supports HDR; dynamic CanvasOverlay text requires SDR tone-map
+        val staticText = StudioMedia3Effects.VideoEffectSpec(type = "text", text = "TITLE")
+        val dynamicText = StudioMedia3Effects.VideoEffectSpec(type = "text", text = "T+{timecode} ({seconds})")
+        assertFalse(staticText.isDynamicText())
+        assertFalse(staticText.requiresSdrToneMap())
+        assertTrue(dynamicText.isDynamicText())
+        assertTrue(dynamicText.requiresSdrToneMap())
+        assertEquals("T+00:01:02.500 (62.5s)", StudioMedia3Effects.formatDynamicText("T+{timecode} ({seconds})", 62_500L))
+        assertEquals("00:05.0", StudioMedia3Effects.formatDynamicText("{time}", 5_000L))
+
+        // 4K blur_bg caps intermediate texture dim <= 4096 so scaleX=0.33 on 3840px raises to ~0.9375
+        val (safeX, safeY) = StudioMedia3Effects.computeSafeBlurBgScale(0.33f, 0.33f, 3840, 2160)
+        assertTrue("3840 / safeX must be <= 4096, got ${3840f / safeX}", 3840f / safeX <= 4096.5f)
+        assertTrue("2160 / safeY must be <= 4096, got ${2160f / safeY}", 2160f / safeY <= 4096.5f)
+
+        // FrameDropEffect simple integer divisor detection
+        assertTrue(StudioMedia3Effects.shouldUseSimpleFrameDrop(60f, 30f))
+        assertTrue(StudioMedia3Effects.shouldUseSimpleFrameDrop(60f, 15f))
+        assertFalse(StudioMedia3Effects.shouldUseSimpleFrameDrop(60f, 24f))
+        assertFalse(StudioMedia3Effects.shouldUseSimpleFrameDrop(30f, 60f))
+        assertFalse(StudioMedia3Effects.shouldUseSimpleFrameDrop(0f, 30f))
+
+        // 7ch & 8ch constant-power downmix matrices stay positive & bounded
+        val mat8to2 = StudioMedia3Effects.constantPowerMatrix(8, 2)
+        assertEquals(8, mat8to2.inputChannelCount)
+        assertEquals(2, mat8to2.outputChannelCount)
+        assertTrue(mat8to2.getMixingCoefficient(0, 0) > 0f)
+        assertEquals(0f, mat8to2.getMixingCoefficient(0, 1), 1e-6f)
+        val mat7to1 = StudioMedia3Effects.constantPowerMatrix(7, 1)
+        assertEquals(7, mat7to1.inputChannelCount)
+        assertEquals(1, mat7to1.outputChannelCount)
+
+        // Timed effect window evaluation for FrameExtractor still rendering
+        val timed = StudioMedia3Effects.VideoEffectSpec(type = "contrast", value = 0.3f, startMs = 1000L, endMs = 3000L)
+        assertFalse(timed.isActiveAt(999L))
+        assertTrue(timed.isActiveAt(1000L))
+        assertTrue(timed.isActiveAt(3000L))
+        assertFalse(timed.isActiveAt(3001L))
     }
 }
