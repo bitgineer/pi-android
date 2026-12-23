@@ -11,7 +11,6 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -22,7 +21,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Message
+import android.view.PixelCopy
 import android.view.View
+import android.view.ViewTreeObserver
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -73,7 +74,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -81,6 +81,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -424,12 +425,11 @@ internal object StudioStillAndPdfRenderer {
                 try {
                     val wv = WebView(StudioGpuEffects.create160DpiContext(context)).apply {
                         setBackgroundColor(Color.TRANSPARENT)
-                        setInitialScale(100)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
-                        settings.useWideViewPort = true
+                        settings.useWideViewPort = false
                         settings.loadWithOverviewMode = false
                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         settings.textZoom = 100
@@ -441,6 +441,7 @@ internal object StudioStillAndPdfRenderer {
                         View.MeasureSpec.makeMeasureSpec(authoredH, View.MeasureSpec.EXACTLY),
                     )
                     wv.layout(0, 0, authoredW, authoredH)
+                    StudioGpuEffects.applyDeterministicScale(wv)
 
                     fun runAuditOnce() {
                         if (!startedAudit.compareAndSet(false, true) || disposed.get()) return
@@ -890,60 +891,6 @@ internal object StudioStillAndPdfRenderer {
         return out
     }
 
-    private fun imageToArgbBitmap(img: Image, outW: Int, outH: Int): Bitmap {
-        val plane = img.planes[0]
-        val buf = plane.buffer
-        val pixelStride = plane.pixelStride.coerceAtLeast(4)
-        val rowStride = plane.rowStride
-        val rowBytes = outW * 4
-        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        if (pixelStride == 4 && rowStride == rowBytes && buf.remaining() >= rowBytes * outH) {
-            buf.rewind()
-            outBmp.copyPixelsFromBuffer(buf)
-            return outBmp
-        }
-        val packed = ByteArray(rowBytes * outH)
-        val rowBuf = ByteArray(rowStride.coerceAtLeast(rowBytes))
-        val limit = buf.limit()
-        for (row in 0 until outH) {
-            val srcOffset = row * rowStride
-            if (srcOffset >= limit) break
-            val readable = min(rowBytes, limit - srcOffset)
-            buf.position(srcOffset)
-            if (pixelStride == 4) {
-                buf.get(packed, row * rowBytes, readable)
-            } else {
-                val strideRead = min(rowStride, limit - srcOffset)
-                buf.get(rowBuf, 0, strideRead)
-                val dstBase = row * rowBytes
-                for (col in 0 until outW) {
-                    val sIdx = col * pixelStride
-                    if (sIdx + 3 >= strideRead) break
-                    val dIdx = dstBase + col * 4
-                    packed[dIdx] = rowBuf[sIdx]
-                    packed[dIdx + 1] = rowBuf[sIdx + 1]
-                    packed[dIdx + 2] = rowBuf[sIdx + 2]
-                    packed[dIdx + 3] = rowBuf[sIdx + 3]
-                }
-            }
-        }
-        outBmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
-        return outBmp
-    }
-
-    private fun isSolidBlackBitmap(bmp: Bitmap): Boolean {
-        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return true
-        for (r in 0 until 8) {
-            val y = ((r + 0.5) * bmp.height / 8).toInt().coerceIn(0, bmp.height - 1)
-            for (c in 0 until 8) {
-                val x = ((c + 0.5) * bmp.width / 8).toInt().coerceIn(0, bmp.width - 1)
-                val px = bmp.getPixel(x, y)
-                if (((px ushr 16) and 0xFF) > 2 || ((px ushr 8) and 0xFF) > 2 || (px and 0xFF) > 2) return false
-            }
-        }
-        return true
-    }
-
     internal fun captureHtmlStillBitmap(
         context: Context,
         html: String,
@@ -991,15 +938,10 @@ internal object StudioStillAndPdfRenderer {
         val presRef = AtomicReference<android.app.Presentation?>(null)
         val vdRef = AtomicReference<VirtualDisplay?>(null)
         val readerRef = AtomicReference<ImageReader?>(null)
-        val readerThreadRef = AtomicReference<HandlerThread?>(null)
+        val copyThreadRef = AtomicReference<HandlerThread?>(null)
+        val copyHandlerRef = AtomicReference<Handler?>(null)
         val useHardwareRef = AtomicBoolean(false)
         val visualSeq = AtomicLong(1L)
-
-        // Event-driven ImageReader gate: drains initial Presentation.show() black frames while unarmed
-        val frameLock = Any()
-        val captureArmed = AtomicBoolean(false)
-        val latestFrameBmp = AtomicReference<Bitmap?>(null)
-        val frameLatchRef = AtomicReference<CountDownLatch?>(null)
 
         val stripped = StudioTimelineIr.stripManagedMediaSrcForOverlay(html, stripVideo = transparentBg, stripAudio = true)
         val baseUrl = "https://${WebViewLocalMediaResponder.LOCAL_ASSET_DOMAIN}${WebViewLocalMediaResponder.LOCAL_ASSET_PREFIX}index.html"
@@ -1022,6 +964,11 @@ internal object StudioStillAndPdfRenderer {
             return res.get()
         }
 
+        /**
+         * Forces a non-empty Blink main-thread commit (so Chromium never short-circuits with
+         * `COMMIT_NO_UPDATE`) and waits for `WebView.postVisualStateCallback` (`DidActivate()`),
+         * proving style/layout/paint/commit and `cc` sync->active tree activation are complete.
+         */
         fun awaitCommit(wv: WebView, nudge: Boolean) {
             val l = CountDownLatch(1)
             val done = AtomicBoolean(false)
@@ -1032,11 +979,10 @@ internal object StudioStillAndPdfRenderer {
                     runCatching {
                         wv.postVisualStateCallback(visualSeq.incrementAndGet(), object : WebView.VisualStateCallback() {
                             override fun onComplete(requestId: Long) {
-                                runCatching { wv.invalidate() }
                                 finish()
                             }
                         })
-                    }.onFailure { runCatching { wv.invalidate() }; finish() }
+                    }.onFailure { finish() }
                 }
                 if (nudge) {
                     runCatching {
@@ -1049,29 +995,97 @@ internal object StudioStillAndPdfRenderer {
             l.await(1_800L, TimeUnit.MILLISECONDS)
         }
 
-        fun grabHardwareFrame(wv: WebView, timeoutMs: Long): Bitmap? {
-            awaitCommit(wv, nudge = false)
-            synchronized(frameLock) { latestFrameBmp.getAndSet(null)?.let { if (!it.isRecycled) runCatching { it.recycle() } } }
-            val fl = CountDownLatch(1)
-            frameLatchRef.set(fl)
-            captureArmed.set(true)
-            try {
-                awaitCommit(wv, nudge = true)
-                fl.await(timeoutMs, TimeUnit.MILLISECONDS)
-            } finally {
-                captureArmed.set(false)
-                frameLatchRef.set(null)
+        /**
+         * Triggers a real UI-thread draw pass AFTER `DidActivate()` and unblocks strictly AFTER
+         * `ViewRootImpl.draw()` has finished `WebView.onDraw()` (`BrowserViewRenderer::OnDrawHardware()`)
+         * and `ThreadedRenderer.draw()` has enqueued `DrawFrameTask` onto HWUI `RenderThread`.
+         */
+        fun awaitNextViewDraw(wv: WebView, timeoutMs: Long = 1_500L) {
+            val l = CountDownLatch(1)
+            val done = AtomicBoolean(false)
+            fun finish() { if (done.compareAndSet(false, true)) l.countDown() }
+            postMain {
+                val vto = wv.viewTreeObserver
+                if (!vto.isAlive) {
+                    runCatching { wv.invalidate() }
+                    postMain(32L) { finish() }
+                    return@postMain
+                }
+                var listener: ViewTreeObserver.OnDrawListener? = null
+                val detach = {
+                    listener?.let { ln ->
+                        runCatching {
+                            val cur = wv.viewTreeObserver
+                            if (cur.isAlive) cur.removeOnDrawListener(ln)
+                        }
+                    }
+                    listener = null
+                }
+                listener = ViewTreeObserver.OnDrawListener {
+                    // Posting from inside dispatchOnDraw() executes on the next main-looper turn,
+                    // strictly AFTER ViewRootImpl.draw() returns and DrawFrameTask is on RenderThread.
+                    postMain {
+                        detach()
+                        finish()
+                    }
+                }
+                vto.addOnDrawListener(listener)
+                postMain(timeoutMs) {
+                    detach()
+                    finish()
+                }
+                runCatching { wv.invalidate() }
             }
-            return synchronized(frameLock) { latestFrameBmp.getAndSet(null) }
+            l.await(timeoutMs + 200L, TimeUnit.MILLISECONDS)
         }
 
-        fun grabSoftwareFrame(wv: WebView, switchFromHw: Boolean): Bitmap {
-            if (switchFromHw) {
-                val sw = CountDownLatch(1)
-                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null); wv.invalidate() }; sw.countDown() }
-                sw.await(1_000L, TimeUnit.MILLISECONDS)
+        /**
+         * Deterministic hardware still capture:
+         * 1. `awaitCommit(nudge=true)` guarantees Blink commit + `cc` tree activation (`DidActivate()`).
+         * 2. `awaitNextViewDraw(wv)` guarantees `ViewRootImpl.draw()` ran `BrowserViewRenderer::OnDrawHardware()`
+         *    and enqueued `DrawFrameTask` (`HardwareRenderer::DrawAndSwap()` + `eglSwapBuffers()`) onto `RenderThread`.
+         * 3. `PixelCopy.request(pres.window)` posts `Readback::copySurfaceInto(window)` to the exact same
+         *    `RenderThread` FIFO queue strictly AFTER `DrawFrameTask`, waits on the GPU render fence
+         *    (`sync_wait`), and copies the freshly-swapped `AHardwareBuffer` with zero ImageReader race.
+         */
+        fun captureHardwareFrame(pres: android.app.Presentation, wv: WebView, copyHandler: Handler): Bitmap {
+            awaitCommit(wv, nudge = true)
+            awaitNextViewDraw(wv)
+            val win = pres.window ?: throw IllegalStateException("Presentation window unavailable")
+            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val copyLatch = CountDownLatch(1)
+            val copyStatus = AtomicInteger(PixelCopy.ERROR_UNKNOWN)
+            val copyErr = AtomicReference<Throwable?>(null)
+            postMain {
+                try {
+                    PixelCopy.request(
+                        win,
+                        bmp,
+                        { status ->
+                            copyStatus.set(status)
+                            copyLatch.countDown()
+                        },
+                        copyHandler,
+                    )
+                } catch (t: Throwable) {
+                    copyErr.set(t)
+                    copyLatch.countDown()
+                }
             }
-            awaitCommit(wv, nudge = switchFromHw)
+            val finished = copyLatch.await(3_000L, TimeUnit.MILLISECONDS)
+            copyErr.get()?.let {
+                runCatching { bmp.recycle() }
+                throw it
+            }
+            if (!finished || copyStatus.get() != PixelCopy.SUCCESS) {
+                runCatching { bmp.recycle() }
+                throw IllegalStateException("PixelCopy 采集静帧失败（finished=$finished, status=${copyStatus.get()}）")
+            }
+            return bmp
+        }
+
+        fun captureSoftwareFrame(wv: WebView): Bitmap {
+            awaitCommit(wv, nudge = false)
             val l = CountDownLatch(1)
             val out = AtomicReference<Bitmap?>(null)
             val drawErr = AtomicReference<Throwable?>(null)
@@ -1080,6 +1094,7 @@ internal object StudioStillAndPdfRenderer {
                     if (wv.width != outW || wv.height != outH) {
                         wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
                         wv.layout(0, 0, outW, outH)
+                        StudioGpuEffects.applyDeterministicScale(wv)
                     }
                     val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
@@ -1092,11 +1107,6 @@ internal object StudioStillAndPdfRenderer {
                 }
             }
             l.await(5_000L, TimeUnit.MILLISECONDS)
-            if (switchFromHw && !disposed.get()) {
-                val restore = CountDownLatch(1)
-                postMain { runCatching { wv.setLayerType(View.LAYER_TYPE_NONE, null) }; restore.countDown() }
-                restore.await(1_000L, TimeUnit.MILLISECONDS)
-            }
             drawErr.get()?.let { throw it }
             return out.get() ?: throw IllegalStateException("Software WebView draw timed out")
         }
@@ -1107,68 +1117,71 @@ internal object StudioStillAndPdfRenderer {
                     val activity = PiActivityTracker.currentActivity()
                     val dm = if (transparentBg) null else context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                     var usePresentation = false
-                    var hostContext: Context = StudioGpuEffects.create160DpiContext(context)
                     var vd: VirtualDisplay? = null
+                    var pres: android.app.Presentation? = null
+                    val hwWvHolder = AtomicReference<WebView?>(null)
 
                     if (!transparentBg && activity != null && !activity.isFinishing && !activity.isDestroyed && dm != null) {
-                        val r = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 3)
-                        val imgThread = HandlerThread("PiStudioStillImg").apply { start() }
+                        val copyThread = HandlerThread("PiStudioStillCopy").apply { start() }
+                        val copyHandler = Handler(copyThread.looper)
+                        // Lightweight VirtualDisplay sink: drains frames without copying so SurfaceFlinger stays active.
+                        val r = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 2)
                         r.setOnImageAvailableListener({ reader ->
-                            val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                            try {
-                                if (disposed.get() || !captureArmed.get()) return@setOnImageAvailableListener
-                                val bmp = imageToArgbBitmap(img, outW, outH)
-                                val black = !transparentBg && isSolidBlackBitmap(bmp)
-                                synchronized(frameLock) {
-                                    val prev = latestFrameBmp.get()
-                                    if (!black || prev == null || prev.isRecycled) {
-                                        latestFrameBmp.getAndSet(bmp)?.let { old -> if (!old.isRecycled) runCatching { old.recycle() } }
-                                    } else {
-                                        runCatching { bmp.recycle() }
-                                    }
-                                }
-                                if (!black) frameLatchRef.get()?.countDown()
-                            } catch (_: Throwable) {
-                            } finally {
-                                runCatching { img.close() }
-                            }
-                        }, Handler(imgThread.looper))
+                            runCatching { reader.acquireLatestImage()?.close() }
+                        }, copyHandler)
 
-                        val createdVd = dm.createVirtualDisplay(
-                            "PiStudioStill_${System.nanoTime()}",
-                            outW, outH, 160, r.surface,
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                        val createdVd = StudioGpuEffects.createRenderVirtualDisplay(
+                            dm, "PiStudioStill_${System.nanoTime()}", outW, outH, r.surface,
                         )
                         if (createdVd != null) {
                             vd = createdVd
                             readerRef.set(r)
-                            readerThreadRef.set(imgThread)
+                            copyThreadRef.set(copyThread)
+                            copyHandlerRef.set(copyHandler)
                             vdRef.set(createdVd)
-                            hostContext = StudioGpuEffects.create160DpiContext(activity, createdVd.display)
+                            pres = object : android.app.Presentation(
+                                activity,
+                                createdVd.display,
+                                android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
+                            ) {
+                                override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                                    super.onCreate(savedInstanceState)
+                                    val contentWv = hwWvHolder.get() ?: return
+                                    setContentView(contentWv, android.view.ViewGroup.LayoutParams(outW, outH))
+                                    StudioGpuEffects.configurePresentationWindow(window, outW, outH, translucent = false)
+                                }
+                            }
+                            presRef.set(pres)
                             usePresentation = true
                         } else {
                             runCatching { r.setOnImageAvailableListener(null, null); r.close() }
-                            runCatching { imgThread.quitSafely() }
+                            runCatching { copyThread.quitSafely() }
                         }
                     }
-                    useHardwareRef.set(usePresentation)
+
+                    val hostContext: Context = if (usePresentation && pres != null) {
+                        StudioGpuEffects.presentationWebViewContext(pres)
+                    } else {
+                        StudioGpuEffects.create160DpiContext(context)
+                    }
 
                     val wv = WebView(hostContext).apply {
                         setBackgroundColor(if (transparentBg) Color.TRANSPARENT else Color.BLACK)
-                        setInitialScale(100)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
-                        settings.useWideViewPort = true
+                        // useWideViewPort=false guarantees layout viewport == (outW, outH) with 1 CSS px == 1 output px.
+                        settings.useWideViewPort = false
                         settings.loadWithOverviewMode = false
                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         settings.textZoom = 100
                         settings.offscreenPreRaster = true
                         // Use LAYER_TYPE_NONE on Presentation so Chromium renders straight to the VirtualDisplay
-                        // surface without a redundant HWUI offscreen FBO (which can clear to black under heavy filters/blend modes).
+                        // surface without a redundant HWUI offscreen FBO.
                         setLayerType(if (usePresentation) View.LAYER_TYPE_NONE else View.LAYER_TYPE_SOFTWARE, null)
                     }
+                    hwWvHolder.set(wv)
                     wvRef.set(wv)
 
                     fun triggerAssetsReady() {
@@ -1193,7 +1206,6 @@ internal object StudioStillAndPdfRenderer {
                         override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                             errRef.compareAndSet(null, IllegalStateException("WebView render process exited during still capture"))
                             if (view != null && wvRef.compareAndSet(view, null)) runCatching { view.destroy() }
-                            frameLatchRef.get()?.countDown()
                             readyLatch.countDown()
                             return true
                         }
@@ -1202,46 +1214,50 @@ internal object StudioStillAndPdfRenderer {
                         override fun onPageFinished(view: WebView?, url: String?) { triggerAssetsReady() }
                     }
 
-                    if (usePresentation && vd != null && activity != null) {
-                        val pres = object : android.app.Presentation(
-                            activity,
-                            vd.display,
-                            android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
-                        ) {
-                            override fun onCreate(savedInstanceState: android.os.Bundle?) {
-                                super.onCreate(savedInstanceState)
-                                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                                window?.setBackgroundDrawableResource(android.R.color.transparent)
-                                setContentView(wv, android.view.ViewGroup.LayoutParams(outW, outH))
-                                window?.setLayout(outW, outH)
-                            }
-                        }
-                        presRef.set(pres)
+                    fun startDocumentLoad() {
+                        val prepared = StudioGpuEffects.injectDeterministicClockShim(
+                            html = stripped, authoredW = authoredW, authoredH = authoredH,
+                            renderW = outW, renderH = outH, transparentBg = transparentBg,
+                            disableWillChange = !usePresentation,
+                        )
+                        wv.loadDataWithBaseURL(baseUrl, prepared, "text/html", "UTF-8", null)
+                    }
+
+                    if (usePresentation && vd != null && pres != null) {
                         try {
                             pres.show()
+                            useHardwareRef.set(true)
+                            StudioGpuEffects.awaitPresentationLayoutThen(
+                                wv = wv,
+                                targetW = outW,
+                                targetH = outH,
+                                mainHandler = mainHandler,
+                                callbackToken = callbackToken,
+                                isDisposed = { disposed.get() },
+                            ) {
+                                startDocumentLoad()
+                            }
                         } catch (_: Throwable) {
                             usePresentation = false
                             useHardwareRef.set(false)
                             runCatching { pres.dismiss() }; presRef.set(null)
                             runCatching { vdRef.getAndSet(null)?.release() }
                             runCatching { readerRef.getAndSet(null)?.let { it.setOnImageAvailableListener(null, null); it.close() } }
-                            runCatching { readerThreadRef.getAndSet(null)?.quitSafely() }
+                            runCatching { copyThreadRef.getAndSet(null)?.quitSafely() }
+                            copyHandlerRef.set(null)
                             wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                            wv.setInitialScale(100)
                             wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
                             wv.layout(0, 0, outW, outH)
+                            StudioGpuEffects.applyDeterministicScale(wv)
+                            startDocumentLoad()
                         }
                     } else {
+                        useHardwareRef.set(false)
                         wv.measure(View.MeasureSpec.makeMeasureSpec(outW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(outH, View.MeasureSpec.EXACTLY))
                         wv.layout(0, 0, outW, outH)
+                        StudioGpuEffects.applyDeterministicScale(wv)
+                        startDocumentLoad()
                     }
-
-                    val prepared = StudioGpuEffects.injectDeterministicClockShim(
-                        html = stripped, authoredW = authoredW, authoredH = authoredH,
-                        renderW = outW, renderH = outH, transparentBg = transparentBg,
-                        disableWillChange = !usePresentation,
-                    )
-                    wv.loadDataWithBaseURL(baseUrl, prepared, "text/html", "UTF-8", null)
                 } catch (t: Throwable) {
                     errRef.set(t)
                     readyLatch.countDown()
@@ -1255,7 +1271,16 @@ internal object StudioStillAndPdfRenderer {
                 throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still"))
             }
             val wv = wvRef.get() ?: throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧 WebView 不可用。", stage = "still"))
-            val useHardware = useHardwareRef.get() && !transparentBg && readerRef.get() != null
+            val activePres = presRef.get()
+            val copyHandler = copyHandlerRef.get()
+            val useHardware = useHardwareRef.get() && !transparentBg && activePres != null && copyHandler != null
+
+            // Prime HardwareRenderer once so BrowserViewRenderer populates external_draw_constraints_
+            // and cc::TileManager memory budget BEFORE the first target timestamp is captured.
+            if (useHardware) {
+                awaitCommit(wv, nudge = true)
+                awaitNextViewDraw(wv)
+            }
 
             for ((idx, timeMs) in timesMs.withIndex()) {
                 errRef.get()?.let { throw DeviceActionException(DeviceDenial(DeviceDenial.ERROR, "静帧渲染失败：${it.message}", stage = "still")) }
@@ -1272,36 +1297,23 @@ internal object StudioStillAndPdfRenderer {
                 }
 
                 val bmp = if (useHardware) {
-                    var hwBmp = grabHardwareFrame(wv, if (idx == 0) 2_500L else 1_500L)
-                    if (hwBmp == null || isSolidBlackBitmap(hwBmp)) {
-                        hwBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                        Thread.sleep(150L)
-                        hwBmp = grabHardwareFrame(wv, 2_000L)
-                    }
-                    if (hwBmp != null && !isSolidBlackBitmap(hwBmp)) {
-                        hwBmp
-                    } else {
-                        hwBmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                        grabSoftwareFrame(wv, switchFromHw = true)
-                    }
+                    captureHardwareFrame(activePres!!, wv, copyHandler!!)
                 } else {
-                    grabSoftwareFrame(wv, switchFromHw = false)
+                    captureSoftwareFrame(wv)
                 }
                 onFrame(idx, timeMs, bmp)
             }
         } finally {
             disposed.set(true)
-            captureArmed.set(false)
-            frameLatchRef.getAndSet(null)?.countDown()
             mainHandler.removeCallbacksAndMessages(callbackToken)
-            synchronized(frameLock) { latestFrameBmp.getAndSet(null)?.let { if (!it.isRecycled) runCatching { it.recycle() } } }
             val cleanLatch = CountDownLatch(1)
             mainHandler.post {
                 runCatching { presRef.getAndSet(null)?.dismiss() }
                 runCatching { wvRef.getAndSet(null)?.let { it.stopLoading(); it.onPause(); it.destroy() } }
                 runCatching { vdRef.getAndSet(null)?.release() }
                 runCatching { readerRef.getAndSet(null)?.let { it.setOnImageAvailableListener(null, null); it.close() } }
-                runCatching { readerThreadRef.getAndSet(null)?.quitSafely() }
+                runCatching { copyThreadRef.getAndSet(null)?.quitSafely() }
+                copyHandlerRef.set(null)
                 cleanLatch.countDown()
             }
             cleanLatch.await(1500, TimeUnit.MILLISECONDS)
@@ -1393,44 +1405,58 @@ internal object StudioStillAndPdfRenderer {
                     val activity = PiActivityTracker.currentActivity()
                     val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                     var usePresentation = false
-                    var hostContext: Context = StudioGpuEffects.create160DpiContext(appContext)
                     var vd: VirtualDisplay? = null
+                    var pres: android.app.Presentation? = null
+                    val pdfWvHolder = AtomicReference<WebView?>(null)
 
                     if (activity != null && !activity.isFinishing && !activity.isDestroyed && dm != null) {
                         val r = ImageReader.newInstance(viewportW, 1600, PixelFormat.RGBA_8888, 2)
-                        val createdVd = dm.createVirtualDisplay(
-                            "PiStudioPdf_${System.nanoTime()}",
-                            viewportW,
-                            1600,
-                            160,
-                            r.surface,
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                        val createdVd = StudioGpuEffects.createRenderVirtualDisplay(
+                            dm, "PiStudioPdf_${System.nanoTime()}", viewportW, 1600, r.surface,
                         )
                         if (createdVd != null) {
                             vd = createdVd
                             readerRef.set(r)
                             vdRef.set(createdVd)
-                            hostContext = StudioGpuEffects.create160DpiContext(activity, createdVd.display)
+                            pres = object : android.app.Presentation(
+                                activity,
+                                createdVd.display,
+                                android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
+                            ) {
+                                override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                                    super.onCreate(savedInstanceState)
+                                    val contentWv = pdfWvHolder.get() ?: return
+                                    setContentView(contentWv, android.view.ViewGroup.LayoutParams(viewportW, 1600))
+                                    StudioGpuEffects.configurePresentationWindow(window, viewportW, 1600, translucent = false)
+                                }
+                            }
+                            presRef.set(pres)
                             usePresentation = true
                         } else {
                             runCatching { r.close() }
                         }
                     }
 
+                    val hostContext: Context = if (usePresentation && pres != null) {
+                        StudioGpuEffects.presentationWebViewContext(pres)
+                    } else {
+                        StudioGpuEffects.create160DpiContext(appContext)
+                    }
+
                     val wv = WebView(hostContext).apply {
                         setBackgroundColor(options.backgroundColor)
-                        setInitialScale(100)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
-                        settings.useWideViewPort = true
+                        settings.useWideViewPort = false
                         settings.loadWithOverviewMode = false
                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         settings.textZoom = 100
                         settings.offscreenPreRaster = true
                         setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                     }
+                    pdfWvHolder.set(wv)
                     wvRef.set(wv)
 
                     fun triggerMeasure() {
@@ -1471,34 +1497,32 @@ internal object StudioStillAndPdfRenderer {
                         }
                     }
 
-                    if (usePresentation && vd != null && activity != null) {
-                        val pres = object : android.app.Presentation(
-                            activity,
-                            vd.display,
-                            android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
-                        ) {
-                            override fun onCreate(savedInstanceState: android.os.Bundle?) {
-                                super.onCreate(savedInstanceState)
-                                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                                window?.setBackgroundDrawableResource(android.R.color.transparent)
-                                setContentView(wv, android.view.ViewGroup.LayoutParams(viewportW, 1600))
-                                window?.setLayout(viewportW, 1600)
-                            }
-                        }
-                        presRef.set(pres)
+                    val sanitizedPdfHtml = StudioGpuEffects.stripViewportMetaTags(htmlContent)
+                    if (usePresentation && vd != null && pres != null) {
                         try {
                             pres.show()
+                            StudioGpuEffects.awaitPresentationLayoutThen(
+                                wv = wv,
+                                targetW = viewportW,
+                                targetH = 1600,
+                                mainHandler = mainHandler,
+                                callbackToken = callbackToken,
+                                isDisposed = { disposed.get() },
+                            ) {
+                                wv.loadDataWithBaseURL(baseUrl, sanitizedPdfHtml, "text/html", "UTF-8", null)
+                            }
                         } catch (_: Throwable) {
                             runCatching { pres.dismiss() }
                             presRef.set(null)
                             runCatching { vdRef.getAndSet(null)?.release() }
                             runCatching { readerRef.getAndSet(null)?.close() }
-                            wv.setInitialScale(100)
                             wv.measure(
                                 View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY),
                                 View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
                             )
                             wv.layout(0, 0, viewportW, 1600)
+                            StudioGpuEffects.applyDeterministicScale(wv)
+                            wv.loadDataWithBaseURL(baseUrl, sanitizedPdfHtml, "text/html", "UTF-8", null)
                         }
                     } else {
                         wv.measure(
@@ -1506,9 +1530,9 @@ internal object StudioStillAndPdfRenderer {
                             View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
                         )
                         wv.layout(0, 0, viewportW, 1600)
+                        StudioGpuEffects.applyDeterministicScale(wv)
+                        wv.loadDataWithBaseURL(baseUrl, sanitizedPdfHtml, "text/html", "UTF-8", null)
                     }
-
-                    wv.loadDataWithBaseURL(baseUrl, htmlContent, "text/html", "UTF-8", null)
                 } catch (t: Throwable) {
                     errRef.set(t)
                     readyLatch.countDown()

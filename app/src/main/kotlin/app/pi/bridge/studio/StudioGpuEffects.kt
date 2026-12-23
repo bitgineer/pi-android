@@ -12,13 +12,16 @@ import android.hardware.display.VirtualDisplay
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Message
 import android.util.DisplayMetrics
+import android.view.Gravity
 import android.view.Surface
 import android.view.View
+import android.view.WindowManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -180,6 +183,125 @@ void main() {
         }
         base.createConfigurationContext(cfg)
     }.getOrDefault(ctx)
+
+    internal fun presentationWebViewContext(pres: android.app.Presentation): Context =
+        if (pres.context.resources.displayMetrics.densityDpi == DisplayMetrics.DENSITY_MEDIUM) {
+            pres.context
+        } else {
+            create160DpiContext(pres.context)
+        }
+
+    internal fun createRenderVirtualDisplay(
+        dm: DisplayManager,
+        name: String,
+        w: Int,
+        h: Int,
+        surface: Surface,
+    ): VirtualDisplay? = dm.createVirtualDisplay(
+        name,
+        w,
+        h,
+        DisplayMetrics.DENSITY_MEDIUM,
+        surface,
+        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
+    )
+
+    internal fun configurePresentationWindow(
+        window: android.view.Window?,
+        w: Int,
+        h: Int,
+        translucent: Boolean,
+    ) {
+        if (window == null) return
+        if (translucent) {
+            window.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
+            window.decorView.setBackgroundColor(Color.TRANSPARENT)
+        }
+        window.setBackgroundDrawableResource(android.R.color.transparent)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        window.setGravity(Gravity.TOP or Gravity.START)
+        window.setLayout(w, h)
+    }
+
+    /**
+     * Resets through 0 before applying 100% scale so Chromium `AwSettings.setInitialPageScale`
+     * always recomputes `100 / mDipScale / 100` using the WebView's finalized attached display
+     * `dipScale` (working around Chromium `AwSettings.setDipScale` not re-syncing native scale).
+     */
+    internal fun applyDeterministicScale(wv: WebView) {
+        wv.setInitialScale(0)
+        wv.setInitialScale(100)
+    }
+
+    /**
+     * Waits for a Presentation-hosted WebView to finish its async `ViewRootImpl.performTraversals()`
+     * attach + layout at `(targetW, targetH)` BEFORE applying initial scale and loading HTML.
+     * Prevents scripts from seeing `window.innerWidth === 0` (e.g. falling back to 1920x1080 on 4K)
+     * and guarantees `AwContents.onAttachedToWindow` has finalized `mDipScale` before `setInitialScale(100)`.
+     */
+    internal fun awaitPresentationLayoutThen(
+        wv: WebView,
+        targetW: Int,
+        targetH: Int,
+        mainHandler: Handler,
+        callbackToken: Any,
+        isDisposed: () -> Boolean,
+        onReady: () -> Unit,
+    ) {
+        val fired = AtomicBoolean(false)
+        var layoutListener: View.OnLayoutChangeListener? = null
+        fun complete(forceMeasure: Boolean) {
+            if (!fired.compareAndSet(false, true)) return
+            layoutListener?.let { runCatching { wv.removeOnLayoutChangeListener(it) } }
+            layoutListener = null
+            if (isDisposed()) return
+            if (forceMeasure && (wv.width != targetW || wv.height != targetH)) {
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(targetW, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(targetH, View.MeasureSpec.EXACTLY),
+                )
+                wv.layout(0, 0, targetW, targetH)
+            }
+            applyDeterministicScale(wv)
+            onReady()
+        }
+        if (wv.isAttachedToWindow && wv.width == targetW && wv.height == targetH) {
+            complete(forceMeasure = false)
+            return
+        }
+        layoutListener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (v.isAttachedToWindow && v.width == targetW && v.height == targetH) {
+                val msg = Message.obtain(mainHandler) { complete(forceMeasure = false) }
+                msg.obj = callbackToken
+                mainHandler.sendMessage(msg)
+            }
+        }
+        wv.addOnLayoutChangeListener(layoutListener)
+        wv.requestLayout()
+        val timeoutMsg = Message.obtain(mainHandler) { complete(forceMeasure = true) }
+        timeoutMsg.obj = callbackToken
+        mainHandler.sendMessageDelayed(timeoutMsg, 400L)
+    }
+
+    private val VIEWPORT_META_REGEX = Regex(
+        """<meta\b[^>]*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)[^>]*>""",
+        setOf(RegexOption.IGNORE_CASE),
+    )
+
+    internal fun stripViewportMetaTags(html: String): String =
+        VIEWPORT_META_REGEX.replace(html, "")
 
     class WebViewOesCompositeEffect(
         private val html: String,
@@ -444,13 +566,15 @@ void main() {
                     fun createConfiguredWebView(hostCtx: Context, software: Boolean): WebView =
                         WebView(hostCtx).apply {
                             setBackgroundColor(if (transparentBackground) Color.TRANSPARENT else Color.BLACK)
-                            setInitialScale(100)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.mediaPlaybackRequiresUserGesture = false
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
-                            settings.useWideViewPort = true
+                            // useWideViewPort=false guarantees Chromium's AdjustForAndroidWebViewQuirks
+                            // resolves layout viewport identically to (w, h) with 1 CSS px == 1 output px
+                            // (no 980px fallback width, no <meta viewport> clamping to 1920x1080).
+                            settings.useWideViewPort = false
                             settings.loadWithOverviewMode = false
                             settings.cacheMode = WebSettings.LOAD_NO_CACHE
                             settings.textZoom = 100
@@ -529,18 +653,53 @@ void main() {
                     // Step 1: Hardware-first VirtualDisplay + Presentation setup on UI thread
                     val setupLatch = CountDownLatch(1)
                     val needsAlphaProbe = AtomicBoolean(false)
+                    fun loadInitialDocument(targetWv: WebView) {
+                        try {
+                            // If first transparent render in process on Hardware VirtualDisplay, run 1ms GPU alpha probe.
+                            // A 2x2 corner dot guarantees a non-empty Chromium damage rect (so SurfaceTexture ALWAYS
+                            // delivers a frame) while sitting far outside the 4x4 FBO GL_NEAREST sample points (12.5%+).
+                            if (transparentBackground && !useBitmapAlphaOverlay && cachedVirtualDisplayPreservesAlpha == null) {
+                                needsAlphaProbe.set(true)
+                                probePhase.set(true)
+                                synchronized(frameLock) { frameAvailable.set(false) }
+                                targetWv.loadDataWithBaseURL(
+                                    baseUrl,
+                                    "<!doctype html><html><head><style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent!important;}</style></head><body><div style=\"position:fixed;left:0;top:0;width:2px;height:2px;background:#0f0;\"></div></body></html>",
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            } else {
+                                val preparedHtml = injectDeterministicClockShim(
+                                    html = strippedHtml,
+                                    authoredW = authoredWidth,
+                                    authoredH = authoredHeight,
+                                    renderW = w,
+                                    renderH = h,
+                                    transparentBg = transparentBackground,
+                                    disableWillChange = useBitmapAlphaOverlay,
+                                    reportDirtyBand = useBitmapAlphaOverlay,
+                                )
+                                targetWv.loadDataWithBaseURL(baseUrl, preparedHtml, "text/html", "UTF-8", null)
+                            }
+                        } catch (t: Throwable) {
+                            loadError.set(t)
+                            signalReady()
+                        } finally {
+                            setupLatch.countDown()
+                        }
+                    }
+
                     postMainDelayed(0L) {
+                        var deferredLoad = false
                         try {
                             val preferAlphaBitmap = shouldUseSoftwareAlphaSurface(transparentBackground)
                             val dm = if (preferAlphaBitmap) null else ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-                            val vd = dm?.createVirtualDisplay(
-                                "PiStudioOes_${System.nanoTime()}",
-                                w,
-                                h,
-                                160,
-                                surface,
-                                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
-                            )
+                            val vd = if (dm != null) {
+                                createRenderVirtualDisplay(dm, "PiStudioOes_${System.nanoTime()}", w, h, surface)
+                            } else {
+                                null
+                            }
                             val activity = PiActivityTracker.currentActivity()
                             val presContext: Context? = when {
                                 vd == null -> null
@@ -548,10 +707,10 @@ void main() {
                                 else -> null
                             }
                             var wv: WebView
+                            var usingPresentation = false
                             if (!preferAlphaBitmap && vd != null && presContext != null) {
                                 virtualDisplayRef.set(vd)
-                                val displayCtx = create160DpiContext(presContext, vd.display)
-                                val hwWv = createConfiguredWebView(displayCtx, software = false)
+                                val hwWvHolder = AtomicReference<WebView?>(null)
                                 val pres = object : android.app.Presentation(
                                     presContext,
                                     vd.display,
@@ -559,18 +718,18 @@ void main() {
                                 ) {
                                     override fun onCreate(savedInstanceState: android.os.Bundle?) {
                                         super.onCreate(savedInstanceState)
-                                        window?.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
-                                        window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                                        window?.setBackgroundDrawableResource(android.R.color.transparent)
-                                        window?.decorView?.setBackgroundColor(Color.TRANSPARENT)
-                                        setContentView(hwWv, android.view.ViewGroup.LayoutParams(w, h))
-                                        window?.setLayout(w, h)
+                                        val contentWv = hwWvHolder.get() ?: return
+                                        setContentView(contentWv, android.view.ViewGroup.LayoutParams(w, h))
+                                        configurePresentationWindow(window, w, h, translucent = true)
                                     }
                                 }
+                                val hwWv = createConfiguredWebView(presentationWebViewContext(pres), software = false)
+                                hwWvHolder.set(hwWv)
                                 presentationRef.set(pres)
                                 synchronized(frameLock) { frameAvailable.set(false) }
                                 wv = try {
                                     pres.show()
+                                    usingPresentation = true
                                     hwWv
                                 } catch (_: Throwable) {
                                     useBitmapAlphaOverlay = true
@@ -591,38 +750,25 @@ void main() {
                             }
                             webViewRef.set(wv)
 
-                            // If first transparent render in process on Hardware VirtualDisplay, run 1ms GPU alpha probe.
-                            // A 2x2 corner dot guarantees a non-empty Chromium damage rect (so SurfaceTexture ALWAYS
-                            // delivers a frame) while sitting far outside the 4x4 FBO GL_NEAREST sample points (12.5%+).
-                            if (transparentBackground && !useBitmapAlphaOverlay && cachedVirtualDisplayPreservesAlpha == null) {
-                                needsAlphaProbe.set(true)
-                                probePhase.set(true)
-                                synchronized(frameLock) { frameAvailable.set(false) }
-                                wv.loadDataWithBaseURL(
-                                    baseUrl,
-                                    "<!doctype html><html><head><style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent!important;}</style></head><body><div style=\"position:fixed;left:0;top:0;width:2px;height:2px;background:#0f0;\"></div></body></html>",
-                                    "text/html",
-                                    "UTF-8",
-                                    null,
-                                )
+                            if (usingPresentation) {
+                                deferredLoad = true
+                                awaitPresentationLayoutThen(
+                                    wv = wv,
+                                    targetW = w,
+                                    targetH = h,
+                                    mainHandler = mainHandler,
+                                    callbackToken = callbackToken,
+                                    isDisposed = { released.get() },
+                                ) {
+                                    loadInitialDocument(wv)
+                                }
                             } else {
-                                val preparedHtml = injectDeterministicClockShim(
-                                    html = strippedHtml,
-                                    authoredW = authoredWidth,
-                                    authoredH = authoredHeight,
-                                    renderW = w,
-                                    renderH = h,
-                                    transparentBg = transparentBackground,
-                                    disableWillChange = useBitmapAlphaOverlay,
-                                    reportDirtyBand = useBitmapAlphaOverlay,
-                                )
-                                wv.loadDataWithBaseURL(baseUrl, preparedHtml, "text/html", "UTF-8", null)
+                                loadInitialDocument(wv)
                             }
                         } catch (t: Throwable) {
                             loadError.set(t)
                             signalReady()
-                        } finally {
-                            setupLatch.countDown()
+                            if (!deferredLoad) setupLatch.countDown()
                         }
                     }
 
@@ -737,6 +883,7 @@ void main() {
                     val hSpec = View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
                     wv.measure(wSpec, hSpec)
                     wv.layout(0, 0, w, h)
+                    applyDeterministicScale(wv)
                 }
 
                 private fun paintWebViewToBitmap(wv: WebView, bandTop: Int, bandBottom: Int) {
@@ -842,15 +989,17 @@ void main() {
                                     hasRenderedOverlayFrame = true
                                     jsLatch.countDown()
                                 } else {
-                                    // Hardware VirtualDisplay: wait for Chromium compositor commit via official
-                                    // WebView.postVisualStateCallback (with 150ms watchdog) instead of redundant VSync.
+                                    // Hardware VirtualDisplay: wait for Chromium compositor activation
+                                    // (`DidActivate()`), then clear any pre-commit OES flag and trigger
+                                    // `wv.invalidate()` so SurfaceTexture delivers the newly activated frame.
                                     val committed = AtomicBoolean(false)
                                     fun onCommitted() {
                                         if (committed.compareAndSet(false, true)) {
+                                            frameAvailable.set(false)
+                                            runCatching { wv.invalidate() }
                                             jsLatch.countDown()
                                         }
                                     }
-                                    wv.invalidate()
                                     postMainDelayed(150L) { onCommitted() }
                                     try {
                                         wv.postVisualStateCallback(
@@ -1671,11 +1820,12 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
 })();
 </script>
 """.trimIndent()
-        val headClose = html.indexOf("</head>", ignoreCase = true)
+        val sanitizedHtml = stripViewportMetaTags(html)
+        val headClose = sanitizedHtml.indexOf("</head>", ignoreCase = true)
         return if (headClose >= 0) {
-            html.substring(0, headClose) + shim + html.substring(headClose)
+            sanitizedHtml.substring(0, headClose) + shim + sanitizedHtml.substring(headClose)
         } else {
-            "<!doctype html><html><head>$shim</head><body>$html</body></html>"
+            "<!doctype html><html><head>$shim</head><body>$sanitizedHtml</body></html>"
         }
     }
 

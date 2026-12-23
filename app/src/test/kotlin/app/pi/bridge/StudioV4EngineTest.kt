@@ -1872,5 +1872,40 @@ class StudioV4EngineTest {
         val irDistort = StudioTimelineIr.compileHyperFramesHtml(html1080, overrides = JSONObject().put("width", 1080).put("height", 1920))
         assertTrue(irDistort.issues.any { it.severity == "warning" && it.rule == "dimension-mismatch" })
     }
+
+    @Test
+    fun `stripViewportMetaTags neutralizes author viewport meta tags while preserving other metadata for native 4K`() {
+        val native4kWithViewport = """
+            <!doctype html>
+            <html>
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0">
+              <meta content="width=1920, height=1080" name='viewport' />
+              <meta name="description" content="4K scene">
+            </head>
+            <body data-composition-id="three-4k" data-width="3840" data-height="2160" data-duration="5s">
+              <canvas id="c"></canvas>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val shimmed = StudioGpuEffects.injectDeterministicClockShim(
+            html = native4kWithViewport,
+            authoredW = 3840,
+            authoredH = 2160,
+            renderW = 3840,
+            renderH = 2160,
+            transparentBg = false,
+        )
+        assertFalse(shimmed.contains("width=device-width"))
+        assertFalse(shimmed.contains("width=1920"))
+        assertTrue(shimmed.contains("""<meta charset="utf-8">"""))
+        assertTrue(shimmed.contains("""<meta name="description" content="4K scene">"""))
+        assertTrue(shimmed.contains("html{margin:0!important;padding:0!important;width:3840px!important;height:2160px!important;"))
+        assertTrue(shimmed.contains("body{margin:0!important;padding:0!important;width:3840px!important;height:2160px!important;"))
+        assertFalse(shimmed.contains("transform:scale("))
+    }
 }
+
 
