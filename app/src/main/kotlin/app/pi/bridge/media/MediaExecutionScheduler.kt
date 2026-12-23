@@ -1,8 +1,10 @@
 package app.pi.bridge.media
 
 import android.content.Context
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.net.Uri
+import app.pi.bridge.DeviceActionException
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -12,7 +14,9 @@ import android.os.Process
 import android.provider.MediaStore
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
@@ -20,6 +24,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
@@ -197,14 +202,65 @@ object MediaExecutionScheduler {
         }
     }
 
-    fun isHwFrameExtractorMimeBlacklisted(mime: String?): Boolean {
+    private val CONTAINER_VIDEO_MIMES = setOf(
+        "video/mp4",
+        "video/x-matroska",
+        "video/quicktime",
+        "video/webm",
+        "video/3gpp",
+        "video/3gpp2",
+        "video/avi",
+        "video/x-msvideo",
+        "video/mp2ts",
+        "video/mp2p",
+        "video/mpeg",
+        "video/ogg",
+        "application/mp4",
+        "application/octet-stream",
+    )
+
+    /**
+     * Returns true when [mime] is a container MIME (e.g. `video/mp4`) rather than an elementary
+     * video codec MIME (e.g. `video/avc`, `video/hevc`, `video/av01`). Container MIMEs must never
+     * be placed on [hwSeekUnsupportedMimes], or a single bad MP4 would poison all H.264/HEVC MP4s.
+     */
+    internal fun isContainerVideoMime(mime: String?): Boolean {
         val norm = mime?.trim()?.lowercase().orEmpty()
-        return norm.isNotEmpty() && hwSeekUnsupportedMimes.contains(norm)
+        return norm.isEmpty() || !norm.startsWith("video/") || CONTAINER_VIDEO_MIMES.contains(norm)
+    }
+
+    /**
+     * Returns true only for genuine hardware codec/GL decode failures that merit blacklisting the
+     * elementary codec MIME; transient timeouts, cancellations, permission, and I/O errors return false.
+     */
+    internal fun isBlacklistableDecodeError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is TimeoutException ||
+                cur is InterruptedException ||
+                cur is CancellationException ||
+                cur is SecurityException ||
+                cur is FileNotFoundException ||
+                cur is DeviceActionException
+            ) {
+                return false
+            }
+            cur = cur.cause
+            depth++
+        }
+        return true
+    }
+
+    fun isHwFrameExtractorMimeBlacklisted(mime: String?): Boolean {
+        if (isContainerVideoMime(mime)) return false
+        val norm = mime!!.trim().lowercase()
+        return hwSeekUnsupportedMimes.contains(norm)
     }
 
     fun markHwFrameExtractorMimeUnsupported(mime: String?) {
-        val norm = mime?.trim()?.lowercase().orEmpty()
-        if (norm.isNotEmpty()) hwSeekUnsupportedMimes.add(norm)
+        if (isContainerVideoMime(mime)) return
+        hwSeekUnsupportedMimes.add(mime!!.trim().lowercase())
     }
 
     /**
@@ -237,6 +293,8 @@ object MediaExecutionScheduler {
 
     fun <T> submitLight(task: Callable<T>): Future<T> = lightPool.submit(task)
 
+    fun <T> submitJob(task: Callable<T>): Future<T> = jobPool.submit(task)
+
     // --------------------------------------------------- Thermal & Codec Capacity ----
 
     internal fun shouldUseSingleVideoLane(context: Context?): Boolean {
@@ -262,31 +320,78 @@ object MediaExecutionScheduler {
         return throttled
     }
 
+    internal data class DecoderInstanceProbe(
+        val name: String,
+        val mimeType: String,
+        val isEncoder: Boolean,
+        val isHardware: Boolean,
+        val isSecure: Boolean,
+        val maxInstances: Int,
+    )
+
+    /**
+     * Pure-JVM decoder capacity aggregator: excludes encoders, software codecs, and DRM `.secure`
+     * decoders (which commonly advertise only 1..4 instances and would falsely lock normal playback
+     * to a single video lane). Takes the best non-secure HW decoder per primary MIME (`video/avc`,
+     * `video/hevc`), then returns the conservative minimum across present primary MIMEs.
+     */
+    internal fun computeEffectiveVideoDecoderCapacity(candidates: List<DecoderInstanceProbe>): Int {
+        val maxByMime = HashMap<String, Int>(2)
+        for (c in candidates) {
+            if (c.isEncoder || !c.isHardware || c.isSecure) continue
+            val lowerName = c.name.trim().lowercase()
+            if (lowerName.endsWith(".secure") || lowerName.contains(".secure.")) continue
+            val normMime = c.mimeType.trim().lowercase()
+            if (normMime != "video/avc" && normMime != "video/hevc") continue
+            if (c.maxInstances <= 0) continue
+            val prev = maxByMime[normMime] ?: 0
+            if (c.maxInstances > prev) {
+                maxByMime[normMime] = c.maxInstances
+            }
+        }
+        return maxByMime.values.minOrNull() ?: 0
+    }
+
     private fun queryPrimaryDecoderMaxInstances(): Int {
         val cached = cachedMaxCodecInstances
         if (cached >= 0) return cached
         val probed = runCatching {
-            var minCap = Int.MAX_VALUE
+            val candidates = ArrayList<DecoderInstanceProbe>(16)
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in list.codecInfos) {
                 if (info.isEncoder) continue
-                val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isHardwareAccelerated else {
-                    val n = info.name.lowercase()
-                    !n.startsWith("omx.google.") && !n.startsWith("c2.android.")
+                val lowerName = info.name.lowercase()
+                val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    !lowerName.startsWith("omx.google.") && !lowerName.startsWith("c2.android.")
                 }
                 if (!hw) continue
                 for (type in info.supportedTypes) {
                     if (type.equals("video/avc", ignoreCase = true) || type.equals("video/hevc", ignoreCase = true)) {
-                        val maxInst = runCatching {
-                            info.getCapabilitiesForType(type).maxSupportedInstances
-                        }.getOrDefault(0)
-                        if (maxInst > 0 && maxInst < minCap) {
-                            minCap = maxInst
+                        val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull() ?: continue
+                        val isSecure = lowerName.endsWith(".secure") ||
+                            lowerName.contains(".secure.") ||
+                            runCatching {
+                                caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
+                            }.getOrDefault(false)
+                        val maxInst = runCatching { caps.maxSupportedInstances }.getOrDefault(0)
+                        if (maxInst > 0) {
+                            candidates.add(
+                                DecoderInstanceProbe(
+                                    name = info.name,
+                                    mimeType = type,
+                                    isEncoder = false,
+                                    isHardware = true,
+                                    isSecure = isSecure,
+                                    maxInstances = maxInst,
+                                ),
+                            )
                         }
                     }
                 }
             }
-            if (minCap == Int.MAX_VALUE) 0 else minCap
+            computeEffectiveVideoDecoderCapacity(candidates)
         }.getOrDefault(0)
         cachedMaxCodecInstances = probed
         return probed
@@ -332,21 +437,23 @@ object MediaExecutionScheduler {
         return null
     }
 
-    /** Reads MediaStore version + generation token for zero-cost `albums`/`stats` cache invalidation. */
-    fun mediaStoreStamp(context: Context, volume: String = MediaStore.VOLUME_EXTERNAL): String {
-        val version = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                MediaStore.getVersion(context, volume)
-            } else {
-                MediaStore.getVersion(context)
-            }
-        }.getOrDefault("")
-        val gen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { MediaStore.getGeneration(context, volume) }.getOrDefault(-1L)
-        } else {
-            -1L
-        }
+    /**
+     * Reads MediaStore version + monotonic generation token (API 30+) for zero-cost, always-fresh
+     * `albums`/`stats` caching. Returns `null` on API < 30 (where `getGeneration` is unavailable
+     * and `getVersion` does not change on photo/video writes) so callers bypass stale caching.
+     */
+    fun mediaStoreStamp(context: Context, volume: String = MediaStore.VOLUME_EXTERNAL): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val gen = runCatching { MediaStore.getGeneration(context, volume) }.getOrDefault(-1L)
+        if (gen < 0L) return null
+        val version = runCatching { MediaStore.getVersion(context, volume) }.getOrDefault("")
         return "$volume|$version|$gen"
+    }
+
+    /** Actively invalidates `albums`/`stats` caches immediately after gallery writes (`save`). */
+    fun invalidateGalleryCaches() {
+        albumsCache.clear()
+        statsCache.clear()
     }
 
     fun getCachedInspect(fingerprint: String): JSONObject? =

@@ -248,7 +248,16 @@ test("CLI upstream parity: init, docs, info, multi-timestamp still, --target-siz
 			const body = JSON.parse(raw || "{}");
 			requests.push({ url: req.url, body });
 			res.writeHead(200, { "Content-Type": "application/json" });
-			res.end(JSON.stringify({ ok: true, outputPath: body.outputPath || join(dir, "mock.png"), timeMs: body.timeMs }));
+			if (Array.isArray(body.timesMs)) {
+				res.end(JSON.stringify({
+					ok: true,
+					count: body.timesMs.length,
+					outputDir: body.outputDir,
+					frames: body.timesMs.map((tMs, i) => ({ timeMs: tMs, outputPath: body.outputPaths?.[i] })),
+				}));
+			} else {
+				res.end(JSON.stringify({ ok: true, outputPath: body.outputPath || join(dir, "mock.png"), timeMs: body.timeMs }));
+			}
 		});
 	});
 	await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -297,12 +306,14 @@ test("CLI upstream parity: init, docs, info, multi-timestamp still, --target-siz
 		);
 		assert.equal(multiStill.ok, true);
 		assert.equal(multiStill.count, 3);
-		assert.deepEqual(
-			requests.slice(-3).map((r) => r.body.timeMs),
-			[500, 1500, 3000],
-		);
-		assert.match(requests[requests.length - 3].body.outputPath, /frame-00-at-0\.5s\.png$/);
-		assert.match(requests[requests.length - 1].body.outputPath, /frame-02-at-3s\.png$/);
+		const batchStillReq = requests[requests.length - 1];
+		assert.equal(batchStillReq.url, "/app/studio/still");
+		assert.deepEqual(batchStillReq.body.timesMs, [500, 1500, 3000]);
+		assert.equal("timeMs" in batchStillReq.body, false);
+		assert.equal("outputPath" in batchStillReq.body, false);
+		assert.equal(batchStillReq.body.outputDir, stillsDir);
+		assert.match(batchStillReq.body.outputPaths[0], /frame-00-at-0\.5s\.png$/);
+		assert.match(batchStillReq.body.outputPaths[2], /frame-02-at-3s\.png$/);
 
 		// 5. `--target-size-mb` & `--vars` forwarded cleanly to `/app/studio/render`
 		await execFileAsync(

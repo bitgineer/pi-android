@@ -19,10 +19,14 @@ import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
+import java.io.FileNotFoundException
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.max
@@ -301,5 +305,78 @@ class MediaHardwareV2Test {
         assertNull(MediaLibraryEngine.parseIso6709Location("+0.0000+0.0000/"))
         assertNull(MediaLibraryEngine.parseIso6709Location("invalid"))
         assertNull(MediaLibraryEngine.parseIso6709Location(null))
+    }
+
+    @Test
+    fun `FrameExtractor MIME blacklist rejects container MIMEs and transient timeout errors`() {
+        for (containerMime in listOf("video/mp4", "video/x-matroska", "video/quicktime", "video/webm", "application/mp4", "")) {
+            assertTrue("Expected container MIME: $containerMime", MediaExecutionScheduler.isContainerVideoMime(containerMime))
+            MediaExecutionScheduler.markHwFrameExtractorMimeUnsupported(containerMime)
+            assertFalse(
+                "Container MIME $containerMime must never poison hardware blacklist",
+                MediaExecutionScheduler.isHwFrameExtractorMimeBlacklisted(containerMime),
+            )
+        }
+        assertFalse(MediaExecutionScheduler.isContainerVideoMime("video/av01"))
+        assertFalse(MediaExecutionScheduler.isContainerVideoMime("video/hevc"))
+
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(TimeoutException("frame timeout")))
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(ExecutionException(TimeoutException("wrapped"))))
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(InterruptedException()))
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(CancellationException()))
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(SecurityException("denied")))
+        assertFalse(MediaExecutionScheduler.isBlacklistableDecodeError(FileNotFoundException("missing")))
+        assertTrue(MediaExecutionScheduler.isBlacklistableDecodeError(IllegalStateException("MediaCodec configure failed")))
+        assertTrue(MediaExecutionScheduler.isBlacklistableDecodeError(RuntimeException("EGL error")))
+    }
+
+    @Test
+    fun `computeEffectiveVideoDecoderCapacity excludes secure DRM and software decoders`() {
+        val probes = listOf(
+            // Real SoC hardware decoders (16 instances)
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.avc.decoder", "video/avc", false, true, false, 16),
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.hevc.decoder", "video/hevc", false, true, false, 16),
+            // DRM .secure decoders commonly report only 2 instances — must be ignored!
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.avc.decoder.secure", "video/avc", false, true, true, 2),
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.hevc.decoder.secure", "video/hevc", false, true, false, 2),
+            // Low-instance auxiliary HW decoder must not hide the primary 16-instance decoder
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.avc.decoder.low_latency", "video/avc", false, true, false, 4),
+            // Encoders and software decoders must be ignored
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.qti.avc.encoder", "video/avc", true, true, false, 2),
+            MediaExecutionScheduler.DecoderInstanceProbe("c2.android.avc.decoder", "video/avc", false, false, false, 32),
+        )
+        assertEquals(16, MediaExecutionScheduler.computeEffectiveVideoDecoderCapacity(probes))
+
+        val tightDevice = listOf(
+            MediaExecutionScheduler.DecoderInstanceProbe("omx.mtk.video.decoder.avc", "video/avc", false, true, false, 4),
+            MediaExecutionScheduler.DecoderInstanceProbe("omx.mtk.video.decoder.hevc", "video/hevc", false, true, false, 3),
+        )
+        assertEquals(3, MediaExecutionScheduler.computeEffectiveVideoDecoderCapacity(tightDevice))
+        assertEquals(0, MediaExecutionScheduler.computeEffectiveVideoDecoderCapacity(emptyList()))
+    }
+
+    @Test
+    fun `MediaAnalyzerEngine duration guard, matcher exhaustion, and gallery cache invalidation work cleanly`() {
+        assertFalse(MediaAnalyzerEngine.shouldUseSinglePassForVideoDuration(0L))
+        assertTrue(MediaAnalyzerEngine.shouldUseSinglePassForVideoDuration(1L))
+        assertTrue(MediaAnalyzerEngine.shouldUseSinglePassForVideoDuration(MediaAnalyzerEngine.UNIFIED_SINGLE_PASS_MAX_DURATION_MS))
+        assertFalse(MediaAnalyzerEngine.shouldUseSinglePassForVideoDuration(MediaAnalyzerEngine.UNIFIED_SINGLE_PASS_MAX_DURATION_MS + 1L))
+        assertFalse(MediaAnalyzerEngine.shouldUseSinglePassForVideoDuration(1_800_000L))
+
+        val matcher = TargetTimestampMatcher(longArrayOf(1_000_000L, 2_000_000L))
+        assertFalse(matcher.isExhausted())
+        assertTrue(matcher.shouldKeep(1_000_000L))
+        assertFalse(matcher.isExhausted())
+        assertTrue(matcher.shouldKeep(2_000_000L))
+        assertTrue(matcher.isExhausted())
+
+        MediaExecutionScheduler.putCachedAlbums("k_inv", JSONObject().put("albums", 2))
+        MediaExecutionScheduler.putCachedStats("s_inv", JSONObject().put("totalCount", 10))
+        MediaExecutionScheduler.putCachedInspect("fp_inv", JSONObject().put("kind", "video"))
+        MediaExecutionScheduler.invalidateGalleryCaches()
+        assertNull(MediaExecutionScheduler.getCachedAlbums("k_inv"))
+        assertNull(MediaExecutionScheduler.getCachedStats("s_inv"))
+        assertNotNull(MediaExecutionScheduler.getCachedInspect("fp_inv"))
+        MediaExecutionScheduler.clearCaches(aggressive = true)
     }
 }

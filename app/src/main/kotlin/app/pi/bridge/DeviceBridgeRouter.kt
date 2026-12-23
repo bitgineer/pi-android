@@ -130,6 +130,7 @@ class DeviceBridgeRouter(
                 MediaLibraryEngine.listAlbums(
                     context = context,
                     type = optNullableString(params, "type") ?: "all",
+                    volume = optNullableString(params, "volume"),
                 )
             }
             "/app/media/inspect" -> withCapability(DeviceCapability.MediaLibrary) {

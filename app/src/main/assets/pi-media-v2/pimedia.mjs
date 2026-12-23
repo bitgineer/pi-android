@@ -622,10 +622,10 @@ export async function buildStudioBody(target, flags, readFileFn = readFile) {
 const HELP_MAP = {
 	media: [
 		"pimedia media <subcommand> [source] [flags]",
-		"  browse [--type all|image|video|audio] [--query q] [--album a] [--favorite] [--limit 16] [--cols 4] [--width 240] [--out file]",
-		"  list|find [--type all|image|video|audio] [--query q] [--album a] [--favorite] [--after sec] [--before sec] [--since-generation n] [--volume name] [--limit 40]",
+		"  browse [--type all|visual|image|video|audio] [--query q] [--album a] [--favorite] [--volume name] [--limit 16] [--cols 4] [--width 240] [--out file]",
+		"  list|find [--type all|visual|image|video|audio] [--query q] [--album a] [--favorite] [--after sec] [--before sec] [--since-generation n] [--volume name] [--limit 40]",
 		"  stats [--volume name]",
-		"  albums [--type all|image|video|audio]",
+		"  albums [--type all|image|video|audio] [--volume name]",
 		"  thumbnail <source...> [--width 320] [--out dir]",
 		"  probe|inspect <source...>",
 		"  analyze <source> [--include inspect,strip,scene_cuts,audio] [--buckets 12] [--width 240] [--out file]",
@@ -633,7 +633,7 @@ const HELP_MAP = {
 		"  strip <source> [--buckets 12] [--beat-aligned] [--exact] [--cols 4] [--width 240] [--out file]",
 		"  contact-sheet <source...> [--cols 4] [--rows 3] [--frames-per-source 6] [--width 320] [--out file]",
 		"  scene-cuts <source> [--sheet] [--out file]",
-		"  scan <source> [--step 100|everyFrame] [--max-samples 180]",
+		"  scan <source> [--step 100|0] [--max-samples 180]   (0 or everyFrame scans every frame)",
 		"  analyze-audio <source...> [--no-beats] [--timeline] [--max-timeline-points 120] [--full] [--speech-mode auto|energy]",
 		"  exif <source> [--strip] [--in-place] [--out file]   (omit --strip to read EXIF)",
 		"  import <uri> [--out path]",
@@ -1059,6 +1059,7 @@ export async function main(rawArgs = process.argv.slice(2)) {
 					beforeSec: parseNumberFlag(flags.before ?? flags.beforeSec, "before"),
 					favoriteOnly: Boolean(flags.favorite || flags.favoriteOnly),
 					sinceGeneration: parseNumberFlag(flags["since-generation"] ?? flags.sinceGeneration, "since-generation"),
+					volume: flags.volume,
 					columns: flags.cols !== undefined || flags.columns !== undefined ? parseNumberFlag(flags.cols ?? flags.columns, "cols") : 0,
 					tileWidth: flags.width !== undefined ? parseNumberFlag(flags.width, "width") : 240,
 					outputPath: flags.out ? resolve(String(flags.out)) : undefined,
@@ -1072,7 +1073,7 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "albums") {
-			console.log(JSON.stringify(await call("/app/media/albums", { type: flags.type || "all" }), null, 2));
+			console.log(JSON.stringify(await call("/app/media/albums", compactObject({ type: flags.type || "all", volume: flags.volume })), null, 2));
 			return;
 		}
 		if (sub === "thumbnail" || sub === "thumb" || sub === "thumbnails") {
@@ -1199,7 +1200,7 @@ export async function main(rawArgs = process.argv.slice(2)) {
 			return;
 		}
 		if (sub === "scan") {
-			const source = requireSource(pos, "pimedia media scan <source> [--step 100|everyFrame] [--max-samples 180]");
+			const source = requireSource(pos, "pimedia media scan <source> [--step 100|0] [--max-samples 180]");
 			const stepMs =
 				flags.step === undefined
 					? 100
