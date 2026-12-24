@@ -65,7 +65,7 @@ class RuntimeFacts(
         val termuxSystemBytes: Long,
         /** Durable user data preserved across rebuilds across both systems (`~/.pi`, `projects`, `persist`). */
         val userDataBytes: Long,
-        /** Safely cleanable caches across both systems (V8/jiti caches, apt/npm download caches, scratch, updates). */
+        /** Safely cleanable caches across both systems (apt/npm download caches, scratch, updates; excludes warm V8/jiti compile caches preserved by default). */
         val cleanableCacheBytes: Long,
         val compileCacheBytes: Long,
         val pkgCacheBytes: Long,
@@ -120,7 +120,7 @@ class RuntimeFacts(
             engineStartupMs = PiEngineSession.lastServingMs,
             wakeLockHeld = PiEngineService.isWakeLockHeld(),
             serviceRunning = PiEngineService.isRunning(),
-            ubuntuUnpacked = paths.rootfs.isDirectory,
+            ubuntuUnpacked = isUbuntuUnpacked(),
             ubuntuReady = ubuntuLayout.isRuntimeReady() && ubuntuLayout.isEngineInstalled(),
             termuxInstalled = TermuxBootstrapInstaller.isInstalled(paths.termux),
             termuxReady = TermuxProvisioner.isReady(paths.termux),
@@ -130,6 +130,12 @@ class RuntimeFacts(
             termuxStampRevision = termuxStamp,
         )
     }
+
+    private fun isUbuntuUnpacked(): Boolean =
+        paths.stampFile().isFile ||
+            File(paths.rootfs, "usr").isDirectory ||
+            File(paths.rootfs, "opt/node").isDirectory ||
+            File(paths.rootfs, "opt/pi").isDirectory
 
     fun read(
         system: GuestSystem = paths.activeSystem,
@@ -236,7 +242,9 @@ class RuntimeFacts(
         val compileBytes = ubuntuCompile + termuxCompile
         val pkgCacheBytes = ubuntuPkg + termuxPkg
         val scratchCacheBytes = ubuntuScratch + sharedUpdates
-        val cleanableBytes = compileBytes + pkgCacheBytes + scratchCacheBytes
+        // Default safe cleanup preserves warm V8/jiti compile caches so clearing junk never slows
+        // down subsequent cold boots; `cleanableCacheBytes` matches exact bytes cleared by default.
+        val cleanableBytes = pkgCacheBytes + scratchCacheBytes
         val userBytes = ubuntuUser + termuxUser + sharedPersist
 
         val ubuntuTotal = ubuntuSys + ubuntuUser + ubuntuCompile + ubuntuPkg + ubuntuScratch
@@ -267,12 +275,15 @@ class RuntimeFacts(
     }
 
     /**
-     * Safely remove volatile caches across BOTH Ubuntu and Termux without following symlinks and
-     * without touching durable user data (`~/.pi/agent`, `projects`, `persist`) or installed packages.
+     * Safely remove volatile junk caches across BOTH Ubuntu and Termux without following symlinks
+     * and without touching durable user data (`~/.pi/agent`, `projects`, `persist`) or installed
+     * packages. Warm V8/jiti compile caches are preserved by default (`includeCompileCaches = false`)
+     * so cache cleanup never regresses engine startup speed.
      */
     fun clearSafeCaches(
         appCacheDir: File? = null,
         sweepProrootConfigs: () -> Int = { 0 },
+        includeCompileCaches: Boolean = false,
         stat: (String) -> RuntimeUsage.Stat? = ::allocatedStat,
     ): CacheCleanResult {
         var freed = 0L
@@ -294,18 +305,22 @@ class RuntimeFacts(
         }
 
         // --- Ubuntu caches ---
-        removeTreeNoFollow(File(paths.rootfs, COMPILE_CACHE_REL))
-        removeTreeNoFollow(File(paths.rootfs, JITI_ACCEL_CACHE_REL))
-        removeTreeNoFollow(File(paths.rootfs, JITI_LEGACY_CACHE_REL))
+        if (includeCompileCaches) {
+            removeTreeNoFollow(File(paths.rootfs, COMPILE_CACHE_REL))
+            removeTreeNoFollow(File(paths.rootfs, JITI_ACCEL_CACHE_REL))
+            removeTreeNoFollow(File(paths.rootfs, JITI_LEGACY_CACHE_REL))
+        }
         removeDebFiles(File(paths.rootfs, APT_ARCHIVES_REL))
         removeTreeNoFollow(File(paths.rootfs, NPM_CACHE_REL))
         removeTreeNoFollow(File(paths.rootfs, ROOT_CACHE_REL))
 
         // --- Termux caches ---
         val tmx = paths.termux
-        removeTreeNoFollow(File(tmx.tmp, "pi-node-compile-cache"))
-        removeTreeNoFollow(File(tmx.tmp, "pi-jiti-cache-v1"))
-        removeTreeNoFollow(File(tmx.tmp, "jiti"))
+        if (includeCompileCaches) {
+            removeTreeNoFollow(File(tmx.tmp, "pi-node-compile-cache"))
+            removeTreeNoFollow(File(tmx.tmp, "pi-jiti-cache-v1"))
+            removeTreeNoFollow(File(tmx.tmp, "jiti"))
+        }
         removeDebFiles(tmx.aptArchivesDir)
         removeTreeNoFollow(File(tmx.home, ".npm/_cacache"))
         removeTreeNoFollow(File(tmx.home, ".cache"))
@@ -422,12 +437,22 @@ class RuntimeFacts(
     }.getOrNull()
 
     private fun nodeVersion(system: GuestSystem): String? = when (system) {
-        GuestSystem.Ubuntu -> readNodeHeaderVersion(File(paths.rootfs, "$NODE_DIR/include/node/node_version.h"))
+        GuestSystem.Ubuntu -> {
+            readNodeVersionFile(File(paths.rootfs, "$NODE_DIR/VERSION"))
+                ?: readNodeHeaderVersion(File(paths.rootfs, "$NODE_DIR/include/node/node_version.h"))
+        }
         GuestSystem.Termux -> {
             readNodeHeaderVersion(File(paths.termux.prefix, "include/node/node_version.h"))
                 ?: readTermuxDpkgNodeVersion()
         }
     }
+
+    private fun readNodeVersionFile(versionFile: File): String? = runCatching {
+        if (!versionFile.isFile) return null
+        val text = versionFile.readText().trim()
+        if (text.isEmpty()) return null
+        if (text.startsWith("v")) text else "v$text"
+    }.getOrNull()
 
     private fun readNodeHeaderVersion(header: File): String? = runCatching {
         if (!header.isFile) return null

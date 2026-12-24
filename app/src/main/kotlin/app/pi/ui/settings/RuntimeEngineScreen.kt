@@ -106,7 +106,7 @@ import java.util.Locale
  *     foreground service, home directory), Restart/Start control, and 1-tap dual-system
  *     [EnvironmentCheck] (`node`, `pi`, `git`, `rg`, `fd`).
  *  2. **Dual-System Switcher**: Ubuntu 24.04 vs Termux Native with per-system readiness,
- *     per-system disk size, one-tap atomic switch, and clean Termux uninstall.
+ *     per-system disk size, one-tap atomic switch, and clean Termux/Ubuntu uninstall.
  *  3. **Context-Aware Execution Layer**:
  *     - Ubuntu active -> direct zero-probe 4-engine selector (`TAWCROOT`, `PRoot`, `Proroot`,
  *       `Chroot (Root)`) with instant local availability and fast Root refresh.
@@ -123,6 +123,7 @@ fun RuntimeEngineScreen(
     activeSystem: GuestSystem,
     onSelectSystem: (GuestSystem) -> Unit,
     onUninstallTermux: () -> Unit,
+    onUninstallUbuntu: () -> Unit = {},
     activeEngine: () -> GuestEngine?,
     engineState: () -> PiEngineSession.EngineState?,
     engineDiagnostics: () -> EngineDiagnostics?,
@@ -187,6 +188,7 @@ fun RuntimeEngineScreen(
     var confirmRepair by remember { mutableStateOf(false) }
     var confirmRebuild by remember { mutableStateOf(false) }
     var confirmUninstallTermux by remember { mutableStateOf(false) }
+    var confirmUninstallUbuntu by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -499,8 +501,26 @@ fun RuntimeEngineScreen(
                     busy = runtimeSwitch.inFlight,
                     onSelect = ::requestSystemSwitch,
                     onRequestUninstallTermux = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        confirmUninstallTermux = true
+                        if (activeSystem == GuestSystem.Termux && isTurnRunning()) {
+                            setNotice(
+                                tr("当前有回合正在运行，请等待结束后再卸载 Termux。", "A turn is currently running; wait for it to finish before uninstalling Termux."),
+                                warning = true,
+                            )
+                        } else {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            confirmUninstallTermux = true
+                        }
+                    },
+                    onRequestUninstallUbuntu = {
+                        if (activeSystem == GuestSystem.Ubuntu && isTurnRunning()) {
+                            setNotice(
+                                tr("当前有回合正在运行，请等待结束后再卸载 Ubuntu。", "A turn is currently running; wait for it to finish before uninstalling Ubuntu."),
+                                warning = true,
+                            )
+                        } else {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            confirmUninstallUbuntu = true
+                        }
                     },
                 )
             }
@@ -789,6 +809,27 @@ fun RuntimeEngineScreen(
             },
             dismissalLabel = tr("取消", "Cancel"),
             onDismissButton = { confirmUninstallTermux = false },
+        )
+    }
+
+    if (confirmUninstallUbuntu) {
+        PiSettingsDialog(
+            onDismissRequest = { confirmUninstallUbuntu = false },
+            title = tr("卸载 Ubuntu 24.04 容器", "Uninstall Ubuntu 24.04 Container"),
+            body = tr(
+                "将删除 Ubuntu 系统文件、内置 Node 与 Pi 引擎以释放空间；若当前正在使用 Ubuntu，会自动切换到 Termux 原生系统。你的会话、认证、扩展、设置（~/.pi/agent）与项目（~/projects）会完整保留，日后切回 Ubuntu 时直接从 APK 离线重新解包，无需联网。",
+                "Deletes Ubuntu system files, Node, and Pi runtime to free disk space; if Ubuntu is currently active, Pi switches to Termux Native automatically. Sessions, auth, extensions, settings (~/.pi/agent) and projects (~/projects) are preserved, and switching back to Ubuntu later unpacks offline from the APK with no internet needed.",
+            ),
+            confirmationLabel = tr("确认卸载", "Uninstall"),
+            confirmationTone = palette.error,
+            onConfirm = {
+                confirmUninstallUbuntu = false
+                onUninstallUbuntu()
+                refreshEpoch++
+                storageEpoch++
+            },
+            dismissalLabel = tr("取消", "Cancel"),
+            onDismissButton = { confirmUninstallUbuntu = false },
         )
     }
 
@@ -1165,15 +1206,18 @@ private fun DualSystemSwitcherCard(
     busy: Boolean,
     onSelect: (GuestSystem) -> Unit,
     onRequestUninstallTermux: () -> Unit,
+    onRequestUninstallUbuntu: () -> Unit,
 ) {
     val palette = PiTheme.palette
     val ubuntuSelected = activeSystem == GuestSystem.Ubuntu
     val termuxSelected = activeSystem == GuestSystem.Termux
     val termuxInstalled = fastFacts?.termuxInstalled == true
     val termuxReady = fastFacts?.termuxReady == true
+    val ubuntuUnpacked = fastFacts?.ubuntuUnpacked == true
     val ubuntuReady = fastFacts?.ubuntuReady == true
 
     val ubuntuSize = storage?.ubuntuTotalBytes?.takeIf { it > 0L }?.let(RuntimeFacts::formatBytes)
+    val ubuntuReclaimSize = storage?.ubuntuSystemBytes?.takeIf { it > 0L }?.let(RuntimeFacts::formatBytes)
     val termuxSize = storage?.termuxTotalBytes?.takeIf { it > 0L }?.let(RuntimeFacts::formatBytes)
 
     PiCardGroup(
@@ -1234,6 +1278,44 @@ private fun DualSystemSwitcherCard(
                 enabled = !busy && termuxCap.supported,
                 onClick = { onSelect(GuestSystem.Termux) },
             )
+        }
+
+        if (ubuntuUnpacked && termuxReady) {
+            item(key = "sys:uninstall-ubuntu", contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .piClickable(
+                            enabled = !busy,
+                            pressedScale = PiMotion.pressScaleSubtle,
+                            haptic = PiHaptic.Click,
+                            onClick = onRequestUninstallUbuntu,
+                        )
+                        .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        PiIcons.Delete,
+                        contentDescription = null,
+                        tint = palette.error,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        tr("卸载 Ubuntu 容器并释放空间", "Uninstall Ubuntu & free space"),
+                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                        color = palette.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (ubuntuReclaimSize != null) {
+                        Text(
+                            ubuntuReclaimSize,
+                            style = PiTheme.text.monoSmall.copy(fontFeatureSettings = PiFontFeatures.TABULAR),
+                            color = palette.muted,
+                        )
+                    }
+                }
+            }
         }
 
         if (termuxInstalled) {
@@ -2260,16 +2342,16 @@ private fun formatStartupMs(ms: Long): String = when {
 }
 
 private fun buildCacheSubtitle(breakdown: RuntimeFacts.StorageBreakdown?): String? {
-    if (breakdown == null || breakdown.cleanableCacheBytes <= 0L) return null
+    if (breakdown == null) return null
     val parts = buildList {
-        if (breakdown.compileCacheBytes > 0L) {
-            add(tr("编译 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}", "V8 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}"))
-        }
         if (breakdown.pkgCacheBytes > 0L) {
             add(tr("包缓存 ${RuntimeFacts.formatBytes(breakdown.pkgCacheBytes)}", "pkgs ${RuntimeFacts.formatBytes(breakdown.pkgCacheBytes)}"))
         }
         if (breakdown.scratchCacheBytes > 0L) {
             add(tr("临时 ${RuntimeFacts.formatBytes(breakdown.scratchCacheBytes)}", "tmp ${RuntimeFacts.formatBytes(breakdown.scratchCacheBytes)}"))
+        }
+        if (breakdown.compileCacheBytes > 0L) {
+            add(tr("已保留加速缓存 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}", "kept V8 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}"))
         }
     }
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")

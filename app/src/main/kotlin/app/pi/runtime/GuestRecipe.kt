@@ -346,6 +346,7 @@ object GuestRecipe {
         put("NARB_DISABLE_NATIVE_CACHE", "1")
         put("HOME", "/root")
         put("TMPDIR", "/tmp")
+        put("NODE_COMPILE_CACHE", "/tmp/pi-node-compile-cache")
         put("TERM", "xterm-256color")
         put("LANG", "C.UTF-8")
         put("PATH", "/opt/pi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")

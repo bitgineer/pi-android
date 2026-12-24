@@ -1020,6 +1020,12 @@ fun PiRoot() {
                                 }
                                 session.uninstallTermux()
                             },
+                            onUninstallUbuntu = {
+                                if (session.activeGuestSystem() == app.pi.runtime.termux.GuestSystem.Ubuntu) {
+                                    backStack.popToRoot(PiRoute.Chat)
+                                }
+                                session.uninstallUbuntu()
+                            },
                             onSelectRuntimeEngine = { engine -> session.selectRuntimeEngine(engine) },
                             onStartEngine = { session.boot() },
                             onRepairRuntime = {

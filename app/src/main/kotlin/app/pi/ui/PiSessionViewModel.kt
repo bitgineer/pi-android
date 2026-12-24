@@ -969,6 +969,7 @@ class PiSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun fallbackToSystem(system: app.pi.runtime.termux.GuestSystem) = fallbackToSystemImpl(system)
 
     fun uninstallTermux() = uninstallTermuxImpl()
+    fun uninstallUbuntu() = uninstallUbuntuImpl()
     fun repairRuntime() = repairRuntimeImpl()
     fun invalidateSettingsCache() = invalidateSettingsCacheImpl()
 

@@ -55,12 +55,15 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
+  rmdirSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -1281,34 +1284,55 @@ function main() {
   {
     const src = join(CACHE, ARTIFACTS.node.url.split("/").pop());
     const dst = join(ASSETS, `node${PAYLOAD_SUFFIX}`);
-    // Pipe rather than a temp tree: tar streams, and a rootfs-shaped extraction
-    // here would duplicate ~150 MB of files on the build host for no reason.
-    //
-    // `set -o pipefail` is load-bearing, and its absence was a **silent** failure
-    // until 1.0.0: without it the pipeline's status is `gzip`'s, so a host without
-    // `xz` (a build-time dependency, see this file's header) got a 20-byte empty
-    // archive here, the line below cheerfully printed `node.tgz 0.0 MiB ok`, and the
-    // APK shipped a guest with no `/opt/node/bin/node` — the interpreter the engine
-    // cannot start without, and the one `ProrootRawProbe` checks first. Nothing
-    // downstream noticed: the payload digests are self-consistent, so this would
-    // have surfaced as "the engine won't start" on a fresh install.
-    // Found while rebuilding for 1.0.0 on a host without `xz`. CI has it.
+    const nodeStage = join(STAGE, "node");
+    rmSync(nodeStage, { recursive: true, force: true });
+    mkdirSync(nodeStage, { recursive: true });
+    // Unpack upstream `.tar.xz`, record a tiny `VERSION` file (so RuntimeFacts never needs
+    // ~38 MB of C++ `include/node/node_version.h` headers just to display the version), strip
+    // unused C++ headers & man/doc pages (keeping `corepack` and all runtime files intact),
+    // and re-pack deterministically as gzip -9.
     try {
+      execFileSync("tar", ["-xJf", src, "-C", nodeStage]);
+      const topName = readdirSync(nodeStage).find((entry) =>
+        statSync(join(nodeStage, entry)).isDirectory(),
+      );
+      if (!topName) {
+        throw new Error(`node archive ${src} had no top-level directory`);
+      }
+      const topDir = join(nodeStage, topName);
+      const versionMatch = /^node-(v\d+\.\d+\.\d+)/.exec(topName);
+      if (versionMatch) {
+        writeFileSync(join(topDir, "VERSION"), `${versionMatch[1]}\n`, "utf8");
+      }
+      for (const rel of [
+        "include",
+        join("share", "doc"),
+        join("share", "man"),
+        join("lib", "node_modules", "npm", "docs"),
+        join("lib", "node_modules", "npm", "man"),
+      ]) {
+        rmSync(join(topDir, rel), { recursive: true, force: true });
+      }
+      if (!existsSync(join(topDir, "bin", "node"))) {
+        throw new Error(`node archive missing bin/node after staging (${topDir})`);
+      }
       execFileSync("bash", [
         "-c",
-        `set -o pipefail; xz -dc ${JSON.stringify(src)} | gzip -9 > ${JSON.stringify(dst)}`,
+        `set -o pipefail; tar ${DETERMINISTIC_TAR.join(" ")} -cf - -C ${JSON.stringify(nodeStage)} ${JSON.stringify(topName)} | gzip -n -9 > ${JSON.stringify(dst)}`,
       ]);
     } catch (error) {
       throw new Error(
-        `node.tgz: re-compressing ${src} failed.\n` +
-          "  `xz` is a build-time dependency of this script. Without it the payload would be\n" +
-          "  an empty archive and the APK would ship a guest with no /opt/node/bin/node,\n" +
-          "  which is the interpreter the engine runs on. Install xz-utils and re-run.",
+        `node.tgz: assembling trimmed node payload from ${src} failed.\n` +
+          "  `xz` / `tar` is a build-time dependency of this script. Without it the payload would be\n" +
+          "  incomplete and the APK would ship a guest with no /opt/node/bin/node.\n" +
+          "  Install xz-utils and re-run.",
         { cause: error },
       );
+    } finally {
+      rmSync(nodeStage, { recursive: true, force: true });
     }
     const mib = (statSync(dst).size / 1024 / 1024).toFixed(1);
-    console.log(`  ${"node.tgz".padEnd(24)} ${mib.padStart(8)} MiB  ok (xz -> gz)`);
+    console.log(`  ${"node.tgz".padEnd(24)} ${mib.padStart(8)} MiB  ok (trimmed headers/docs, gz -9)`);
   }
 
   // 3b. git, re-assembled from its .deb plus its library closure plus a generated
@@ -1381,10 +1405,20 @@ function main() {
           `(npm cache verify) or the registry response for one of the 128 packages is bad.`,
       );
     }
+    // Prune non-runtime build artifacts (source maps, third-party .d.ts/@types/raw .ts/docs)
+    // while strictly preserving 100% of official `@earendil-works/*` docs, examples, README,
+    // CHANGELOG, assets, and `.d.ts` type declarations.
+    const pruned = prunePiEngineNodeModules(join(stage, "node_modules"));
+    console.log(
+      `  pruned ${pruned.files} non-runtime files (${(pruned.bytes / 1024 / 1024).toFixed(1)} MiB) from pi-engine`,
+    );
     // DETERMINISTIC_TAR: without it this archive carries the mtime of every file
     // `npm install` just wrote, so the same pinned engine produced a different
     // pi-engine.tgz — and a different runtime-revision.txt — on every build.
-    execFileSync("tar", [...DETERMINISTIC_TAR, "-czf", dst, "-C", stage, "."]);
+    execFileSync("bash", [
+      "-c",
+      `set -o pipefail; tar ${DETERMINISTIC_TAR.join(" ")} -cf - -C ${JSON.stringify(stage)} . | gzip -n -9 > ${JSON.stringify(dst)}`,
+    ]);
     const mib = (statSync(dst).size / 1024 / 1024).toFixed(1);
     console.log(`  ${"pi-engine.tgz".padEnd(24)} ${mib.padStart(8)} MiB  ok (pi ${PI_VERSION})`);
     rmSync(stage, { recursive: true, force: true });
@@ -1624,6 +1658,142 @@ function writeRevision(payloadDigests) {
   const dst = join(dirname(ASSETS), "runtime-revision.txt");
   writeFileSync(dst, `${value}\n`);
   console.log(`revision ${value}  (${basename(dst)})`);
+}
+
+const LEGAL_DOC_RE = /^(?:license|licence|notice|copying|patents)/i;
+const DTS_FILE_RE = /\.d\.[cm]?ts$/;
+const RAW_TS_FILE_RE = /\.[cm]?ts$/;
+const TS_ENTRY_VALUE_RE = /\.[cm]?ts["']/;
+
+function packageUsesTsRuntimeEntry(pkgDir) {
+  const manifestPath = join(pkgDir, "package.json");
+  if (!existsSync(manifestPath)) return false;
+  try {
+    const pkg = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const runtimeFields = {
+      main: pkg.main,
+      module: pkg.module,
+      bin: pkg.bin,
+      exports: pkg.exports,
+    };
+    return TS_ENTRY_VALUE_RE.test(JSON.stringify(runtimeFields));
+  } catch {
+    return true;
+  }
+}
+
+function measureTree(dir) {
+  let files = 0;
+  let bytes = 0;
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      files++;
+    } else if (st.isDirectory()) {
+      const sub = measureTree(full);
+      files += sub.files;
+      bytes += sub.bytes;
+    } else if (st.isFile()) {
+      files++;
+      bytes += st.size;
+    }
+  }
+  return { files, bytes };
+}
+
+/**
+ * Strip non-runtime build baggage from `pi-engine`'s `node_modules` tree without changing any
+ * runtime behavior or touching any official Pi documentation/examples/types:
+ *  - Inside `@earendil-works/*`: remove ONLY unreadable debugger `*.map` files. Every official
+ *    `README.md`, `CHANGELOG.md`, `docs/**`, `examples/**`, `assets/**`, and `*.d.ts` stays 100% intact.
+ *  - Inside third-party packages: remove `@types/*`, `*.map`, `*.d.[cm]?ts`, raw uncompiled
+ *    `*.[cm]?ts` sources (only when the package's runtime entrypoints do not reference `.ts`),
+ *    and non-legal `*.md` docs (preserving `LICENSE*`, `NOTICE*`, `COPYING*`, `PATENTS*`).
+ */
+function prunePiEngineNodeModules(nodeModulesDir) {
+  const stats = { files: 0, bytes: 0 };
+  if (!existsSync(nodeModulesDir)) return stats;
+
+  function prunePackageDir(pkgDir, pkgName) {
+    const isOfficialPi = pkgName.startsWith("@earendil-works/");
+    if (!isOfficialPi && pkgName.startsWith("@types/")) {
+      const m = measureTree(pkgDir);
+      stats.files += m.files;
+      stats.bytes += m.bytes;
+      rmSync(pkgDir, { recursive: true, force: true });
+      return;
+    }
+
+    const usesTsEntry = isOfficialPi || packageUsesTsRuntimeEntry(pkgDir);
+
+    function walk(dir, isRoot) {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name);
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          if (ent.name === "node_modules") {
+            walkNodeModules(full);
+            continue;
+          }
+          walk(full, false);
+          try {
+            if (readdirSync(full).length === 0) rmdirSync(full);
+          } catch {
+            // Keep non-empty directories.
+          }
+          continue;
+        }
+        if (!st.isFile()) continue;
+
+        const name = ent.name;
+        const isMap = name.endsWith(".map");
+        const shouldRemove = isOfficialPi
+          ? isMap
+          : isMap ||
+            DTS_FILE_RE.test(name) ||
+            (!usesTsEntry && RAW_TS_FILE_RE.test(name)) ||
+            (name.toLowerCase().endsWith(".md") && !LEGAL_DOC_RE.test(name));
+
+        if (shouldRemove) {
+          unlinkSync(full);
+          stats.files++;
+          stats.bytes += st.size;
+        }
+      }
+      if (!isRoot) return;
+    }
+
+    walk(pkgDir, true);
+  }
+
+  function walkNodeModules(nmDir) {
+    for (const ent of readdirSync(nmDir, { withFileTypes: true })) {
+      if (ent.name === ".bin") continue;
+      const full = join(nmDir, ent.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (ent.name.startsWith("@")) {
+        for (const sub of readdirSync(full, { withFileTypes: true })) {
+          const pkgPath = join(full, sub.name);
+          const subSt = lstatSync(pkgPath);
+          if (subSt.isSymbolicLink() || !subSt.isDirectory()) continue;
+          prunePackageDir(pkgPath, `${ent.name}/${sub.name}`);
+        }
+        try {
+          if (readdirSync(full).length === 0) rmdirSync(full);
+        } catch {
+          // Keep non-empty scope dirs.
+        }
+      } else {
+        prunePackageDir(full, ent.name);
+      }
+    }
+  }
+
+  walkNodeModules(nodeModulesDir);
+  return stats;
 }
 
 main();

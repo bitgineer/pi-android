@@ -822,7 +822,17 @@ class RuntimeProvisioner(
      * loudly. That direction is deliberate: a failed repair is recoverable, a silent
      * delete is not.
      */
-    private fun wipe() {
+    /**
+     * Uninstall the Ubuntu 24.04 volatile runtime tree (`<files>/pi/runtime`) to reclaim disk space
+     * while strictly preserving durable user data (`~/.pi/agent` and `~/projects`) and refusing to
+     * delete if any Chroot bind mount is still active. Switching back to Ubuntu later re-extracts
+     * 100% offline from the APK payloads.
+     */
+    fun uninstallUbuntu() {
+        wipe(recreateVolatileSkeleton = false)
+    }
+
+    private fun wipe(recreateVolatileSkeleton: Boolean = true) {
         // Safety guard for Chroot: NEVER delete `<files>/pi/runtime/rootfs` while any
         // live mountpoint (`/dev`, `/proc`, `/sys`, `/sdcard`) is attached underneath it.
         if (ChrootCommand.hasActiveMounts(paths)) {
@@ -830,7 +840,7 @@ class RuntimeProvisioner(
             if (!cleaned) {
                 val active = ChrootCommand.activeMountsUnder(paths.rootfs).joinToString("、")
                 throw ProvisioningException(
-                    "拒绝重建运行时：rootfs 下仍有活跃的 chroot 挂载点（$active）。" +
+                    "拒绝清理运行时：rootfs 下仍有活跃的 chroot 挂载点（$active）。" +
                         "为防止误删挂载目录（如 /sdcard），已中止清理；请先退出终端或卸载后再试。",
                     failureKind = FailureKind.MountsActive,
                 )
@@ -847,18 +857,19 @@ class RuntimeProvisioner(
                 preserve,
             )
         } catch (refused: java.io.IOException) {
-            throw ProvisioningException("拒绝重建运行时：${refused.message}", refused)
+            throw ProvisioningException("拒绝清理运行时：${refused.message}", refused)
         }
         var deleted = false
         var stranded: List<File> = emptyList()
         try {
-            deleteTreeInsideVolatile(paths.runtime, "重建运行时（显式修复）")
+            val why = if (recreateVolatileSkeleton) "重建运行时（显式修复）" else "卸载 Ubuntu 运行时"
+            deleteTreeInsideVolatile(paths.runtime, why)
             app.pi.bridge.BuiltinMediaStore.invalidate(app.pi.runtime.termux.GuestSystem.Ubuntu)
             deleted = true
         } finally {
             // Same order as before this object existed: the skeleton is recreated only
-            // after a *successful* delete, so the refusal path leaves the tree alone.
-            if (deleted) prepareVolatileDirs()
+            // after a *successful* delete (and skipped on uninstall so no empty dirs linger).
+            if (deleted && recreateVolatileSkeleton) prepareVolatileDirs()
             stranded = DurablePreserve.restore(stash)
             // Anything that could not be put back stays in `.preserve` — that copy is the
             // only place the data still exists, so it is not cleaned up in that case.
@@ -867,16 +878,16 @@ class RuntimeProvisioner(
             // [deleteTreeInsideVolatile] (the harness pins that count).
             if (stranded.isEmpty()) runCatching { preserve.delete() }
         }
-        // P1b: a rebuild that could not put the user's directories back must not report
+        // P1b: a rebuild/uninstall that could not put the user's directories back must not report
         // success. The data is intact in `.preserve`, and failing here is what keeps the
         // stamp unwritten — so the next boot takes the slow path and
         // [recoverStrandedDurableDirs] tries again, instead of a `stamp`-current device never
         // looking at that directory again.
         if (stranded.isNotEmpty()) {
             throw ProvisioningException(
-                "重建运行时没能把耐久目录搬回原位：" + stranded.joinToString { it.path } +
+                "清理运行时没能把耐久目录搬回原位：" + stranded.joinToString { it.path } +
                     "。数据仍完整保存在 ${preserve.path}（既没有删除、也没有覆盖任何内容）；" +
-                    "本次重建按失败处理，所以没有写 stamp —— 下次启动会先尝试自动归位。",
+                    "本次操作按失败处理，下次启动会先尝试自动归位。",
             )
         }
     }
@@ -1994,6 +2005,32 @@ class RuntimeProvisioner(
             text = """
             127.0.0.1   localhost
             ::1         localhost ip6-localhost
+            """.trimIndent() + "\n",
+            worldReadable = true,
+        )
+        // Official container-standard dpkg/apt tuning for flash storage (matches Ubuntu Docker
+        // images): skip per-file fsync (10-40x faster apt install) and skip unused man/doc pages
+        // & foreign-language apt translation indices while keeping standard Recommends intact.
+        val dpkgCfgDir = File(etc, "dpkg/dpkg.cfg.d").also { it.mkdirs() }
+        AtomicFiles.writeText(
+            target = File(dpkgCfgDir, "01-pi-android"),
+            text = """
+            # Written by pi-android (official container-standard dpkg tuning for flash storage).
+            force-unsafe-io
+            path-exclude=/usr/share/doc/*
+            path-include=/usr/share/doc/*/copyright
+            path-exclude=/usr/share/man/*
+            path-exclude=/usr/share/info/*
+            """.trimIndent() + "\n",
+            worldReadable = true,
+        )
+        val aptConfDir = File(etc, "apt/apt.conf.d").also { it.mkdirs() }
+        AtomicFiles.writeText(
+            target = File(aptConfDir, "99-pi-android"),
+            text = """
+            // Written by pi-android (official container-standard apt index tuning).
+            Acquire::Languages "none";
+            Acquire::GzipIndexes "true";
             """.trimIndent() + "\n",
             worldReadable = true,
         )

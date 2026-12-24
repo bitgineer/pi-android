@@ -333,6 +333,84 @@ internal fun PiSessionViewModel.uninstallTermuxImpl() {
     }
 }
 
+internal fun PiSessionViewModel.uninstallUbuntuImpl() {
+    if (bootInFlight || _runtimeSwitch.value.inFlight) return
+    val application = getApplication<Application>()
+    val paths = host.paths()
+    if (!app.pi.runtime.termux.TermuxProvisioner.isReady(paths.termux)) {
+        notifyUser(
+            tr(
+                "需先部署并就绪 Termux 原生系统，才能卸载 Ubuntu 容器。",
+                "Install and verify Termux Native first before uninstalling the Ubuntu container.",
+            ),
+            warning = true,
+        )
+        return
+    }
+    val prefs = app.pi.runtime.RuntimePreferences.get(application)
+    val wasOnUbuntu = prefs.selectedSystem == app.pi.runtime.termux.GuestSystem.Ubuntu ||
+        ensureDualSystemState().targetSystem == app.pi.runtime.termux.GuestSystem.Ubuntu
+    viewModelScope.launch {
+        _runtimeSwitch.value = RuntimeSwitchState(
+            inFlight = true,
+            label = if (wasOnUbuntu) {
+                tr("正在卸载 Ubuntu 并切换到 Termux…", "Uninstalling Ubuntu and switching to Termux…")
+            } else {
+                tr("正在卸载 Ubuntu 24.04 容器…", "Uninstalling Ubuntu 24.04 container…")
+            },
+            targetSystem = if (wasOnUbuntu) app.pi.runtime.termux.GuestSystem.Termux else null,
+        )
+        var handedOffToBoot = false
+        try {
+            if (wasOnUbuntu) {
+                engineTransition = true
+                try {
+                    detachCurrentEngine()
+                    app.pi.ui.terminal.PiTerminalManager.closeAll()
+                    withContext(Dispatchers.IO) { host.shutdown() }
+                } finally {
+                    engineTransition = false
+                }
+                prefs.setSelectedSystem(app.pi.runtime.termux.GuestSystem.Termux)
+                dualSystemState = app.pi.runtime.DualSystemSwitchState(
+                    committedSystem = app.pi.runtime.termux.GuestSystem.Termux,
+                    pendingSystem = null,
+                    hasCommittedInitialChoice = true,
+                )
+            }
+            val error = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.pi.runtime.RuntimeProvisioner(paths, application.assets).uninstallUbuntu()
+                    null
+                }.getOrElse { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    err.message ?: err::class.java.simpleName
+                }
+            }
+            if (error != null) {
+                notifyUser(error, warning = true)
+            } else {
+                notifyUser(
+                    tr(
+                        "已卸载 Ubuntu 24.04 系统环境（会话与项目已保留，随时可离线重新部署）。",
+                        "Uninstalled Ubuntu 24.04 runtime (sessions & projects preserved; can be re-unpacked offline anytime).",
+                    ),
+                )
+            }
+            if (wasOnUbuntu) {
+                resetStateForSystemChange(application)
+                _state.update { it.copy(boot = Boot.Idle) }
+                handedOffToBoot = true
+                boot(targetSystemOverride = app.pi.runtime.termux.GuestSystem.Termux, awaitHandshake = true)
+            }
+        } finally {
+            if (!handedOffToBoot) {
+                _runtimeSwitch.value = RuntimeSwitchState()
+            }
+        }
+    }
+}
+
 /**
  * Start the foreground service that keeps a running turn alive.
  *
