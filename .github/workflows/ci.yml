@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, 'proroot-*', 'feat/*']
+    branches: [main, 'proroot-*', 'feat/*', 'perf/*']
     paths-ignore:
       - '**.md'
       - 'docs/screenshots/**'
