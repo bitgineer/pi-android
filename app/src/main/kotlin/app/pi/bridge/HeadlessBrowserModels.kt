@@ -1,68 +1,28 @@
 package app.pi.bridge
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Presentation
 import android.content.Context
 import android.content.MutableContextWrapper
-import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.graphics.drawable.ColorDrawable
-import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.Looper
-import android.os.SystemClock
-import android.view.MotionEvent
-import android.view.PixelCopy
 import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
-import android.view.inputmethod.InputMethodManager
-import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
-import android.webkit.JsPromptResult
-import android.webkit.JsResult
-import android.webkit.RenderProcessGoneDetail
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.Profile
-import androidx.webkit.ProfileStore
-import androidx.webkit.UserAgentMetadata
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
-import androidx.webkit.WebViewRenderProcess
-import androidx.webkit.WebViewRenderProcessClient
-import app.pi.PiActivityTracker
-import app.pi.ui.render.rich.svg.PiWebViewBootstrap
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONArray
-import org.json.JSONObject
-import org.json.JSONTokener
 import android.widget.FrameLayout
-import android.widget.ImageView
+import androidx.webkit.JavaScriptExecutionWorld
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.NavigationListener
+import androidx.webkit.Profile
+import androidx.webkit.ScriptHandler
+import org.json.JSONObject
 import java.io.BufferedOutputStream
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URI
@@ -70,18 +30,31 @@ import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
-/** Internal session & capture models extracted from [HeadlessBrowserEngine]. */
+/** Internal session, permission, video, and capture models for [HeadlessBrowserEngine]. */
 
 internal class PendingUserRequestHolder(
     val info: BrowserUserRequest,
     val latch: CountDownLatch,
     val cancelled: AtomicBoolean = AtomicBoolean(false),
+)
+
+internal class PendingPermissionHolder(
+    val prompt: BrowserPermissionPrompt,
+    val webPermissionRequest: PermissionRequest? = null,
+    val geoOrigin: String? = null,
+    val geoCallback: GeolocationPermissions.Callback? = null,
+)
+
+internal class FullScreenCustomViewHolder(
+    val sessionId: String,
+    val view: View,
+    val callback: WebChromeClient.CustomViewCallback,
 )
 
 internal sealed class OpenTarget {
@@ -101,7 +74,77 @@ internal sealed class OpenTarget {
 internal class NavWaiter(
     val generation: Long,
     val latch: CountDownLatch,
+    val waitUntil: String = "interactive", // "commit" | "domcontentloaded" | "interactive" | "load"
+    val dclLatch: CountDownLatch = CountDownLatch(1),
 )
+
+/**
+ * Zero-JSON-allocation network log record populated on Chromium's IO thread (`shouldInterceptRequest`)
+ * and enriched O(1) by `fetch`/`XHR` telemetry. Serialized to [JSONObject] lazily ONLY when
+ * `web_browser(action="network")` or DevTools Lite actually reads it.
+ */
+internal class NetworkLogEntry(
+    val id: String,
+    val url: String,
+    val method: String,
+    val isMainFrame: Boolean,
+    val ts: Long,
+    @Volatile var blocked: Boolean = false,
+    @Volatile var offlineBlocked: Boolean = false,
+    @Volatile var mocked: Boolean = false,
+    @Volatile var routeId: String? = null,
+    @Volatile var transport: String? = null,
+    @Volatile var hasStatus: Boolean = false,
+    @Volatile var status: Int = 0,
+    @Volatile var statusText: String? = null,
+    @Volatile var contentType: String? = null,
+    @Volatile var hasDuration: Boolean = false,
+    @Volatile var durationMs: Long = 0L,
+    @Volatile var requestHeaders: Map<String, String>? = null,
+    @Volatile var responseHeaders: JSONObject? = null,
+    @Volatile var requestBody: String? = null,
+    @Volatile var body: String? = null,
+    @Volatile var bodyTruncated: Boolean = false,
+    @Volatile var bodyPreview: String? = null,
+    @Volatile var error: String? = null,
+) {
+    fun toSummaryJson(includeBodies: Boolean = false): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("url", url)
+        put("method", method)
+        if (hasStatus) put("status", status)
+        statusText?.takeIf { it.isNotEmpty() }?.let { put("statusText", it) }
+        contentType?.takeIf { it.isNotEmpty() }?.let { put("contentType", it) }
+        transport?.takeIf { it.isNotEmpty() }?.let { put("transport", it) }
+        if (hasDuration) put("durationMs", durationMs)
+        if (isMainFrame) put("isMainFrame", true)
+        if (blocked) put("blocked", true)
+        if (offlineBlocked) put("offlineBlocked", true)
+        if (mocked) put("mocked", true)
+        error?.takeIf { it.isNotEmpty() }?.let { put("error", it) }
+        requestBody?.takeIf { it.isNotEmpty() }?.let { put("requestBodyBytes", it.length) }
+        val full = body?.takeIf { it.isNotEmpty() } ?: bodyPreview?.takeIf { it.isNotEmpty() }
+        if (full != null) {
+            put("responseBodyBytes", full.length)
+            if (includeBodies) put("bodyPreview", full.take(1024))
+        }
+        put("ts", ts)
+    }
+
+    fun toFullJson(): JSONObject = toSummaryJson(includeBodies = false).apply {
+        routeId?.takeIf { it.isNotEmpty() }?.let { put("routeId", it) }
+        requestHeaders?.takeIf { it.isNotEmpty() }?.let { hdrs ->
+            val obj = JSONObject()
+            for ((k, v) in hdrs) obj.put(k, v)
+            put("headers", obj)
+        }
+        responseHeaders?.takeIf { it.length() > 0 }?.let { put("responseHeaders", it) }
+        requestBody?.takeIf { it.isNotEmpty() }?.let { put("requestBody", it) }
+        body?.takeIf { it.isNotEmpty() }?.let { put("body", it) }
+        if (bodyTruncated) put("bodyTruncated", true)
+        bodyPreview?.takeIf { it.isNotEmpty() }?.let { put("bodyPreview", it) }
+    }
+}
 
 /**
  * Carries caller-specified target overrides (`outputPath`, `saveToPublicDownload`, `requestCwd`)
@@ -142,7 +185,7 @@ internal data class BrowserDownloadRecord(
     @Volatile var totalBytes: Long = -1L,
     @Volatile var speedBytesPerSec: Long = 0L,
     @Volatile var status: String = "downloading", // "downloading" | "completed" | "failed" | "cancelled"
-    val target: String = "workspace", // AI-first unified primary storage: always "workspace" (optional public mirror via publicDownloadUri)
+    val target: String = "workspace",
     @Volatile var guestPath: String? = null,
     @Volatile var hostPath: String? = null,
     @Volatile var contentUri: String? = null,
@@ -241,7 +284,8 @@ internal data class BrowserDialogPolicy(
 internal class MsgBridge(val secret: String) {
     private val seq = AtomicLong(0L)
     private val pending = ConcurrentHashMap<String, Pair<CountDownLatch, AtomicReference<String>>>()
-    @Volatile var eventHandler: ((JSONObject) -> Unit)? = null
+    @Volatile var eventHandler: ((JSONObject, JavaScriptReplyProxy?, Boolean) -> Unit)? = null
+    @Volatile var binaryHandler: ((ByteArray) -> Unit)? = null
 
     fun register(): Triple<String, CountDownLatch, AtomicReference<String>> {
         val token = "${secret}_${seq.incrementAndGet()}"
@@ -255,19 +299,24 @@ internal class MsgBridge(val secret: String) {
         pending.remove(token)
     }
 
-    fun onMessage(raw: String?) {
+    fun onMessage(raw: String?, replyProxy: JavaScriptReplyProxy? = null, isMainFrame: Boolean = true) {
         if (raw.isNullOrEmpty()) return
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (obj.optString("secret") != secret) return
         val kind = obj.optString("kind")
         if (kind.isNotEmpty()) {
-            runCatching { eventHandler?.invoke(obj) }
+            runCatching { eventHandler?.invoke(obj, replyProxy, isMainFrame) }
             return
         }
         val token = obj.optString("token")
         val entry = pending.remove(token) ?: return
         entry.second.set(obj.optString("payload", "null"))
         entry.first.countDown()
+    }
+
+    fun onBinaryMessage(bytes: ByteArray?) {
+        if (bytes == null || bytes.size < 12) return
+        runCatching { binaryHandler?.invoke(bytes) }
     }
 
     fun cancelAll(payload: String? = null) {
@@ -294,7 +343,6 @@ internal class BrowserSession(
     val virtualDisplay: VirtualDisplay?,
     val presentation: Presentation?,
     @Volatile var imageReader: ImageReader?,
-    val readerThread: HandlerThread?,
     val densityDpi: Int,
     val lastHardwareFrame: AtomicReference<Bitmap?>,
     val frameWaitLatch: AtomicReference<CountDownLatch?>,
@@ -305,19 +353,32 @@ internal class BrowserSession(
     val isolatedProfile: Boolean,
     val msgBridge: MsgBridge,
     val supportsWebMessageListener: Boolean,
-    val networkLog: ArrayDeque<JSONObject>,
+    val supportsIsolatedWorld: Boolean,
+    val supportsBinaryWebMessage: Boolean,
+    val customEventChannel: String,
+    val runtimeGuardKey: String = "__g_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+    val isolatedWorld: JavaScriptExecutionWorld?,
+    val isolatedReplyProxy: AtomicReference<JavaScriptReplyProxy?> = AtomicReference(null),
+    val isolatedWorldReadyLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
+    val networkLog: ArrayDeque<NetworkLogEntry>,
+    val pendingNetByKey: ConcurrentHashMap<String, NetworkLogEntry> = ConcurrentHashMap(),
     val consoleLog: ArrayDeque<JSONObject>,
     val dialogLog: ArrayDeque<JSONObject> = ArrayDeque(HeadlessBrowserEngine.MAX_DIALOG_LOG),
     val downloads: ArrayDeque<BrowserDownloadRecord> = ArrayDeque(HeadlessBrowserEngine.MAX_DOWNLOAD_LOG),
     val routeRules: MutableList<BrowserRouteRule> = ArrayList(),
+    @Volatile var hasRouteRules: Boolean = false,
     val openedChildSessionIds: ArrayDeque<String> = ArrayDeque(16),
     val visitedOrigins: LinkedHashSet<String> = LinkedHashSet(),
     val extraHeaders: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+    val appliedCustomHeaders: MutableSet<Pair<String, String>> = LinkedHashSet(),
     val activeBlobStreams: ConcurrentHashMap<String, ActiveBlobStream> = ConcurrentHashMap(),
+    val recentActionFingerprints: ArrayDeque<String> = ArrayDeque(8),
     val networkReqSeq: AtomicLong = AtomicLong(0L),
+    val snapshotEpoch: AtomicLong = AtomicLong(0L),
     val opLock: ReentrantLock = ReentrantLock(),
     val readerLock: Any = Any(),
     val navGeneration: AtomicLong = AtomicLong(0L),
+    val pageNavSeq: AtomicLong = AtomicLong(0L),
     val activeNav: AtomicReference<NavWaiter?> = AtomicReference(null),
     val pendingDownloadLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
     val pendingDownloadTarget: AtomicReference<PendingDownloadTarget?> = AtomicReference(null),
@@ -330,6 +391,8 @@ internal class BrowserSession(
     @Volatile var stealth: Boolean = true,
     @Volatile var ignoreHttpsErrors: Boolean = false,
     @Volatile var offline: Boolean = false,
+    @Volatile var audioMuted: Boolean = true,
+    @Volatile var userManuallyMuted: Boolean = false,
     @Volatile var requestCwd: String? = null,
     @Volatile var localMediaBaseDir: File? = null,
     @Volatile var allowLocalMedia: Boolean = false,
@@ -344,19 +407,31 @@ internal class BrowserSession(
     @Volatile var desktopMode: Boolean = true,
     @Volatile var frozen: Boolean = false,
     @Volatile var isHeaded: Boolean = false,
+    @Volatile var activeActionLabel: String? = null,
     @Volatile var freezeRunnable: Runnable? = null,
     @Volatile var attachedHostContainer: WeakReference<FrameLayout>? = null,
     @Volatile var lastUsedMs: Long = System.currentTimeMillis(),
     @Volatile var lastError: String? = null,
+    @Volatile var lastHttpStatus: Int = 0,
+    @Volatile var fcpMs: Long = 0L,
+    @Volatile var lcpMs: Long = 0L,
+    @Volatile var favicon: Bitmap? = null,
+    val faviconVersion: AtomicInteger = AtomicInteger(0),
     @Volatile var darkMode: Boolean = false,
+    @Volatile var userInitScriptSource: String? = null,
     @Volatile var initScriptApplied: Boolean = false,
-    @Volatile var initScriptHandler: androidx.webkit.ScriptHandler? = null,
-    @Volatile var runtimeInitScriptHandler: androidx.webkit.ScriptHandler? = null,
+    @Volatile var initScriptHandler: ScriptHandler? = null,
+    @Volatile var runtimeInitScriptHandler: ScriptHandler? = null,
+    @Volatile var isolatedWorldScriptHandler: ScriptHandler? = null,
+    @Volatile var navigationListener: NavigationListener? = null,
     @Volatile var lastScreenshotWidth: Int = 0,
     @Volatile var lastScreenshotHeight: Int = 0,
     @Volatile var lastViewportWidth: Int = 0,
     @Volatile var lastViewportHeight: Int = 0,
     @Volatile var lastSnapshotTree: String? = null,
+    @Volatile var lastSnapshotScope: String = "auto",
+    @Volatile var lastSnapshotMaxElements: Int = 150,
+    @Volatile var syntheticTouchInFlight: Boolean = false,
     @Volatile var lastNetworkEventMs: Long = System.currentTimeMillis(),
     @Volatile var destroyed: Boolean = false,
     @Volatile var renderProcessGone: Boolean = false,
@@ -389,8 +464,38 @@ internal class BrowserSession(
 
     fun cookieManager(): CookieManager = profile?.cookieManager ?: CookieManager.getInstance()
 
+    /**
+     * Chromium's `addWebMessageListener(..., setOf("*"))` only injects the JS bridge object on
+     * standard `http://`/`https://` origins (opaque origins such as `data:` and `about:blank`
+     * never receive the listener). Checking this prevents 6s–20s async timeouts on inline HTML.
+     */
+    fun supportsWebMessageForCurrentOrigin(): Boolean {
+        if (!supportsWebMessageListener) return false
+        val u = currentUrl
+        return u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+    }
+
+    fun recordActionFingerprint(fp: String): Int = synchronized(recentActionFingerprints) {
+        if (recentActionFingerprints.size >= 6) recentActionFingerprints.removeFirst()
+        recentActionFingerprints.addLast(fp)
+        var consecutive = 0
+        val iter = recentActionFingerprints.descendingIterator()
+        while (iter.hasNext()) {
+            if (iter.next() == fp) consecutive++ else break
+        }
+        consecutive
+    }
+
+    fun clearActionFingerprints() = synchronized(recentActionFingerprints) {
+        recentActionFingerprints.clear()
+    }
+
     fun cancelPendingNavigation() {
-        activeNav.getAndSet(null)?.latch?.countDown()
+        activeNav.getAndSet(null)?.let { w ->
+            w.dclLatch.countDown()
+            w.latch.countDown()
+        }
+        isolatedWorldReadyLatch.getAndSet(null)?.countDown()
         msgBridge.cancelAll()
         frameWaitLatch.getAndSet(null)?.countDown()
         pendingDownloadLatch.getAndSet(null)?.countDown()
@@ -398,7 +503,6 @@ internal class BrowserSession(
         pendingUploadConsumedLatch.getAndSet(null)?.countDown()
     }
 }
-
 
 internal data class CaptureBitmapResult(
     val bitmap: Bitmap,
@@ -411,4 +515,3 @@ internal data class FullPageCapture(
     val scrollHeightPx: Int,
     val captureMethod: String,
 )
-

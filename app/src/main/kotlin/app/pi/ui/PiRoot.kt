@@ -1168,6 +1168,21 @@ fun PiRoot() {
             CwdMissingHost(session)
             app.pi.ui.browser.AgentBrowserHost(
                 isChatForeground = current == PiRoute.Chat && overlayState == null,
+                onAskPi = { url, title ->
+                    closeOverlay()
+                    backStack.popToRoot(PiRoute.Chat)
+                    val prefix = if (title.isNotBlank()) {
+                        tr("关于当前网页「$title」($url)：", "About this page \"$title\" ($url): ")
+                    } else {
+                        tr("关于当前网页 ($url)：", "About this page ($url): ")
+                    }
+                    val existing = session.composerDraft.text.value.trim()
+                    session.composerDraft.text.value = when {
+                        existing.isEmpty() -> prefix
+                        existing.contains(url) -> existing
+                        else -> "$prefix\n$existing"
+                    }
+                },
             )
             ExtensionUiHost(
                 session = session,

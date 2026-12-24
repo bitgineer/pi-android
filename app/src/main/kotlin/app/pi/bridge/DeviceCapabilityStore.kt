@@ -162,6 +162,22 @@ class DeviceCapabilityStore private constructor(context: Context) {
         setBrowserDisplayMode(if (headed) BrowserDisplayMode.Floating else BrowserDisplayMode.Background)
     }
 
+    fun getBrowserSearchEngine(): BrowserSearchEngine =
+        BrowserSearchEngine.fromId(prefs.getString(PREF_BROWSER_SEARCH_ENGINE, null))
+
+    fun setBrowserSearchEngine(engine: BrowserSearchEngine) {
+        prefs.edit().putString(PREF_BROWSER_SEARCH_ENGINE, engine.id).apply()
+        _version.value = _version.value + 1
+    }
+
+    fun isBrowserTouchToTakeoverEnabled(): Boolean =
+        prefs.getBoolean(PREF_BROWSER_TOUCH_TO_TAKEOVER, true)
+
+    fun setBrowserTouchToTakeoverEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(PREF_BROWSER_TOUCH_TO_TAKEOVER, enabled).apply()
+        _version.value = _version.value + 1
+    }
+
     fun state(capability: DeviceCapability): DeviceCapabilityState {
         val extOn = isExtensionEnabled()
         val persisted = isPersistentlyEnabled(capability)
@@ -322,6 +338,8 @@ class DeviceCapabilityStore private constructor(context: Context) {
         private const val PREF_EXTENSION_ENABLED = "enabled.extension"
         private const val PREF_BROWSER_DEFAULT_HEADED = "browser.default_headed"
         private const val PREF_BROWSER_DISPLAY_MODE = "browser.display_mode"
+        private const val PREF_BROWSER_SEARCH_ENGINE = "browser.search_engine"
+        private const val PREF_BROWSER_TOUCH_TO_TAKEOVER = "browser.touch_to_takeover"
 
         @Volatile
         private var instance: DeviceCapabilityStore? = null

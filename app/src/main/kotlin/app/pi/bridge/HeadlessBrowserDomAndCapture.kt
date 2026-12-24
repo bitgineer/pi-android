@@ -1,82 +1,91 @@
 package app.pi.bridge
 
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Presentation
 import android.content.Context
-import android.content.MutableContextWrapper
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.drawable.ColorDrawable
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
 import android.media.Image
-import android.media.ImageReader
-import android.net.Uri
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.webkit.ConsoleMessage
-import android.webkit.CookieManager
-import android.webkit.JsPromptResult
-import android.webkit.JsResult
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebStorage
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.Profile
-import androidx.webkit.ProfileStore
-import androidx.webkit.UserAgentMetadata
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
-import androidx.webkit.WebViewRenderProcess
-import androidx.webkit.WebViewRenderProcessClient
+import android.widget.FrameLayout
+import android.widget.ImageView
+import androidx.webkit.JavaScriptExecutionException
+import androidx.webkit.WebViewOutcomeReceiver
 import app.pi.PiActivityTracker
-import app.pi.ui.render.rich.svg.PiWebViewBootstrap
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
-import android.widget.FrameLayout
-import android.widget.ImageView
-import java.io.BufferedOutputStream
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.lang.ref.WeakReference
-import java.util.ArrayDeque
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.ReentrantLock
 
-/** DOM resolution, SoM snapshots, full-page/PixelCopy capture, cookies & CSP-safe JS eval for [HeadlessBrowserEngine]. */
+/**
+ * Resident isolated-world JS invocation (`assets/browser/agent_world.js` + `page_runtime.js`),
+ * native touch/IME dispatch, full-page & PixelCopy capture, and cookie management for
+ * [HeadlessBrowserEngine].
+ */
+
+internal object BrowserScriptLoader {
+    private const val PAGE_RUNTIME_ASSET = "browser/page_runtime.js"
+    private const val AGENT_WORLD_ASSET = "browser/agent_world.js"
+
+    @Volatile private var appContextRef: Context? = null
+    @Volatile private var pageRuntimeSource: String? = null
+    @Volatile private var agentWorldSource: String? = null
+
+    fun init(context: Context) {
+        if (appContextRef == null) {
+            appContextRef = context.applicationContext
+        }
+    }
+
+    fun pageRuntimeBody(): String {
+        pageRuntimeSource?.let { return it }
+        return synchronized(this) {
+            pageRuntimeSource?.let { return@synchronized it }
+            loadAsset(PAGE_RUNTIME_ASSET).also { pageRuntimeSource = it }
+        }
+    }
+
+    fun agentWorldBody(): String {
+        agentWorldSource?.let { return it }
+        return synchronized(this) {
+            agentWorldSource?.let { return@synchronized it }
+            loadAsset(AGENT_WORLD_ASSET).also { agentWorldSource = it }
+        }
+    }
+
+    private fun loadAsset(assetPath: String): String {
+        val ctx = appContextRef
+        if (ctx != null) {
+            runCatching {
+                return ctx.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
+        }
+        // Fallback for JVM unit tests running outside Android AssetManager.
+        val candidates = listOf(
+            File("src/main/assets/$assetPath"),
+            File("app/src/main/assets/$assetPath"),
+        )
+        for (file in candidates) {
+            if (file.isFile) {
+                return file.readText(Charsets.UTF_8)
+            }
+        }
+        error("Missing browser script asset: $assetPath")
+    }
+}
+
+// ------------------------------------------------ Native Touch & IME Input ----
 
 /**
  * Dispatches a real native Android touch tap (`ACTION_DOWN` -> `ACTION_UP`) directly to
@@ -129,9 +138,11 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
                 downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
             )
+            session.syntheticTouchInFlight = true
             try {
                 wv.dispatchTouchEvent(down)
             } finally {
+                session.syntheticTouchInFlight = false
                 down.recycle()
             }
             mainHandler.postDelayed({
@@ -141,16 +152,18 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewTap(
                             downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, props, coords,
                             0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
                         )
+                        session.syntheticTouchInFlight = true
                         try {
                             wv.dispatchTouchEvent(up)
                         } finally {
+                            session.syntheticTouchInFlight = false
                             up.recycle()
                         }
                     }
                 } finally {
                     latch.countDown()
                 }
-            }, 25L)
+            }, 18L)
             return@post
         } catch (_: Throwable) {
             latch.countDown()
@@ -188,180 +201,358 @@ internal fun HeadlessBrowserEngine.dispatchNativeWebViewImeText(
     return ok.get()
 }
 
-internal fun HeadlessBrowserEngine.buildTargetResolveJs(
-    ref: String?,
-    selector: String?,
-    varPrefix: String = "",
-): String {
-    val elVar = if (varPrefix.isEmpty()) "el" else "${varPrefix}El"
-    val oxVar = if (varPrefix.isEmpty()) "__ox" else "__${varPrefix}_ox"
-    val oyVar = if (varPrefix.isEmpty()) "__oy" else "__${varPrefix}_oy"
-    val frameVar = if (varPrefix.isEmpty()) "__frame" else "__${varPrefix}_frame"
-    val reboundVar = if (varPrefix.isEmpty()) "__rebound" else "__${varPrefix}_rebound"
-    val reasonVar = if (varPrefix.isEmpty()) "__resolveReason" else "__${varPrefix}_resolveReason"
-    val hintVar = if (varPrefix.isEmpty()) "__resolveHint" else "__${varPrefix}_resolveHint"
-    val ns = if (varPrefix.isEmpty()) "" else "${varPrefix}_"
+// ------------------------------------------------ Resident Isolated-World Engine Bridge ----
 
-    val defaultReason = JSONObject.quote(if (ref != null) "ref_not_found" else "selector_not_found")
-    val defaultHint = JSONObject.quote(
-        if (ref != null) "Unknown ref. Call snapshot() first to get active element refs."
-        else "No element matched selector across main document, open Shadow DOM, or same-origin iframes.",
-    )
-    val refJs = if (ref != null) {
-        val qRef = JSONObject.quote(ref)
-        """
-            const __${ns}refMap = window.__piBrowserRefs;
-            if (__${ns}refMap && typeof __${ns}refMap.get === 'function') {
-              const __${ns}entry = __${ns}refMap.get($qRef);
-              const __${ns}cand = __${ns}entry && __${ns}entry.el ? __${ns}entry.el : __${ns}entry;
-              if (__${ns}cand && __${ns}cand.isConnected) {
-                $elVar = __${ns}cand;
-                $oxVar = (__${ns}entry && typeof __${ns}entry.ox === 'number') ? __${ns}entry.ox : 0;
-                $oyVar = (__${ns}entry && typeof __${ns}entry.oy === 'number') ? __${ns}entry.oy : 0;
-                $frameVar = (__${ns}entry && __${ns}entry.frame) ? __${ns}entry.frame : '';
-              } else if (__${ns}entry) {
-                $reasonVar = 'stale_ref';
-                $hintVar = 'Element ref detached after DOM re-render. Call snapshot() to refresh refs.';
-                // Shadow-DOM-piercing unique (role, name) auto-heal inside the same document.
-                try {
-                  const __${ns}wantRole = __${ns}entry.role || '';
-                  const __${ns}wantName = (__${ns}entry.name || '').trim();
-                  const __${ns}wantLower = __${ns}wantName.toLowerCase();
-                  const __${ns}doc = __${ns}entry.doc || document;
-                  const __${ns}win = __${ns}entry.win || __${ns}doc.defaultView || window;
-                  if (__${ns}wantName && __${ns}doc) {
-                    const __${ns}exact = [];
-                    const __${ns}fuzzy = [];
-                    const __${ns}sel = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable="true"],[onclick]';
-                    const __${ns}scanRoot = (rootNode, depth) => {
-                      if (!rootNode || depth > 6 || __${ns}exact.length >= 2) return;
-                      const list = rootNode.querySelectorAll ? rootNode.querySelectorAll(__${ns}sel) : [];
-                      for (let i = 0; i < list.length && __${ns}exact.length < 2; i++) {
-                        const __n = list[i];
-                        const __r = __n.getBoundingClientRect();
-                        if (!__r || __r.width < 2 || __r.height < 2) continue;
-                        const __cs = __${ns}win.getComputedStyle(__n);
-                        if (__cs.display === 'none' || __cs.visibility === 'hidden') continue;
-                        const __tag = __n.tagName || '';
-                        const __nRole = (__n.getAttribute('role') || '').toLowerCase()
-                          || (__tag === 'A' ? 'link' : __tag === 'BUTTON' ? 'button' : __tag === 'SELECT' ? 'combobox' : __tag === 'TEXTAREA' ? 'textbox' : __tag === 'INPUT' ? ((__n.type || 'text').toLowerCase()) : '');
-                        if (__${ns}wantRole && __nRole && __nRole !== __${ns}wantRole) continue;
-                        const __nName = (
-                          __n.getAttribute('aria-label') ||
-                          __n.getAttribute('placeholder') ||
-                          __n.getAttribute('title') ||
-                          __n.innerText ||
-                          __n.textContent ||
-                          ''
-                        ).replace(/\s+/g, ' ').trim();
-                        if (__nName === __${ns}wantName) {
-                          __${ns}exact.push(__n);
-                        } else if (__${ns}wantLower.length >= 3 && __${ns}fuzzy.length < 2 && __nName.toLowerCase().includes(__${ns}wantLower)) {
-                          __${ns}fuzzy.push(__n);
-                        }
-                      }
-                      const allEls = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
-                      for (let j = 0; j < allEls.length && __${ns}exact.length < 2; j++) {
-                        if (allEls[j].shadowRoot) __${ns}scanRoot(allEls[j].shadowRoot, depth + 1);
-                      }
-                    };
-                    __${ns}scanRoot(__${ns}doc, 0);
-                    const __${ns}winner = __${ns}exact.length === 1 ? __${ns}exact[0] : (__${ns}exact.length === 0 && __${ns}fuzzy.length === 1 ? __${ns}fuzzy[0] : null);
-                    if (__${ns}winner) {
-                      $elVar = __${ns}winner;
-                      __${ns}entry.el = $elVar;
-                      $oxVar = typeof __${ns}entry.ox === 'number' ? __${ns}entry.ox : 0;
-                      $oyVar = typeof __${ns}entry.oy === 'number' ? __${ns}entry.oy : 0;
-                      $frameVar = __${ns}entry.frame || '';
-                      $reboundVar = true;
-                    }
-                  }
-                } catch (_) {}
-              }
-            }
-        """.trimIndent()
-    } else {
-        ""
+internal fun buildBrowserIsolatedWorldInitScript(
+    bridgeName: String,
+    secret: String,
+    eventChannel: String?,
+    binary: Boolean = false,
+): String {
+    val cfg = JSONObject().apply {
+        put("bridgeName", bridgeName)
+        put("secret", secret)
+        if (!eventChannel.isNullOrEmpty()) put("eventChannel", eventChannel)
+        put("binary", binary)
     }
-    val selJs = if (selector != null) {
-        val qSel = JSONObject.quote(selector)
-        """
-            if (!$elVar) {
-              const __${ns}q = $qSel;
-              const __${ns}pierce = (rootDoc, query) => {
-                const __parts = query.split('>>>').map(p => p.trim()).filter(Boolean);
-                let __cur = rootDoc;
-                let __accX = 0;
-                let __accY = 0;
-                let __frm = '';
-                for (let i = 0; i < __parts.length; i++) {
-                  const __found = __cur && __cur.querySelector ? __cur.querySelector(__parts[i]) : null;
-                  if (!__found) return null;
-                  if (i < __parts.length - 1) {
-                    if (__found.shadowRoot) {
-                      __cur = __found.shadowRoot;
-                    } else if (__found.tagName === 'IFRAME' || __found.tagName === 'FRAME') {
-                      let cd = null;
-                      try { cd = __found.contentDocument; } catch (_) {}
-                      if (!cd) return null;
-                      const fr = __found.getBoundingClientRect();
-                      __accX += fr.left + (__found.clientLeft || 0);
-                      __accY += fr.top + (__found.clientTop || 0);
-                      __frm = __found.id ? ('#' + __found.id) : (__found.name || 'iframe');
-                      __cur = cd;
-                    } else {
-                      __cur = __found;
-                    }
-                  } else {
-                    return { el: __found, ox: __accX, oy: __accY, frame: __frm };
-                  }
-                }
-                return null;
-              };
-              const __${ns}findInShadow = (rootNode, query, depth) => {
-                if (!rootNode || depth > 5) return null;
-                let hit = null;
-                try { hit = rootNode.querySelector ? rootNode.querySelector(query) : null; } catch (_) {}
-                if (hit) return hit;
-                const nodes = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
-                for (let i = 0; i < nodes.length; i++) {
-                  if (nodes[i].shadowRoot) {
-                    const sub = __${ns}findInShadow(nodes[i].shadowRoot, query, depth + 1);
-                    if (sub) return sub;
-                  }
-                }
-                return null;
-              };
-              const __${ns}findInFrames = (doc, query, ox, oy, depth) => {
-                if (!doc || depth > 3) return null;
-                const hit = __${ns}findInShadow(doc, query, 0);
-                if (hit) return { el: hit, ox, oy, frame: depth > 0 ? (doc.defaultView?.frameElement?.id ? ('#' + doc.defaultView.frameElement.id) : 'iframe') : '' };
-                const iframes = doc.querySelectorAll ? doc.querySelectorAll('iframe, frame') : [];
-                for (let i = 0; i < iframes.length; i++) {
-                  const f = iframes[i];
-                  let cd = null;
-                  try { cd = f.contentDocument; } catch (_) {}
-                  if (!cd) continue;
-                  const fr = f.getBoundingClientRect();
-                  const res = __${ns}findInFrames(cd, query, ox + fr.left + (f.clientLeft || 0), oy + fr.top + (f.clientTop || 0), depth + 1);
-                  if (res) return res;
-                }
-                return null;
-              };
-              const __${ns}hit = __${ns}q.includes('>>>') ? __${ns}pierce(document, __${ns}q) : __${ns}findInFrames(document, __${ns}q, 0, 0, 0);
-              if (__${ns}hit && __${ns}hit.el) {
-                $elVar = __${ns}hit.el;
-                $oxVar = __${ns}hit.ox || 0;
-                $oyVar = __${ns}hit.oy || 0;
-                $frameVar = __${ns}hit.frame || '';
-              }
-            }
-        """.trimIndent()
-    } else {
-        ""
-    }
-    return "let $elVar = null; let $oxVar = 0; let $oyVar = 0; let $frameVar = ''; let $reboundVar = false; let $reasonVar = $defaultReason; let $hintVar = $defaultHint;\n$refJs\n$selJs"
+    return "const __PI_AGENT_CFG = $cfg;\n${BrowserScriptLoader.agentWorldBody()}"
 }
+
+private fun HeadlessBrowserEngine.awaitIsolatedReplyProxy(
+    session: BrowserSession,
+    maxWaitMs: Long = 400L,
+): androidx.webkit.JavaScriptReplyProxy? {
+    if (!session.supportsIsolatedWorld) return null
+    session.isolatedReplyProxy.get()?.let { return it }
+    if (isMainThread()) return null
+    val url = session.currentUrl
+    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+    val latch = CountDownLatch(1)
+    session.isolatedWorldReadyLatch.set(latch)
+    session.isolatedReplyProxy.get()?.let {
+        session.isolatedWorldReadyLatch.compareAndSet(latch, null)
+        return it
+    }
+    runCatching { latch.await(maxWaitMs, TimeUnit.MILLISECONDS) }
+    session.isolatedWorldReadyLatch.compareAndSet(latch, null)
+    return session.isolatedReplyProxy.get()
+}
+
+internal fun HeadlessBrowserEngine.evalInternalJsSync(
+    session: BrowserSession,
+    script: String,
+    timeoutMs: Long,
+): String {
+    requireBackgroundThread("evalInternalJsSync")
+    if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return "null"
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
+    for (attempt in 0..1) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (rem <= 0L || session.destroyed || session.renderProcessGone) return "null"
+        val proxy = awaitIsolatedReplyProxy(session, if (attempt == 0) 400L else 500L)
+        if (proxy == null) return evalJsSync(session, script, rem)
+        val latch = CountDownLatch(1)
+        val out = AtomicReference("null")
+        val failed = AtomicBoolean(false)
+        val frameDestroyed = AtomicBoolean(false)
+        mainHandler.post {
+            if (session.destroyed || session.renderProcessGone) {
+                latch.countDown()
+                return@post
+            }
+            runCatching {
+                proxy.executeJavaScript(
+                    script,
+                    object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                        override fun onResult(result: String?) {
+                            out.set(result ?: "null")
+                            latch.countDown()
+                        }
+
+                        override fun onError(error: JavaScriptExecutionException) {
+                            if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                frameDestroyed.set(true)
+                            }
+                            failed.set(true)
+                            latch.countDown()
+                        }
+                    },
+                )
+            }.onFailure {
+                failed.set(true)
+                latch.countDown()
+            }
+        }
+        latch.await(rem, TimeUnit.MILLISECONDS)
+        if (!failed.get()) return out.get()
+        if (frameDestroyed.get() && attempt == 0 && !session.destroyed && !session.renderProcessGone) {
+            continue
+        }
+        if (!session.destroyed && !session.renderProcessGone) {
+            val fallbackRem = (deadlineMs - System.currentTimeMillis()).coerceIn(500L, 3_000L)
+            return evalJsSync(session, script, fallbackRem)
+        }
+        return "null"
+    }
+    return "null"
+}
+
+internal fun HeadlessBrowserEngine.evalInternalJsFireAndForget(
+    session: BrowserSession,
+    script: String,
+    onFailure: (() -> Unit)? = null,
+) {
+    val proxy = awaitIsolatedReplyProxy(session)
+    mainHandler.post {
+        if (session.destroyed || session.renderProcessGone) {
+            onFailure?.invoke()
+            return@post
+        }
+        if (proxy != null) {
+            val res = runCatching {
+                proxy.executeJavaScript(
+                    script,
+                    object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                        override fun onResult(result: String?) = Unit
+                        override fun onError(error: JavaScriptExecutionException) {
+                            if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                session.isolatedReplyProxy.compareAndSet(proxy, null)
+                            }
+                            runCatching { session.webView.evaluateJavascript(script, null) }
+                                .onFailure { onFailure?.invoke() }
+                        }
+                    },
+                )
+            }
+            if (res.isFailure) {
+                runCatching { session.webView.evaluateJavascript(script, null) }
+                    .onFailure { onFailure?.invoke() }
+            }
+        } else {
+            runCatching { session.webView.evaluateJavascript(script, null) }
+                .onFailure { onFailure?.invoke() }
+        }
+    }
+}
+
+private fun buildResidentBootJs(session: BrowserSession): String =
+    buildBrowserIsolatedWorldInitScript(
+        bridgeName = HeadlessBrowserEngine.WEB_MSG_BRIDGE_NAME,
+        secret = session.msgBridge.secret,
+        eventChannel = if (session.supportsIsolatedWorld) session.customEventChannel else null,
+        binary = session.supportsBinaryWebMessage,
+    )
+
+/**
+ * Invokes a synchronous operation on the pre-compiled resident `__piAgent` engine (~60B IPC).
+ * Automatically bootstraps `agent_world.js` once if running on `about:blank`, `data:`, or an older
+ * WebView that does not support `INJECTION_EVENT_DOCUMENT_START` in an isolated world.
+ */
+internal fun HeadlessBrowserEngine.callAgentOp(
+    session: BrowserSession,
+    op: String,
+    args: JSONObject = JSONObject(),
+    timeoutMs: Long = 8_000L,
+): JSONObject {
+    requireBackgroundThread("callAgentOp:$op")
+    if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return JSONObject()
+    val opQ = JSONObject.quote(op)
+    val argsJson = args.toString()
+    val fastCall = "globalThis.__piAgent ? __piAgent.exec($opQ, $argsJson) : '\"__NO_AGENT__\"'"
+    var raw = evalInternalJsSync(session, fastCall, timeoutMs)
+    if (raw == "\"__NO_AGENT__\"" || raw == "\"\\\"__NO_AGENT__\\\"\"" || raw == "null") {
+        // Lazy one-time resident injection (about:blank, data:, or early race before document_start).
+        val bootScript = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.exec($opQ, $argsJson) : '{}';\n})()"
+        raw = evalInternalJsSync(session, bootScript, timeoutMs)
+    }
+    return parseJson(raw)
+}
+
+/**
+ * Invokes an async (Promise-returning) operation on the pre-compiled resident `__piAgent` engine
+ * (`click`, `type`, `drag`, `wait`, `smartSettle`), returning the settled result via [MsgBridge]
+ * with zero polling and zero `eval`/`new Function`.
+ */
+private fun HeadlessBrowserEngine.callAgentOpAsyncViaPoll(
+    session: BrowserSession,
+    op: String,
+    args: JSONObject,
+    timeoutMs: Long,
+): JSONObject {
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
+    val token = "slot_${System.nanoTime()}"
+    val opQ = JSONObject.quote(op)
+    val tokQ = JSONObject.quote(token)
+    val argsJson = args.toString()
+    val startJs = "globalThis.__piAgent ? __piAgent.execAsyncSlot($tokQ, $opQ, $argsJson) : '__NO_AGENT__'"
+    var started = evalJsSync(session, startJs, timeoutMs.coerceAtMost(3_000L))
+    if (started == "\"__NO_AGENT__\"" || started == "__NO_AGENT__" || started == "null") {
+        val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsyncSlot($tokQ, $opQ, $argsJson) : '{}';\n})()"
+        started = evalJsSync(session, bootJs, timeoutMs.coerceAtMost(3_000L))
+    }
+    if (started != "\"__pi_slot_started__\"" && started != "__pi_slot_started__") {
+        return parseJson(started)
+    }
+    val pollJs = "globalThis.__piAgent ? __piAgent.pollAsyncSlot($tokQ) : '__pi_slot_missing__'"
+    while (System.currentTimeMillis() < deadlineMs && !session.destroyed && !session.renderProcessGone) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(100L)
+        val polled = evalJsSync(session, pollJs, rem.coerceAtMost(2_000L))
+        when (polled) {
+            "\"__pi_slot_pending__\"", "__pi_slot_pending__" -> {
+                if (!awaitSessionPause(session, 25L)) return JSONObject()
+            }
+            "\"__pi_slot_missing__\"", "__pi_slot_missing__", "null" -> {
+                return JSONObject().put("navigated", true)
+            }
+            else -> return parseJson(polled)
+        }
+    }
+    return JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
+}
+
+internal fun HeadlessBrowserEngine.callAgentOpAsync(
+    session: BrowserSession,
+    op: String,
+    args: JSONObject = JSONObject(),
+    timeoutMs: Long = 10_000L,
+): JSONObject {
+    requireBackgroundThread("callAgentOpAsync:$op")
+    if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return JSONObject()
+    if (!session.supportsWebMessageForCurrentOrigin()) {
+        return callAgentOpAsyncViaPoll(session, op, args, timeoutMs)
+    }
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
+    val opQ = JSONObject.quote(op)
+    val argsJson = args.toString()
+
+    for (attempt in 0..1) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (rem <= 0L || session.destroyed || session.renderProcessGone) break
+        val proxy = awaitIsolatedReplyProxy(session, if (attempt == 0) 400L else 500L)
+        // If isolated world is configured (WebMessageListener bound ONLY to isolated world) and proxy
+        // is still unavailable after waiting, fall back to promise-slot polling so we never hang!
+        if (session.supportsIsolatedWorld && proxy == null) {
+            return callAgentOpAsyncViaPoll(session, op, args, rem)
+        }
+        val (token, latch, valueRef) = session.msgBridge.register()
+        val tokQ = JSONObject.quote(token)
+        val fastCall = "globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '__NO_AGENT__'"
+        val frameDestroyed = AtomicBoolean(false)
+        try {
+            mainHandler.post {
+                if (session.destroyed || session.renderProcessGone) {
+                    latch.countDown()
+                    return@post
+                }
+                val handleResult: (String?) -> Unit = { rv ->
+                    when {
+                        rv == "\"__pi_async_pending__\"" || rv == "__pi_async_pending__" -> Unit
+                        rv == "\"__NO_AGENT__\"" || rv == "__NO_AGENT__" || rv == "null" -> {
+                            val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '{}';\n})()"
+                            if (proxy != null) {
+                                runCatching {
+                                    proxy.executeJavaScript(
+                                        bootJs,
+                                        object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                                            override fun onResult(r2: String?) {
+                                                if (r2 != "\"__pi_async_pending__\"" && r2 != "__pi_async_pending__") {
+                                                    valueRef.set(r2 ?: "{}")
+                                                    latch.countDown()
+                                                }
+                                            }
+                                            override fun onError(e: JavaScriptExecutionException) {
+                                                if (e.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                                    session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                                    frameDestroyed.set(true)
+                                                }
+                                                latch.countDown()
+                                            }
+                                        },
+                                    )
+                                }.onFailure { latch.countDown() }
+                            } else {
+                                runCatching {
+                                    session.webView.evaluateJavascript(bootJs) { r2 ->
+                                        if (r2 != "\"__pi_async_pending__\"" && r2 != "__pi_async_pending__") {
+                                            valueRef.set(r2 ?: "{}")
+                                            latch.countDown()
+                                        }
+                                    }
+                                }.onFailure { latch.countDown() }
+                            }
+                        }
+                        else -> {
+                            valueRef.set(rv ?: "{}")
+                            latch.countDown()
+                        }
+                    }
+                }
+                if (proxy != null) {
+                    runCatching {
+                        proxy.executeJavaScript(
+                            fastCall,
+                            object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                                override fun onResult(result: String?) = handleResult(result)
+                                override fun onError(error: JavaScriptExecutionException) {
+                                    if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                        session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                        frameDestroyed.set(true)
+                                        latch.countDown()
+                                        return
+                                    }
+                                    // Non-navigation execution failure: relay via main world with CustomEvent fallback.
+                                    val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '{}';\n})()"
+                                    runCatching {
+                                        session.webView.evaluateJavascript(bootJs) { r2 ->
+                                            if (r2 != "\"__pi_async_pending__\"" && r2 != "__pi_async_pending__") {
+                                                valueRef.set(r2 ?: "{}")
+                                                latch.countDown()
+                                            }
+                                        }
+                                    }.onFailure { latch.countDown() }
+                                }
+                            },
+                        )
+                    }.onFailure { latch.countDown() }
+                } else {
+                    runCatching {
+                        session.webView.evaluateJavascript(fastCall) { rv -> handleResult(rv) }
+                    }.onFailure { latch.countDown() }
+                }
+            }
+            val done = latch.await(rem, TimeUnit.MILLISECONDS)
+            if (frameDestroyed.get() && attempt == 0 && !session.destroyed && !session.renderProcessGone) {
+                continue
+            }
+            return if (!done) {
+                JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
+            } else {
+                parseJson(valueRef.get())
+            }
+        } finally {
+            session.msgBridge.remove(token)
+        }
+    }
+    return JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
+}
+
+internal fun HeadlessBrowserEngine.callAgentOpFireAndForget(
+    session: BrowserSession,
+    op: String,
+    args: JSONObject = JSONObject(),
+) {
+    val opQ = JSONObject.quote(op)
+    val argsJson = args.toString()
+    val js = if (session.supportsIsolatedWorld && session.isolatedReplyProxy.get() != null) {
+        "if (globalThis.__piAgent) { __piAgent.exec($opQ, $argsJson); }"
+    } else {
+        "(() => { if (!globalThis.__piAgent) { ${buildResidentBootJs(session)} } if (globalThis.__piAgent) { __piAgent.exec($opQ, $argsJson); } })()"
+    }
+    evalInternalJsFireAndForget(session, js)
+}
+
+// ------------------------------------------------ High-Level Engine Operations ----
 
 internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
     session: BrowserSession,
@@ -375,606 +566,77 @@ internal fun HeadlessBrowserEngine.runInteractiveSnapshot(
     roleFilter: String? = null,
     includeOccluded: Boolean = false,
 ): JSONObject {
-    val qRoot = if (selector != null) JSONObject.quote(selector) else "null"
-    val qScope = JSONObject.quote(scope)
-    val qQuery = if (query != null) JSONObject.quote(query.lowercase()) else "null"
-    val qRole = if (!roleFilter.isNullOrBlank()) JSONObject.quote(roleFilter.trim().lowercase()) else "null"
-    val script = """
-        (() => {
-          const rootSel = $qRoot;
-          const scopeMode = $qScope;
-          const queryFilter = $qQuery;
-          const roleFilter = $qRole;
-          const includeOccluded = ${if (includeOccluded) "true" else "false"};
-          const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-          const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-          const maxEl = $maxElements;
-          const maxChars = $maxChars;
-          const vpOnly = scopeMode === 'viewport';
-          const drawBadges = ${if (drawSomBadges) "true" else "false"};
-          const includeElements = ${if (includeElementsJson) "true" else "false"};
-          const prevOverlay = document.getElementById('__pi_som_overlay');
-          if (prevOverlay) prevOverlay.remove();
-
-          const interactiveRoles = new Set([
-            'button','link','textbox','searchbox','checkbox','radio','combobox','listbox',
-            'tab','menuitem','menuitemcheckbox','menuitemradio','switch','option','slider',
-            'spinbutton','treeitem'
-          ]);
-          const interactiveTags = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','SUMMARY']);
-          const nativeControlTags = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT']);
-          const captchaRegex = /(captcha|yidun|dun\.163|necaptcha|tcaptcha|turnstile|recaptcha|hcaptcha|geetest|nc_1_n1z|verifycode)/i;
-          const cleanText = (s, lim) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, lim);
-
-          const isVisible = (el, r, cs) => {
-            if (!r || r.width < 2 || r.height < 2) return false;
-            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.02) return false;
-            if (el.getAttribute('aria-hidden') === 'true') return false;
-            return true;
-          };
-
-          const labelOf = (el, ownerDoc) => {
-            const doc = ownerDoc || document;
-            const lb = el.getAttribute('aria-labelledby');
-            if (lb) {
-              const parts = lb.split(/\s+/).map(id => {
-                const refEl = doc.getElementById(id);
-                return refEl ? (refEl.innerText || refEl.textContent || '') : '';
-              }).join(' ');
-              if (parts.trim()) return cleanText(parts, 110);
-            }
-            const aria = el.getAttribute('aria-label');
-            if (aria && aria.trim()) return cleanText(aria, 110);
-            if (el.id) {
-              try {
-                const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-                if (lbl && (lbl.innerText || lbl.textContent)) return cleanText(lbl.innerText || lbl.textContent, 110);
-              } catch (_) {}
-            }
-            const wrapLbl = el.closest && el.closest('label');
-            if (wrapLbl && wrapLbl !== el && (wrapLbl.innerText || wrapLbl.textContent)) {
-              const lblTxt = cleanText(wrapLbl.innerText || wrapLbl.textContent, 110);
-              if (lblTxt) return lblTxt;
-            }
-            const ph = el.getAttribute('placeholder');
-            if (ph && ph.trim()) return cleanText(ph, 110);
-            const alt = el.getAttribute('alt') || el.querySelector?.('img[alt]')?.getAttribute('alt');
-            if (alt && alt.trim()) return cleanText(alt, 110);
-            const svgTitle = el.querySelector?.('svg title')?.textContent;
-            if (svgTitle && svgTitle.trim()) return cleanText(svgTitle, 110);
-            const title = el.getAttribute('title');
-            if (title && title.trim()) return cleanText(title, 110);
-            const txt = el.innerText || el.textContent || '';
-            if (txt.trim()) return cleanText(txt, 110);
-            if (typeof el.value === 'string' && el.value.trim() && (el.type || '').toLowerCase() !== 'password') {
-              return cleanText(el.value, 80);
-            }
-            return '';
-          };
-
-          // Shadow-DOM-piercing paint-order hit test (browser-use / Playwright occlusion pattern).
-          const deepElementFromPoint = (doc, x, y) => {
-            if (!doc || typeof doc.elementFromPoint !== 'function') return null;
-            let hit = null;
-            try { hit = doc.elementFromPoint(x, y); } catch (_) { return null; }
-            let depth = 0;
-            while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && depth < 6) {
-              let inner = null;
-              try { inner = hit.shadowRoot.elementFromPoint(x, y); } catch (_) {}
-              if (!inner || inner === hit) break;
-              hit = inner;
-              depth++;
-            }
-            return hit;
-          };
-
-          const isOccludedInViewport = (el, doc, rawRect, ox, oy) => {
-            try {
-              const localW = doc.defaultView ? (doc.defaultView.innerWidth || vw) : vw;
-              const localH = doc.defaultView ? (doc.defaultView.innerHeight || vh) : vh;
-              const cx = Math.max(1, Math.min(localW - 2, rawRect.left + rawRect.width * 0.5));
-              const cy = Math.max(1, Math.min(localH - 2, rawRect.top + rawRect.height * 0.5));
-              if (cx < 0 || cy < 0 || cx >= localW || cy >= localH) return false;
-              const hit = deepElementFromPoint(doc, cx, cy);
-              if (!hit) return false;
-              if (hit === el) return false;
-              if (el.contains && el.contains(hit)) return false;
-              if (hit.contains && hit.contains(el)) return false;
-              // Allow <label for="id"> covering a styled hidden/custom checkbox or radio input.
-              if (el.id && hit.closest && hit.closest('label[for="' + CSS.escape(el.id) + '"]')) return false;
-              // Allow shadow host covering/delegating to its own shadow child or vice-versa.
-              const elRoot = el.getRootNode ? el.getRootNode() : null;
-              if (elRoot && elRoot.host && (elRoot.host === hit || (hit.contains && hit.contains(elRoot.host)))) return false;
-              return true;
-            } catch (_) {
-              return false;
-            }
-          };
-
-          // Detect topmost visible modal/dialog (semantic ARIA modals + modern fixed high-z-index cards).
-          const findTopModal = (doc, win) => {
-            const modalSel = 'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
-            let best = null;
-            let bestZ = -1;
-            let list = [];
-            try { list = Array.from(doc.querySelectorAll(modalSel)); } catch (_) {}
-            for (let i = 0; i < list.length; i++) {
-              const m = list[i];
-              const r = m.getBoundingClientRect();
-              const cs = win.getComputedStyle(m);
-              if (!isVisible(m, r, cs)) continue;
-              if (r.width < 120 || r.height < 60) continue;
-              const hasCtrl = m.querySelector('a[href],button,input,textarea,select,[role="button"],[role="tab"],[role="menuitem"],[tabindex]');
-              if (!hasCtrl) continue;
-              const z = parseInt(cs.zIndex, 10);
-              const score = Number.isFinite(z) ? z : (1000 + i);
-              if (score >= bestZ) {
-                bestZ = score;
-                best = m;
-              }
-            }
-            if (best) return best;
-            // Fallback heuristic: fixed high-z-index centered modal/popup card without ARIA role.
-            try {
-              const bodyKids = doc.body ? Array.from(doc.body.children) : [];
-              const dw = win.innerWidth || vw;
-              const dh = win.innerHeight || vh;
-              for (let i = 0; i < bodyKids.length && i < 40; i++) {
-                const el = bodyKids[i];
-                if (!el || el.id === '__pi_som_overlay') continue;
-                const cs = win.getComputedStyle(el);
-                if (cs.position !== 'fixed') continue;
-                const z = parseInt(cs.zIndex, 10);
-                if (!Number.isFinite(z) || z < 100) continue;
-                const r = el.getBoundingClientRect();
-                if (!isVisible(el, r, cs)) continue;
-                if (r.width < 220 || r.height < 120) continue;
-                // Ignore sticky top navbars / bottom bars
-                if (r.width > dw * 0.85 && r.height < dh * 0.22 && (r.top <= 12 || r.bottom >= dh - 12)) continue;
-                // Ignore full-screen invisible wrappers unless they contain a clear centered dialog card
-                const isBackdrop = r.width >= dw * 0.92 && r.height >= dh * 0.92;
-                const hasCtrl = el.querySelector('a[href],button,input,textarea,select,[role="button"]');
-                if (!hasCtrl) continue;
-                if (isBackdrop) {
-                  const bg = cs.backgroundColor || '';
-                  const hasDim = bg.includes('rgba') && !bg.endsWith(', 0)');
-                  if (!hasDim) continue;
-                }
-                if (z >= bestZ) {
-                  bestZ = z;
-                  best = el;
-                }
-              }
-            } catch (_) {}
-            return best;
-          };
-
-          // Compute compact semantic group label for hierarchical indentation (Playwright ARIA pattern).
-          const getGroupContext = (el, stopAt, ownerDoc) => {
-            let p = el.parentElement;
-            let hops = 0;
-            while (p && p !== stopAt && p !== ownerDoc.body && hops < 8) {
-              const pt = p.tagName || '';
-              const pr = (p.getAttribute('role') || '').toLowerCase();
-              if (pt === 'NAV' || pr === 'navigation') {
-                const nm = cleanText(p.getAttribute('aria-label') || '', 32);
-                return nm ? ('[nav "' + nm + '"]') : '[nav]';
-              }
-              if (pt === 'FORM' || pr === 'form') {
-                const nm = cleanText(p.getAttribute('aria-label') || p.getAttribute('name') || '', 32);
-                return nm ? ('[form "' + nm + '"]') : '[form]';
-              }
-              if (pr === 'tablist') return '[tablist]';
-              if (pr === 'menu' || pr === 'menubar') return '[menu]';
-              if (pt === 'HEADER' || pr === 'banner') return '[header]';
-              if (pt === 'FOOTER' || pr === 'contentinfo') return '[footer]';
-              if (pt === 'TR' || pr === 'row') {
-                const firstCell = p.querySelector('th,td,[role="cell"],[role="rowheader"]');
-                const cellTxt = cleanText(firstCell ? (firstCell.innerText || firstCell.textContent || '') : '', 28);
-                return cellTxt ? ('[row "' + cellTxt + '"]') : '[row]';
-              }
-              if (pt === 'LI' && p.querySelectorAll && p.querySelectorAll('a[href],button,input,select').length >= 2) {
-                const h = p.querySelector('h1,h2,h3,h4,strong,[class*="title"]');
-                const hTxt = cleanText(h ? (h.innerText || h.textContent || '') : '', 32);
-                if (hTxt) return '[item "' + hTxt + '"]';
-              }
-              p = p.parentElement;
-              hops++;
-            }
-            return '';
-          };
-
-          let activeModal = null;
-          let scopedToModal = false;
-          let modalLabel = '';
-          let root = null;
-          if (rootSel) {
-            root = document.querySelector(rootSel);
-          } else {
-            activeModal = findTopModal(document, window);
-            if (activeModal) {
-              modalLabel = labelOf(activeModal, document)
-                || cleanText(activeModal.querySelector('h1,h2,h3,[class*="title"],[class*="header"]')?.innerText || '', 80);
-              if (scopeMode === 'auto') {
-                root = activeModal;
-                scopedToModal = true;
-              }
-            }
-            if (!root) root = document.body || document.documentElement;
-          }
-
-          const seen = new Set();
-          const interactiveSet = new Set();
-          const candidates = [];
-          const headings = [];
-          const scrollableContainers = [];
-          const frameTexts = [];
-          const framesSeen = [];
-          let hasPasswordField = false;
-          let hasCaptcha = false;
-          let visitedNodes = 0;
-          const MAX_VISITED = 25000;
-
-          const hasInteractiveAncestor = (el, stopAt) => {
-            let p = el.parentElement;
-            let hops = 0;
-            while (p && p !== stopAt && hops < 6) {
-              if (interactiveSet.has(p)) return true;
-              p = p.parentElement;
-              hops++;
-            }
-            return false;
-          };
-
-          const walk = (node, depth, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary) => {
-            if (!node || depth > 64 || frameDepth > 3 || visitedNodes > MAX_VISITED || candidates.length > maxEl * 5) return;
-            let list = null;
-            if (node.tagName === 'SLOT' && typeof node.assignedElements === 'function') {
-              const assigned = node.assignedElements({ flatten: true });
-              list = assigned && assigned.length > 0 ? assigned : node.children;
-            } else {
-              list = node.children || [];
-            }
-            for (let i = 0; i < list.length; i++) {
-              if (visitedNodes > MAX_VISITED) break;
-              const el = list[i];
-              if (!el || seen.has(el)) continue;
-              seen.add(el);
-              visitedNodes++;
-              const tag = el.tagName || '';
-              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK' || tag === 'SVG') continue;
-              if (el.hidden || el.hasAttribute('inert')) continue;
-              const csPre = ownerWin.getComputedStyle(el);
-              if (csPre && csPre.display === 'none') continue;
-
-              const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
-              if (idCls.length > 2 && captchaRegex.test(idCls)) hasCaptcha = true;
-
-              // Detect inner scrollable containers (tables, sidebars, drawers) so AI knows it can scroll them.
-              if (scrollableContainers.length < 6 && el !== ownerDoc.body && el !== ownerDoc.documentElement && csPre) {
-                const oyCss = csPre.overflowY || '';
-                if ((oyCss === 'auto' || oyCss === 'scroll') && el.clientHeight >= 80 && el.scrollHeight > el.clientHeight + 48) {
-                  const scLabel = cleanText(el.getAttribute('aria-label') || el.id || '', 40) || tag.toLowerCase();
-                  scrollableContainers.push({
-                    label: scLabel,
-                    scrollTop: Math.round(el.scrollTop || 0),
-                    maxScroll: Math.round(el.scrollHeight - el.clientHeight),
-                    height: Math.round(el.clientHeight)
-                  });
-                }
-              }
-
-              if (tag === 'IFRAME' || tag === 'FRAME') {
-                const src = el.getAttribute('src') || '';
-                if (captchaRegex.test(src)) hasCaptcha = true;
-                const fr = el.getBoundingClientRect();
-                if (isVisible(el, fr, csPre)) {
-                  const fLabel = el.id ? ('#' + el.id) : (el.name ? ('iframe[name="' + el.name + '"]') : ('iframe#' + framesSeen.length));
-                  let childDoc = null;
-                  let childWin = null;
-                  try {
-                    childDoc = el.contentDocument;
-                    childWin = el.contentWindow;
-                  } catch (_) {}
-                  if (childDoc && childDoc.body && childWin) {
-                    framesSeen.push({ frame: fLabel, sameOrigin: true, url: String(childDoc.location?.href || src).slice(0, 200) });
-                    if (maxChars > 0) {
-                      const fTxt = (childDoc.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
-                      if (fTxt.length > 0) frameTexts.push('[' + fLabel + ']\n' + fTxt);
-                    }
-                    const childModal = scopeMode === 'auto' ? findTopModal(childDoc, childWin) : null;
-                    const childRoot = childModal || childDoc.body;
-                    if (childModal && !activeModal) {
-                      activeModal = childModal;
-                      modalLabel = labelOf(childModal, childDoc);
-                    }
-                    walk(
-                      childRoot,
-                      0,
-                      childDoc,
-                      childWin,
-                      ox + fr.left + (el.clientLeft || 0),
-                      oy + fr.top + (el.clientTop || 0),
-                      fLabel,
-                      frameDepth + 1,
-                      childRoot
-                    );
-                  } else {
-                    framesSeen.push({ frame: fLabel, sameOrigin: false, url: src.slice(0, 200) });
-                  }
-                }
-                continue;
-              }
-
-              if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
-                hasPasswordField = true;
-              }
-
-              if ((tag === 'H1' || tag === 'H2' || tag === 'H3') && headings.length < 16) {
-                const hr = el.getBoundingClientRect();
-                if (isVisible(el, hr, csPre)) {
-                  const ht = cleanText(el.innerText || el.textContent || '', 90);
-                  if (ht) headings.push({ level: tag.toLowerCase(), text: ht, frame: frameLabel });
-                }
-              }
-
-              const role = (el.getAttribute('role') || '').toLowerCase();
-              const isEditable = el.isContentEditable === true && !(el.parentElement && el.parentElement.isContentEditable === true);
-              const hasTab = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
-              const hasClick = el.hasAttribute('onclick');
-              const isNativeInteractive = interactiveTags.has(tag)
-                && !(tag === 'A' && !el.hasAttribute('href') && !hasClick && !role)
-                && !(tag === 'INPUT' && (el.type || '').toLowerCase() === 'hidden');
-              let interactive = isNativeInteractive || interactiveRoles.has(role) || isEditable || hasClick || hasTab;
-              let inferredPointer = false;
-              if (!interactive && el.childElementCount <= 3 && !hasInteractiveAncestor(el, rootBoundary)) {
-                if (csPre && csPre.cursor === 'pointer') {
-                  const shortTxt = cleanText(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '', 90);
-                  if (shortTxt.length > 0 && shortTxt.length <= 80) {
-                    interactive = true;
-                    inferredPointer = true;
-                  }
-                }
-              }
-              if (interactive) {
-                const dupNested = !nativeControlTags.has(tag) && !isEditable && (inferredPointer || hasTab || hasClick) && hasInteractiveAncestor(el, rootBoundary);
-                if (!dupNested) {
-                  const r = el.getBoundingClientRect();
-                  if (isVisible(el, r, csPre)) {
-                    const topLeft = ox + r.left;
-                    const topTop = oy + r.top;
-                    const inVp = (topTop + r.height) > 0 && topTop < vh && (topLeft + r.width) > 0 && topLeft < vw;
-                    if (!vpOnly || inVp) {
-                      interactiveSet.add(el);
-                      candidates.push({
-                        el,
-                        doc: ownerDoc,
-                        win: ownerWin,
-                        ox,
-                        oy,
-                        frame: frameLabel,
-                        tag,
-                        role,
-                        isEditable,
-                        rawRect: r,
-                        r: { left: topLeft, top: topTop, width: r.width, height: r.height },
-                        inVp,
-                        rootBoundary
-                      });
-                    }
-                  }
-                }
-              }
-              if (el.shadowRoot) walk(el.shadowRoot, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary);
-              walk(el, depth + 1, ownerDoc, ownerWin, ox, oy, frameLabel, frameDepth, rootBoundary);
-            }
-          };
-
-          if (root) walk(root, 0, document, window, 0, 0, '', 0, root);
-
-          // Compute metadata, occlusion filtering, role/query filtering before assigning sequential refs.
-          const prepared = [];
-          let occludedCount = 0;
-          for (let i = 0; i < candidates.length; i++) {
-            const c = candidates[i];
-            const { el, doc, tag, role, isEditable } = c;
-            const normRole = role || (
-              isEditable ? 'textbox'
-              : tag === 'A' ? 'link'
-              : tag === 'BUTTON' ? 'button'
-              : tag === 'SELECT' ? 'combobox'
-              : tag === 'TEXTAREA' ? 'textbox'
-              : tag === 'INPUT' ? (((el.type || 'text').toLowerCase() === 'submit' || (el.type || '').toLowerCase() === 'button') ? 'button' : ((el.type || 'text').toLowerCase() === 'checkbox' ? 'checkbox' : ((el.type || 'text').toLowerCase() === 'radio' ? 'radio' : 'textbox')))
-              : tag === 'SUMMARY' ? 'button'
-              : 'button'
-            );
-            if (roleFilter && normRole !== roleFilter) continue;
-            const occluded = c.inVp ? isOccludedInViewport(el, doc, c.rawRect, c.ox, c.oy) : false;
-            if (occluded) {
-              occludedCount++;
-              if (!includeOccluded) continue;
-            }
-            const name = labelOf(el, doc);
-            const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
-            let val = '';
-            if (tag === 'SELECT') {
-              const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-              val = selOpt ? cleanText(selOpt.text || selOpt.value, 60) : '';
-            } else if (isEditable) {
-              val = cleanText(el.innerText || el.textContent || '', 80);
-            } else if ((tag === 'INPUT' || tag === 'TEXTAREA') && inputType !== 'password' && inputType !== 'checkbox' && inputType !== 'radio' && inputType !== 'submit' && inputType !== 'button') {
-              if (typeof el.value === 'string' && el.value.length > 0) val = cleanText(el.value, 80);
-            }
-            const placeholder = el.getAttribute('placeholder') ? cleanText(el.getAttribute('placeholder'), 60) : '';
-            const href = tag === 'A' && el.href ? String(el.href).slice(0, 180) : '';
-            if (queryFilter) {
-              const hay = (normRole + ' ' + name + ' ' + val + ' ' + placeholder + ' ' + href + ' ' + c.frame).toLowerCase();
-              if (!hay.includes(queryFilter)) continue;
-            }
-            if (!name && !val && !placeholder && !href && !nativeControlTags.has(tag) && !isEditable) continue;
-            const group = getGroupContext(el, c.rootBoundary, doc);
-            prepared.push({ ...c, normRole, name, inputType, val, placeholder, href, occluded, group });
-          }
-
-          const totalInteractive = prepared.length;
-          const inVpList = prepared.filter(p => p.inVp);
-          const outVpList = prepared.filter(p => !p.inVp);
-          const selected = inVpList.concat(outVpList).slice(0, maxEl);
-
-          const refMap = new Map();
-          const elements = includeElements ? [] : null;
-          const treeLines = [];
-          if (scopedToModal) {
-            treeLines.push('[modal]' + (modalLabel ? (' "' + modalLabel + '"') : '') + ' (pass scope="all" for full page)');
-          } else if (activeModal) {
-            treeLines.push('[modal-open]' + (modalLabel ? (' "' + modalLabel + '"') : ''));
-          }
-          if (!queryFilter && headings.length > 0) {
-            for (let h = 0; h < Math.min(headings.length, 6); h++) {
-              treeLines.push('# ' + headings[h].text);
-            }
-          }
-          if (!queryFilter && scrollableContainers.length > 0) {
-            const scSummary = scrollableContainers.slice(0, 3).map(s => s.label + '(y:' + s.scrollTop + '/' + s.maxScroll + 'px)').join(', ');
-            treeLines.push('[scrollable ' + scSummary + ']');
-          }
-
-          let overlay = null;
-          if (drawBadges) {
-            overlay = document.createElement('div');
-            overlay.id = '__pi_som_overlay';
-            overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-            document.documentElement.appendChild(overlay);
-          }
-
-          let lastFrameHeader = '';
-          let lastGroupHeader = '';
-          for (let i = 0; i < selected.length; i++) {
-            const p = selected[i];
-            const { el, doc, win, ox, oy, frame, tag, normRole, name, inputType, val, placeholder, href, r, inVp, occluded, group } = p;
-            const ref = 'e' + (i + 1);
-            refMap.set(ref, { el, doc, win, ox, oy, frame, role: normRole, name, tag });
-
-            if (frame !== lastFrameHeader) {
-              lastFrameHeader = frame;
-              lastGroupHeader = '';
-              if (frame) treeLines.push('[frame ' + frame + ']');
-            }
-            if (group !== lastGroupHeader) {
-              lastGroupHeader = group;
-              if (group) treeLines.push(group);
-            }
-
-            const flags = [];
-            if (doc.activeElement === el) flags.push('focused');
-            if (inputType === 'password') flags.push('password');
-            if (normRole === 'checkbox' || normRole === 'switch' || normRole === 'radio' || inputType === 'checkbox' || inputType === 'radio') {
-              const ariaChk = el.getAttribute('aria-checked');
-              const chk = (tag === 'INPUT') ? Boolean(el.checked) : (ariaChk === 'true');
-              if (ariaChk === 'mixed') flags.push('mixed');
-              else flags.push(chk ? 'checked' : 'unchecked');
-            }
-            if (el.getAttribute('aria-selected') === 'true') flags.push('selected');
-            const exp = el.getAttribute('aria-expanded');
-            if (exp === 'true') flags.push('expanded');
-            else if (exp === 'false') flags.push('collapsed');
-            if (el.getAttribute('aria-pressed') === 'true') flags.push('pressed');
-            if (Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true') flags.push('disabled');
-            if (Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true') flags.push('readonly');
-            if (Boolean(el.required) || el.getAttribute('aria-required') === 'true') flags.push('required');
-            if (el.getAttribute('aria-invalid') === 'true') flags.push('invalid');
-            if (el.getAttribute('aria-haspopup')) flags.push('popup');
-            if (occluded) flags.push('occluded');
-            if (!inVp) flags.push('offscreen');
-
-            let line = (group ? '  ' : '') + ref + ' ' + normRole;
-            if (name) line += ' "' + name.replace(/"/g, "'") + '"';
-            if (val && val !== name) line += ' val="' + val.replace(/"/g, "'") + '"';
-            if (placeholder && placeholder !== name && !val) line += ' ph="' + placeholder.replace(/"/g, "'") + '"';
-            if (tag === 'SELECT' && el.options && el.options.length > 0) {
-              const optPreview = Array.from(el.options).slice(0, 6).map(o => cleanText(o.text || o.value, 24)).join('|');
-              if (optPreview) line += ' opts=[' + optPreview + (el.options.length > 6 ? '|...' : '') + ']';
-            }
-            if (flags.length > 0) line += ' [' + flags.join(',') + ']';
-            treeLines.push(line);
-
-            if (elements) {
-              const item = {
-                ref,
-                tag: tag.toLowerCase(),
-                role: normRole,
-                name,
-                inViewport: inVp,
-                rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
-              };
-              if (frame) item.frame = frame;
-              if (group) item.group = group;
-              if (href) item.href = href;
-              if (val) item.value = val;
-              if (flags.length > 0) item.states = flags;
-              elements.push(item);
-            }
-
-            if (overlay && inVp) {
-              const box = document.createElement('div');
-              const top = Math.max(0, Math.min(vh - 18, Math.round(r.top)));
-              const left = Math.max(0, Math.min(vw - 36, Math.round(r.left)));
-              box.textContent = ref;
-              box.style.cssText = 'position:fixed;left:' + left + 'px;top:' + top + 'px;background:#111827;color:#ffffff;border:1.5px solid #38bdf8;border-radius:4px;font:700 11px/14px monospace;padding:1px 4px;box-shadow:0 1px 3px rgba(0,0,0,0.45);';
-              overlay.appendChild(box);
-            }
-          }
-          window.__piBrowserRefs = refMap;
-
-          const scrollH = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, vh);
-          const scrollY = Math.round(window.scrollY || 0);
-          const pixelsAbove = Math.max(0, scrollY);
-          const pixelsBelow = Math.max(0, scrollH - scrollY - vh);
-
-          const out = {
-            url: location.href,
-            title: document.title || '',
-            viewport: {
-              width: vw,
-              height: vh,
-              scrollX: Math.round(window.scrollX || 0),
-              scrollY,
-              scrollHeight: scrollH,
-              pixelsAbove,
-              pixelsBelow
-            },
-            scope: scopedToModal ? 'modal' : scopeMode,
-            modalActive: Boolean(activeModal),
-            elementCount: selected.length,
-            totalInteractive,
-            occludedCount,
-            tree: treeLines.join('\n'),
-            hints: {
-              hasPasswordField,
-              hasCaptcha,
-              isScrolledToBottom: pixelsBelow <= 24
-            }
-          };
-          if (modalLabel) out.modalLabel = modalLabel;
-          if (scrollableContainers.length > 0) out.scrollableContainers = scrollableContainers;
-          if (framesSeen.length > 0) out.frames = framesSeen.slice(0, 10);
-          if (elements) out.elements = elements;
-          if (maxChars > 0) {
-            const topText = ((root ? root.innerText : (document.body ? document.body.innerText : '')) || '').replace(/\n{3,}/g, '\n\n').trim();
-            const combinedText = frameTexts.length > 0 ? (topText + '\n\n' + frameTexts.join('\n\n')).trim() : topText;
-            out.text = combinedText.slice(0, maxChars);
-            if (combinedText.length > maxChars) out.textTruncated = true;
-          }
-          return JSON.stringify(out);
-        })()
-    """.trimIndent()
-    return parseJson(evalJsSync(session, script, 10_000L))
+    val nextEpoch = session.snapshotEpoch.incrementAndGet()
+    val args = JSONObject().apply {
+        put("snapshotEpoch", nextEpoch)
+        put("maxElements", maxElements)
+        put("maxChars", maxChars)
+        put("scope", scope)
+        if (selector != null) put("selector", selector)
+        if (query != null) put("query", query)
+        if (!roleFilter.isNullOrBlank()) put("role", roleFilter)
+        put("drawSomBadges", drawSomBadges)
+        put("includeElementsJson", includeElementsJson)
+        put("includeOccluded", includeOccluded)
+    }
+    return callAgentOp(session, "snapshot", args, timeoutMs = 10_000L)
 }
 
 internal fun HeadlessBrowserEngine.clearSomBadges(session: BrowserSession) {
-    runCatching {
-        evalJsSync(session, "document.getElementById('__pi_som_overlay')?.remove(); true", 1_500L)
+    runCatching { callAgentOp(session, "clearSom", timeoutMs = 1_500L) }
+}
+
+internal fun HeadlessBrowserEngine.readPageMeta(session: BrowserSession): JSONObject =
+    callAgentOp(session, "meta", timeoutMs = 3_000L)
+
+internal fun HeadlessBrowserEngine.extractDom(
+    session: BrowserSession,
+    includeHtml: Boolean,
+    maxLinks: Int,
+    selector: String? = null,
+    deadlineMs: Long? = null,
+    mode: String = "markdown",
+    maxChars: Int = 24_000,
+): JSONObject {
+    val timeoutMs = remainingBudgetMs(deadlineMs, 10_000L).coerceAtLeast(if (deadlineMs == null) 10_000L else 0L)
+    if (timeoutMs <= 0L) return JSONObject()
+    val args = JSONObject().apply {
+        put("mode", mode.trim().lowercase().ifEmpty { "markdown" })
+        put("includeHtml", includeHtml)
+        put("maxLinks", maxLinks)
+        put("maxChars", maxChars)
+        if (selector != null) put("selector", selector)
     }
+    return callAgentOp(session, "extract", args, timeoutMs = timeoutMs)
+}
+
+internal fun HeadlessBrowserEngine.waitSmartSettle(
+    session: BrowserSession,
+    maxSettleMs: Long = 280L,
+    quietMs: Long = 75L,
+    deadlineMs: Long? = null,
+) {
+    if (session.destroyed || session.renderProcessGone) return
+    val cappedMax = if (deadlineMs != null) {
+        remainingBudgetMs(deadlineMs, maxSettleMs)
+    } else {
+        maxSettleMs
+    }
+    if (cappedMax <= 0L) return
+    if (!session.supportsWebMessageListener) {
+        awaitSessionPause(session, cappedMax.coerceAtMost(40L))
+        return
+    }
+    callAgentOpAsync(
+        session = session,
+        op = "smartSettle",
+        args = JSONObject().put("maxSettleMs", cappedMax).put("quietMs", quietMs.coerceAtMost(cappedMax)),
+        timeoutMs = cappedMax + 220L,
+    )
+}
+
+internal fun HeadlessBrowserEngine.waitRafSettle(session: BrowserSession) {
+    waitSmartSettle(session, maxSettleMs = 120L, quietMs = 34L)
 }
 
 internal fun HeadlessBrowserEngine.recentConsoleIssues(session: BrowserSession): JSONArray = synchronized(session.consoleLog) {
@@ -991,69 +653,8 @@ internal fun HeadlessBrowserEngine.recentDialogs(session: BrowserSession): JSONA
     JSONArray(session.dialogLog.toList().takeLast(10))
 }
 
-internal fun HeadlessBrowserEngine.extractDom(
-    session: BrowserSession,
-    includeHtml: Boolean,
-    maxLinks: Int,
-    selector: String? = null,
-    deadlineMs: Long? = null,
-): JSONObject {
-    val resolveBlock = if (selector != null) {
-        buildTargetResolveJs(ref = null, selector = selector)
-    } else {
-        "const el = document.body;"
-    }
-    val script = """
-        (() => {
-          $resolveBlock
-          const root = el;
-          const collectLinks = (node, out, limit) => {
-            if (!node || out.length >= limit) return;
-            const anchors = node.querySelectorAll ? node.querySelectorAll('a[href]') : [];
-            for (let i = 0; i < anchors.length && out.length < limit; i++) {
-              const a = anchors[i];
-              if (a.href) out.push({ text: (a.innerText || '').trim().slice(0, 160), href: a.href });
-            }
-          };
-          const links = [];
-          collectLinks(root || document, links, $maxLinks);
-          const frameTexts = [];
-          if (${if (selector == null) "true" else "false"}) {
-            const iframes = document.querySelectorAll('iframe, frame');
-            for (let i = 0; i < iframes.length; i++) {
-              let cd = null;
-              try { cd = iframes[i].contentDocument; } catch (_) {}
-              if (!cd || !cd.body) continue;
-              const t = (cd.body.innerText || '').trim();
-              if (t) frameTexts.push(t);
-              collectLinks(cd.body, links, $maxLinks);
-            }
-          }
-          const baseText = (root ? root.innerText : '') || '';
-          const fullText = frameTexts.length > 0 ? (baseText + '\n\n' + frameTexts.join('\n\n')).trim() : baseText;
-          return JSON.stringify({
-            title: document.title || '',
-            url: location.href,
-            text: fullText,
-            links: links,
-            html: ${if (includeHtml) "(root ? root.outerHTML : document.documentElement.outerHTML)" else "null"}
-          });
-        })()
-    """.trimIndent()
-    val timeoutMs = remainingBudgetMs(deadlineMs, 10_000L).coerceAtLeast(if (deadlineMs == null) 10_000L else 0L)
-    if (timeoutMs <= 0L) return JSONObject()
-    val raw = evalJsSync(session, script, timeoutMs)
-    return parseJson(raw)
-}
+// ------------------------------------------------ Capture & Visual State Sync ----
 
-
-/**
- * Temporarily routes a headed floating [BrowserSession] into its full-size GPU [VirtualDisplay]
- * (`session.width × session.height`, e.g. `1280×800`) while holding a frozen [PixelCopy] frame
- * in the on-screen floating host so the user sees zero flicker and AI screenshots always match
- * the true configured viewport instead of whatever small rectangle the floating window was
- * dragged to. Never triggers during `userTakeover` or `request_user` so IME & focus stay intact.
- */
 internal fun <T> HeadlessBrowserEngine.withFullViewportCaptureScope(
     session: BrowserSession,
     block: (useOffscreenCapture: Boolean) -> T,
@@ -1105,6 +706,7 @@ internal fun <T> HeadlessBrowserEngine.withFullViewportCaptureScope(
                 val wv = session.webView
                 val host = session.attachedHostContainer?.get()
                 savedHostRef.set(host)
+                if (session.desktopMode) restoreHeadedViewportOverrideOnMain(session)
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 if (host != null && freezeBmp != null && !freezeBmp.isRecycled) {
                     val iv = ImageView(host.context).apply {
@@ -1213,25 +815,9 @@ internal fun HeadlessBrowserEngine.captureFullPageBitmap(
     forceOffscreen: Boolean = false,
 ): FullPageCapture {
     requireBackgroundThread("captureFullPageBitmap")
-    val metricsScript = """
-        (() => {
-          const de = document.documentElement;
-          const b = document.body;
-          const scrollH = Math.max(
-            de ? de.scrollHeight : 0,
-            b ? b.scrollHeight : 0,
-            window.innerHeight || 0
-          );
-          return JSON.stringify({
-            scrollH: scrollH,
-            viewH: window.innerHeight || 1,
-            scrollY: window.scrollY || 0
-          });
-        })()
-    """.trimIndent()
-    val metrics = parseJson(evalJsSync(session, metricsScript, 3_000L))
-    val scrollH = metrics.optDouble("scrollH", 0.0)
-    val viewH = metrics.optDouble("viewH", 0.0).coerceAtLeast(1.0)
+    val metrics = readPageMeta(session)
+    val scrollH = metrics.optDouble("scrollH", session.height.toDouble())
+    val viewH = metrics.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
     val origScrollY = metrics.optInt("scrollY", 0)
     val useHeadedDims = session.isHeaded && !forceOffscreen
     val tileW = if (useHeadedDims) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
@@ -1256,8 +842,8 @@ internal fun HeadlessBrowserEngine.captureFullPageBitmap(
         val maxTiles = (targetHeightPx / tileH.coerceAtLeast(1)) + 3
         while (yPx < targetHeightPx && tiles < maxTiles && !session.destroyed && !session.renderProcessGone) {
             val targetCssY = Math.round(yPx / scale).toInt()
-            val actualRaw = evalJsSync(session, "window.scrollTo({left:0,top:$targetCssY,behavior:'instant'}); window.scrollY", 3_000L)
-            val actualCssY = (decodeJsValue(actualRaw) as? Number)?.toDouble() ?: targetCssY.toDouble()
+            val scrolled = callAgentOp(session, "scrollToY", JSONObject().put("y", targetCssY), timeoutMs = 3_000L)
+            val actualCssY = scrolled.optDouble("scrollY", targetCssY.toDouble())
             val actualYPx = Math.round(actualCssY * scale).toInt().coerceIn(0, (targetHeightPx - 1).coerceAtLeast(0))
             waitRafSettle(session)
             val tileRes = captureSessionBitmap(session, softwareScrollOffsetY = actualYPx, forceOffscreen = forceOffscreen)
@@ -1266,7 +852,6 @@ internal fun HeadlessBrowserEngine.captureFullPageBitmap(
             try {
                 val remainingPx = targetHeightPx - yPx
                 val drawW = minOf(tile.width, tileW)
-                // If browser clamped scrollY near bottom, slice only the uncaptured lower strip of the tile.
                 val srcTop = (yPx - actualYPx).coerceIn(0, tile.height)
                 val drawH = minOf(remainingPx, tile.height - srcTop).coerceAtLeast(0)
                 if (drawW > 0 && drawH > 0) {
@@ -1281,50 +866,11 @@ internal fun HeadlessBrowserEngine.captureFullPageBitmap(
         succeeded = true
         return FullPageCapture(fullBmp, truncated = truncated, scrollHeightPx = fullScrollHeightPx, captureMethod = lastMethod)
     } finally {
-        runCatching { evalJsSync(session, "window.scrollTo({left:0,top:$origScrollY,behavior:'instant'})", 2_000L) }
+        runCatching { callAgentOp(session, "scrollToY", JSONObject().put("y", origScrollY), timeoutMs = 2_000L) }
         if (!succeeded) fullBmp.recycle()
     }
 }
 
-internal fun HeadlessBrowserEngine.waitRafSettle(session: BrowserSession) {
-    if (session.destroyed || session.renderProcessGone) return
-    if (!session.supportsWebMessageListener) {
-        awaitSessionPause(session, 50L)
-        return
-    }
-    val (token, latch, _) = session.msgBridge.register()
-    val secretQ = JSONObject.quote(session.msgBridge.secret)
-    val tokenQ = JSONObject.quote(token)
-    val script = """
-        (() => {
-          const done = () => {
-            if (window.$WEB_MSG_BRIDGE_NAME && typeof window.$WEB_MSG_BRIDGE_NAME.postMessage === 'function') {
-              window.$WEB_MSG_BRIDGE_NAME.postMessage(JSON.stringify({ secret: $secretQ, token: $tokenQ, payload: 'ok' }));
-            }
-          };
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(done));
-          else setTimeout(done, 16);
-        })();
-    """.trimIndent()
-    try {
-        mainHandler.post {
-            if (!session.destroyed && !session.renderProcessGone) {
-                runCatching { session.webView.evaluateJavascript(script, null) }.onFailure { latch.countDown() }
-            } else {
-                latch.countDown()
-            }
-        }
-        latch.await(500L, TimeUnit.MILLISECONDS)
-    } finally {
-        session.msgBridge.remove(token)
-    }
-}
-
-/**
- * Synchronize with Chromium's compositor via official Android API 23+
- * [WebView.postVisualStateCallback] so pending image uploads, DOM paints, and scroll tiles
- * have actually been committed for draw before we capture the surface.
- */
 internal fun HeadlessBrowserEngine.awaitVisualStateCommit(session: BrowserSession, timeoutMs: Long = 1_500L) {
     if (session.destroyed || session.renderProcessGone || isMainThread()) return
     val latch = CountDownLatch(1)
@@ -1337,7 +883,7 @@ internal fun HeadlessBrowserEngine.awaitVisualStateCommit(session: BrowserSessio
         runCatching {
             session.webView.postVisualStateCallback(
                 reqId,
-                object : WebView.VisualStateCallback() {
+                object : android.webkit.WebView.VisualStateCallback() {
                     override fun onComplete(requestId: Long) {
                         if (requestId == reqId) latch.countDown()
                     }
@@ -1350,11 +896,6 @@ internal fun HeadlessBrowserEngine.awaitVisualStateCommit(session: BrowserSessio
     latch.await(timeoutMs, TimeUnit.MILLISECONDS)
 }
 
-/**
- * Captures a headed (on-screen Floating or FullScreen) [WebView] directly from SurfaceFlinger
- * via Android API 26+ [PixelCopy] so GPU-composited WebGL, `<video>`, and CSS 3D layers are
- * captured accurately instead of turning black as happens with software `View.draw(Canvas)`.
- */
 internal fun HeadlessBrowserEngine.captureHeadedPixelCopy(session: BrowserSession): Bitmap? {
     if (isMainThread() || session.destroyed || session.renderProcessGone) return null
     val rectRef = AtomicReference<Rect?>(null)
@@ -1422,7 +963,6 @@ internal fun HeadlessBrowserEngine.captureSessionBitmap(
     softwareScrollOffsetY: Int? = null,
     forceOffscreen: Boolean = false,
 ): CaptureBitmapResult {
-    // Path 1: Headed (Floating during user interaction or FullScreen) -> GPU PixelCopy captures WebGL & video layers accurately.
     if (session.isHeaded && !forceOffscreen && !isMainThread()) {
         waitRafSettle(session)
         awaitVisualStateCommit(session, 1_000L)
@@ -1431,9 +971,6 @@ internal fun HeadlessBrowserEngine.captureSessionBitmap(
         }
     }
 
-    // Path 2: Headless / normalized-viewport GPU VirtualDisplay + ImageReader.
-    // Arm captureRequested & frameWaitLatch *before* committing rAF + visualState so the
-    // resulting GPU-composited WebGL frame is never dropped by OnImageAvailableListener.
     if ((!session.isHeaded || forceOffscreen) && session.hardware && session.virtualDisplay != null && session.imageReader != null) {
         requireBackgroundThread("captureSessionBitmap")
         val frameLatch = CountDownLatch(1)
@@ -1464,27 +1001,26 @@ internal fun HeadlessBrowserEngine.captureSessionBitmap(
                     session.webView.invalidate()
                 }
             }
-            val hasCachedFrame = synchronized(session.readerLock) {
-                val c = session.lastHardwareFrame.get()
-                c != null && !c.isRecycled
-            }
-            frameLatch.await(if (hasCachedFrame) 220L else 700L, TimeUnit.MILLISECONDS)
+            frameLatch.await(700L, TimeUnit.MILLISECONDS)
         } finally {
             session.frameWaitLatch.set(null)
             session.captureRequested.set(false)
         }
         synchronized(session.readerLock) {
-            val cached = session.lastHardwareFrame.get()
-            if (cached != null && !cached.isRecycled && !session.destroyed && !session.renderProcessGone) {
+            val captured = session.lastHardwareFrame.getAndSet(null)
+            if (captured != null && !captured.isRecycled && !session.destroyed && !session.renderProcessGone) {
+                if (captured.width == session.width && captured.height == session.height) {
+                    return CaptureBitmapResult(captured, "virtual_display")
+                }
                 val copy = Bitmap.createBitmap(session.width, session.height, Bitmap.Config.ARGB_8888)
                 val c = Canvas(copy)
-                c.drawBitmap(cached, Rect(0, 0, cached.width, cached.height), Rect(0, 0, session.width, session.height), null)
+                c.drawBitmap(captured, Rect(0, 0, captured.width, captured.height), Rect(0, 0, session.width, session.height), null)
+                runCatching { captured.recycle() }
                 return CaptureBitmapResult(copy, "virtual_display")
             }
         }
     }
 
-    // Path 3: Software Canvas fallback (used only when hardware VirtualDisplay & PixelCopy are unavailable).
     awaitVisualStateCommit(session)
     val useHeadedDims = session.isHeaded && !forceOffscreen
     val targetW = if (useHeadedDims) session.webView.width.takeIf { it > 0 } ?: session.width else session.width
@@ -1574,6 +1110,8 @@ internal fun HeadlessBrowserEngine.imageToBitmap(img: Image): Bitmap {
     return bmp
 }
 
+// ------------------------------------------------ Cookies & Main-World User Eval ----
+
 internal fun HeadlessBrowserEngine.mergeCookieSpec(spec: JSONObject): JSONObject? {
     val nested = spec.optJSONObject("cookies")
     val hasTopClear = spec.has("clear")
@@ -1593,7 +1131,12 @@ internal fun HeadlessBrowserEngine.mergeCookieSpec(spec: JSONObject): JSONObject
     }
 }
 
-internal fun HeadlessBrowserEngine.applyCookies(cm: CookieManager, spec: JSONObject?, defaultUrl: String, deadlineMs: Long?) {
+internal fun HeadlessBrowserEngine.applyCookies(
+    cm: android.webkit.CookieManager,
+    spec: JSONObject?,
+    defaultUrl: String,
+    deadlineMs: Long?,
+) {
     if (spec == null) return
     requireBackgroundThread("applyCookies")
 
@@ -1662,16 +1205,21 @@ internal fun HeadlessBrowserEngine.evalJsSync(session: BrowserSession, script: S
 }
 
 /**
- * Evaluates JS expressions or statements AND awaits returned Promises via WebMessageListener
- * directly through `WebView.evaluateJavascript` without `new Function` / `eval`, so strict
- * Content-Security-Policy (`script-src` without `'unsafe-eval'`) pages work cleanly.
+ * Evaluates user JS (`action="eval"`) in the page's MAIN world AND awaits Promises without
+ * `new Function`/`eval` (strict CSP safe). Relays async results via the per-session random
+ * `CustomEvent` channel when isolated world is active so zero `window.__pi*` globals exist.
  */
 internal fun HeadlessBrowserEngine.evalJsAsyncAware(session: BrowserSession, script: String, timeoutMs: Long): String {
     requireBackgroundThread("evalJsAsyncAware")
     if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return "null"
-    if (!session.supportsWebMessageListener) {
+    if (!session.supportsWebMessageForCurrentOrigin()) {
         return evalJsSync(session, script, timeoutMs)
     }
+    val isolatedProxy = if (session.supportsIsolatedWorld) awaitIsolatedReplyProxy(session, 400L) else null
+    if (session.supportsIsolatedWorld && isolatedProxy == null) {
+        return evalJsSync(session, script, timeoutMs)
+    }
+    val channel = if (session.supportsIsolatedWorld) session.customEventChannel else null
     val (token, latch, valueRef) = session.msgBridge.register()
     val trimmedExpr = script.trimEnd().removeSuffix(";").trimEnd()
     val exprWrapper = buildCspSafeAsyncEvalWrapper(
@@ -1679,6 +1227,7 @@ internal fun HeadlessBrowserEngine.evalJsAsyncAware(session: BrowserSession, scr
         secret = session.msgBridge.secret,
         token = token,
         bodyJs = "return (\n$trimmedExpr\n);",
+        eventChannel = channel,
     )
     val hasReturnOrAwait = Regex("""\b(return|await)\b""").containsMatchIn(script)
     val stmtWrapper = buildCspSafeAsyncEvalWrapper(
@@ -1686,6 +1235,7 @@ internal fun HeadlessBrowserEngine.evalJsAsyncAware(session: BrowserSession, scr
         secret = session.msgBridge.secret,
         token = token,
         bodyJs = script,
+        eventChannel = channel,
     )
     return try {
         mainHandler.post {
@@ -1696,7 +1246,6 @@ internal fun HeadlessBrowserEngine.evalJsAsyncAware(session: BrowserSession, scr
             val started = runCatching {
                 session.webView.evaluateJavascript(exprWrapper) { rv ->
                     if (rv == "\"__pi_async_pending__\"") return@evaluateJavascript
-                    // Expression wrapper had a syntax error; try statement-block form (still zero eval/Function).
                     if (!hasReturnOrAwait) {
                         val blockScript = "try {\n$script\n} catch (__e) { ({ error: String(__e && __e.message ? __e.message : __e) }) }"
                         runCatching {
@@ -1769,36 +1318,31 @@ internal fun HeadlessBrowserEngine.parseStringList(arr: JSONArray?): List<String
     return out
 }
 
-
 internal fun HeadlessBrowserEngine.buildCspSafeAsyncEvalWrapper(
     bridgeName: String,
     secret: String,
     token: String,
     bodyJs: String,
+    eventChannel: String? = null,
 ): String {
     val secretJson = JSONObject.quote(secret)
     val tokenJson = JSONObject.quote(token)
+    val postStmt = if (!eventChannel.isNullOrBlank()) {
+        val chQ = JSONObject.quote(eventChannel)
+        "document.dispatchEvent(new CustomEvent($chQ, { detail: JSON.stringify({ secret: $secretJson, token: $tokenJson, payload }) }));"
+    } else {
+        "if (window.$bridgeName && typeof window.$bridgeName.postMessage === 'function') { window.$bridgeName.postMessage(JSON.stringify({ secret: $secretJson, token: $tokenJson, payload })); }"
+    }
     return """
         (() => {
-          const __send = (payload) => {
-            if (window.$bridgeName && typeof window.$bridgeName.postMessage === 'function') {
-              window.$bridgeName.postMessage(JSON.stringify({ secret: $secretJson, token: $tokenJson, payload }));
-            }
-          };
+          const __send = (payload) => { try { $postStmt } catch (_) {} };
           const __serialize = (v) => {
             if (v === undefined) return 'null';
-            try {
-              const s = JSON.stringify(v);
-              return s === undefined ? 'null' : s;
-            } catch (_) {
-              return JSON.stringify(String(v));
-            }
+            try { const s = JSON.stringify(v); return s === undefined ? 'null' : s; } catch (_) { return JSON.stringify(String(v)); }
           };
           (async () => {
             try {
-              const __v = await (async () => {
-                $bodyJs
-              })();
+              const __v = await (async () => { $bodyJs })();
               __send(__serialize(__v));
             } catch (__runErr) {
               __send(JSON.stringify({ error: String(__runErr && __runErr.message ? __runErr.message : __runErr) }));

@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.pi.bridge.BrowserDisplayMode
+import app.pi.bridge.BrowserSearchEngine
 import app.pi.bridge.DeviceBridgeController
 import app.pi.bridge.DeviceBridgeRouter
 import app.pi.bridge.DeviceCapability
@@ -509,13 +510,15 @@ fun DeviceCapabilityScreen(
 
             item(key = "cap-gpu-renderer", contentType = "cap_card") {
                 var browserMode by remember(revision) { mutableStateOf(store.getBrowserDisplayMode()) }
+                var touchToTakeover by remember(revision) { mutableStateOf(store.isBrowserTouchToTakeoverEnabled()) }
+                var searchEngine by remember(revision) { mutableStateOf(store.getBrowserSearchEngine()) }
                 CapabilityGroupCard(
                     modifier = Modifier.piStagger(index = 3, key = "cap-gpu-renderer", played = played),
                     icon = PiIcons.Language,
                     title = tr("内置浏览器与网页引擎", "Built-in Browser"),
                     summary = tr(
-                        "支持后台无头浏览、元素快照定位与前台人工接管的双态 Chromium 浏览器，可随时从对话页右上角「⋯」打开。",
-                        "Dual-mode Chromium browser with background browsing, interactive snapshots, and live takeover; open anytime from Chat's \"⋯\" menu.",
+                        "支持隔离世界零污染、AI 实时视觉轨迹、无头浏览与前台人工接管的双态 Chromium 浏览器，可随时从对话页右上角「⋯」打开。",
+                        "Dual-mode Chromium browser with isolated-world execution, live AI visual cursor, background browsing, and instant takeover.",
                     ),
                     tools = listOf("web_browser"),
                     state = snapshot.gpuRenderer,
@@ -546,68 +549,180 @@ fun DeviceCapabilityScreen(
                                 "AI runs quietly in background; opens a draggable floating window on Chat only when login or CAPTCHA needs you.",
                             )
                             BrowserDisplayMode.Floating -> tr(
-                                "AI 在对话页操作网页时自动弹出可拖动、可调大小的悬浮窗实时跟随，随时一键全屏；切到其它页面自动收起。",
-                                "Auto-opens a draggable, resizable floating window on Chat while AI browses, with one-tap full-screen; auto-hides off Chat.",
+                                "AI 在对话页操作网页时自动弹出可拖动、可调大小的悬浮窗实时跟随，随时一键全屏或贴边悬浮球。",
+                                "Auto-opens a draggable, resizable floating window on Chat while AI browses, with one-tap full-screen or edge-dock.",
                             )
                         }
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text(
-                                text = tr("AI 运行时的展示方式", "Browser visibility during AI runs"),
-                                style = PiType.caption.copy(fontWeight = FontWeight.Medium),
-                                color = palette.text,
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(PiShapes.control)
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f))
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                for ((mode, label) in modeOptions) {
-                                    val selected = browserMode == mode
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(34.dp)
-                                            .clip(PiShapes.controlInner)
-                                            .background(
-                                                if (selected) MaterialTheme.colorScheme.surfaceContainerLowest
-                                                else Color.Transparent,
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = tr("AI 运行时的展示方式", "Browser visibility during AI runs"),
+                                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.text,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(PiShapes.control)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    for ((mode, label) in modeOptions) {
+                                        val selected = browserMode == mode
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(34.dp)
+                                                .clip(PiShapes.controlInner)
+                                                .background(
+                                                    if (selected) MaterialTheme.colorScheme.surfaceContainerLowest
+                                                    else Color.Transparent,
+                                                )
+                                                .piClickable(
+                                                    pressedScale = PiMotion.pressScaleSubtle,
+                                                    haptic = PiHaptic.Tick,
+                                                    onClick = {
+                                                        if (browserMode != mode) {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            browserMode = mode
+                                                            store.setBrowserDisplayMode(mode)
+                                                            HeadlessBrowserEngine.syncPreferences(
+                                                                mode = mode,
+                                                                touchToTakeover = touchToTakeover,
+                                                                searchEngine = searchEngine,
+                                                            )
+                                                        }
+                                                    },
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = PiType.label.copy(
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                ),
+                                                color = if (selected) palette.accent else palette.muted,
+                                                maxLines = 1,
                                             )
-                                            .piClickable(
-                                                pressedScale = PiMotion.pressScaleSubtle,
-                                                haptic = PiHaptic.Tick,
-                                                onClick = {
-                                                    if (browserMode != mode) {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        browserMode = mode
-                                                        store.setBrowserDisplayMode(mode)
-                                                        HeadlessBrowserEngine.syncDisplayMode(mode)
-                                                    }
-                                                },
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = PiType.label.copy(
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            ),
-                                            color = if (selected) palette.accent else palette.muted,
-                                            maxLines = 1,
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = modeDesc,
+                                    style = PiType.label,
+                                    color = palette.muted,
+                                )
+                            }
+
+                            PiHairline()
+
+                            // Touch-to-Takeover toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = tr("触摸网页自动接管", "Touch-to-Takeover"),
+                                        style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                                        color = palette.text,
+                                    )
+                                    Text(
+                                        text = tr(
+                                            "AI 操作网页时，手指触碰页面立刻暂停 AI 交由你操作，避免手势冲突。",
+                                            "Touching the page while AI is browsing immediately pauses AI so gestures never conflict.",
+                                        ),
+                                        style = PiType.label,
+                                        color = palette.muted,
+                                    )
+                                }
+                                PiSwitch(
+                                    checked = touchToTakeover,
+                                    onCheckedChange = { enabled ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        touchToTakeover = enabled
+                                        store.setBrowserTouchToTakeoverEnabled(enabled)
+                                        HeadlessBrowserEngine.syncPreferences(
+                                            mode = browserMode,
+                                            touchToTakeover = enabled,
+                                            searchEngine = searchEngine,
                                         )
+                                    },
+                                )
+                            }
+
+                            PiHairline()
+
+                            // Default Search Engine selector
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = tr("地址栏默认搜索引擎", "Default omnibox search engine"),
+                                    style = PiType.caption.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.text,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(PiShapes.control)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    for (engine in BrowserSearchEngine.entries) {
+                                        val selected = searchEngine == engine
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(32.dp)
+                                                .clip(PiShapes.controlInner)
+                                                .background(
+                                                    if (selected) MaterialTheme.colorScheme.surfaceContainerLowest
+                                                    else Color.Transparent,
+                                                )
+                                                .piClickable(
+                                                    pressedScale = PiMotion.pressScaleSubtle,
+                                                    haptic = PiHaptic.Tick,
+                                                    onClick = {
+                                                        if (searchEngine != engine) {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            searchEngine = engine
+                                                            store.setBrowserSearchEngine(engine)
+                                                            HeadlessBrowserEngine.syncPreferences(
+                                                                mode = browserMode,
+                                                                touchToTakeover = touchToTakeover,
+                                                                searchEngine = engine,
+                                                            )
+                                                        }
+                                                    },
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = when (engine) {
+                                                    BrowserSearchEngine.Bing -> tr("必应", "Bing")
+                                                    BrowserSearchEngine.Google -> "Google"
+                                                    BrowserSearchEngine.Baidu -> tr("百度", "Baidu")
+                                                    BrowserSearchEngine.DuckDuckGo -> "DDG"
+                                                },
+                                                style = PiType.label.copy(
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                ),
+                                                color = if (selected) palette.accent else palette.muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
-                            Text(
-                                text = modeDesc,
-                                style = PiType.label,
-                                color = palette.muted,
-                            )
                         }
                     },
                     actionLabel = if (snapshot.extensionEnabled && snapshot.gpuRenderer.enabled) {

@@ -374,6 +374,114 @@ class BrowserUiModelsTest {
         assertEquals(100, finished.progressPercent())
         assertTrue(finished.toUiNotice().exportedToPublic)
     }
+
+    @Test
+    fun parseBrowserRef_supportsEpochPrefixAndScrollContainers() {
+        val bare = parseBrowserRef("e5")
+        assertEquals(ParsedBrowserRef("e5", null), bare)
+        assertFalse(bare!!.isScrollContainer)
+
+        assertEquals(ParsedBrowserRef("e12", 3L), parseBrowserRef("s3:e12"))
+        assertEquals(ParsedBrowserRef("e7", 42L), parseBrowserRef("@s42:e7"))
+        assertEquals(ParsedBrowserRef("e9", 1L), parseBrowserRef("[S1:E9]"))
+
+        val sc = parseBrowserRef("s4:sc2")
+        assertEquals(ParsedBrowserRef("sc2", 4L), sc)
+        assertTrue(sc!!.isScrollContainer)
+        assertEquals("sc1", normalizeBrowserRef("sc1"))
+
+        assertNull(parseBrowserRef("s0:e1"))
+        assertNull(parseBrowserRef("sc0"))
+        assertNull(parseBrowserRef("s2:e0"))
+        assertNull(parseBrowserRef("button.submit"))
+    }
+
+    @Test
+    fun computeBrowserSnapshotDiff_preservesDuplicateControlsAcrossRowsWithParentContext() {
+        val before = """
+            [row "Order A"]
+              e1 button "Delete"
+            [row "Order B"]
+              e2 button "Delete"
+              e3 button "Pay"
+        """.trimIndent()
+        val after = """
+            [row "Order A"]
+              e1 button "Delete"
+            [row "Order B"]
+              e2 button "Delete"
+              e3 button "Paid" [disabled]
+        """.trimIndent()
+
+        val diff = computeBrowserSnapshotDiff(before, after)
+        assertTrue(diff.changed)
+        assertEquals(1, diff.removedCount)
+        assertEquals(1, diff.addedCount)
+        assertTrue(diff.diffText.contains("  [row \"Order B\"]"))
+        assertTrue(diff.diffText.contains("-   e3 button \"Pay\""))
+        assertTrue(diff.diffText.contains("+   e3 button \"Paid\" [disabled]"))
+        assertFalse(diff.diffText.contains("Order A"))
+    }
+
+    @Test
+    fun normalizeUserBrowserInput_supportsAllSearchEngines() {
+        assertEquals(
+            "https://www.google.com/search?q=android+webkit",
+            normalizeUserBrowserInput("android webkit", BrowserSearchEngine.Google),
+        )
+        assertEquals(
+            "https://www.baidu.com/s?wd=pi+android",
+            normalizeUserBrowserInput("pi android", BrowserSearchEngine.Baidu),
+        )
+        assertEquals(
+            "https://duckduckgo.com/?q=kotlin+coroutines",
+            normalizeUserBrowserInput("kotlin coroutines", BrowserSearchEngine.DuckDuckGo),
+        )
+        assertEquals(BrowserSearchEngine.Google, BrowserSearchEngine.fromId("google"))
+        assertEquals(BrowserSearchEngine.Bing, BrowserSearchEngine.fromId("unknown"))
+    }
+
+    @Test
+    fun extractChromeVersions_parsesMajorAndFullVersions() {
+        val ua = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/134.0.6998.135 Mobile Safari/537.36"
+        assertEquals("134", extractChromeMajorVersion(ua))
+        assertEquals("134.0.6998.135", extractChromeFullVersion(ua))
+        assertEquals("136", extractChromeMajorVersion(null))
+        assertEquals("136.0.0.0", extractChromeFullVersion("Mozilla/5.0"))
+    }
+
+    @Test
+    fun computeBrowserSnapshotDiff_handlesEmptyTreesAndResetsContextAfterTopLevelItem() {
+        // Whitespace-only difference between two empty trees must never crash Myers diff (maxD == 0).
+        val emptyDiff = computeBrowserSnapshotDiff("   \n\n  ", "")
+        assertFalse(emptyDiff.changed)
+        assertEquals(0, emptyDiff.addedCount)
+        assertEquals(0, emptyDiff.removedCount)
+
+        // Crossing an unchanged top-level item after a group must reset group context.
+        val before = """
+            [row "Row 1"]
+              e1 button "Edit"
+            e2 button "Global Save"
+            [row "Row 1"]
+              e3 button "Old"
+        """.trimIndent()
+        val after = """
+            [row "Row 1"]
+              e1 button "Edit Updated"
+            e2 button "Global Save"
+            [row "Row 1"]
+              e3 button "New"
+        """.trimIndent()
+        val diff = computeBrowserSnapshotDiff(before, after)
+        assertTrue(diff.changed)
+        assertEquals(2, diff.removedCount)
+        assertEquals(2, diff.addedCount)
+        // Context header must be re-emitted for the second [row "Row 1"] block after passing top-level e2.
+        val headerMatches = Regex("""  \[row "Row 1"]""").findAll(diff.diffText).count()
+        assertEquals(2, headerMatches)
+    }
 }
+
 
 
