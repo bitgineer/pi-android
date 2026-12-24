@@ -1066,6 +1066,8 @@ private data class ParsedModelsJson(
     val providers: JsonObject?,
     val hasComments: Boolean,
     val modelCount: Int,
+    val imageModelCount: Int = 0,
+    val classifierModelCount: Int = 0,
     val error: String?,
 )
 
@@ -1117,7 +1119,7 @@ internal fun ModelsJsonImportSheet(
     val parsed = remember(text) {
         val raw = text.trim()
         if (raw.isEmpty()) {
-            ParsedModelsJson(null, null, false, 0, null)
+            ParsedModelsJson(null, null, false, 0, 0, 0, null)
         } else {
             val stripped = PiJsonComments.strip(raw)
             val hasComments = stripped != raw
@@ -1128,6 +1130,8 @@ internal fun ModelsJsonImportSheet(
                         null,
                         hasComments,
                         0,
+                        0,
+                        0,
                         tr("根元素必须是 JSON 对象", "Root must be a JSON object"),
                     )
                 val providers = el["providers"] as? JsonObject
@@ -1136,17 +1140,28 @@ internal fun ModelsJsonImportSheet(
                         null,
                         hasComments,
                         0,
+                        0,
+                        0,
                         tr("缺少 providers 对象（官方 models.json 格式：{ \"providers\": { … } }）", "Missing \"providers\" object (official models.json format: { \"providers\": { … } })"),
                     )
                 var modelCount = 0
+                var imageCount = 0
+                var classifierCount = 0
                 for ((_, pVal) in providers) {
                     val pObj = pVal as? JsonObject ?: continue
                     val arr = pObj["models"] as? JsonArray ?: continue
-                    modelCount += arr.count { it is JsonObject }
+                    for (item in arr) {
+                        val mObj = item as? JsonObject ?: continue
+                        modelCount++
+                        when ((mObj["type"] as? JsonPrimitive)?.content?.trim()?.lowercase()) {
+                            "image" -> imageCount++
+                            "classifier" -> classifierCount++
+                        }
+                    }
                 }
-                ParsedModelsJson(el, providers, hasComments, modelCount, null)
+                ParsedModelsJson(el, providers, hasComments, modelCount, imageCount, classifierCount, null)
             }.getOrElse {
-                ParsedModelsJson(null, null, hasComments, 0, tr("JSON 语法有误", "Invalid JSON syntax"))
+                ParsedModelsJson(null, null, hasComments, 0, 0, 0, tr("JSON 语法有误", "Invalid JSON syntax"))
             }
         }
     }
@@ -1279,6 +1294,15 @@ internal fun ModelsJsonImportSheet(
                                     append(tr("检测到 ${detectedProviders.size} 个供应商", "Detected ${detectedProviders.size} provider(s)"))
                                     if (parsed.modelCount > 0) {
                                         append(tr(" · ${parsed.modelCount} 个模型", " · ${parsed.modelCount} model(s)"))
+                                        if (parsed.imageModelCount > 0 || parsed.classifierModelCount > 0) {
+                                            val chatCount = parsed.modelCount - parsed.imageModelCount - parsed.classifierModelCount
+                                            val parts = buildList {
+                                                if (chatCount > 0) add(tr("对话 $chatCount", "chat $chatCount"))
+                                                if (parsed.imageModelCount > 0) add(tr("生图 ${parsed.imageModelCount}", "image ${parsed.imageModelCount}"))
+                                                if (parsed.classifierModelCount > 0) add(tr("决策 ${parsed.classifierModelCount}", "classifier ${parsed.classifierModelCount}"))
+                                            }
+                                            append("（${parts.joinToString(" · ")}）")
+                                        }
                                     }
                                 },
                                 style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
@@ -1335,24 +1359,29 @@ internal fun ModelsJsonImportSheet(
                         scope.launch {
                             saving = true
                             error = null
-                            // 静默为本次导入 JSON 中未显式声明能力的已知模型补齐 Pi 内置目录能力（不覆盖任何显式字段）
+                            // 按模型类型（chat / image / classifier）分别查官方内置目录并隔离补全，绝不跨类型污染或覆盖显式字段
                             val enrichedIncoming = runCatching {
-                                val candidateIds = LinkedHashSet<String>()
+                                val idsByType = LinkedHashMap<ProviderForm.ModelType, LinkedHashSet<String>>()
                                 for ((_, pVal) in incoming) {
                                     val arr = (pVal as? JsonObject)?.get("models") as? JsonArray ?: continue
                                     for (item in arr) {
                                         val mObj = item as? JsonObject ?: continue
                                         val id = (mObj["id"] as? JsonPrimitive)?.content?.trim().orEmpty()
-                                        if (id.isNotEmpty()) candidateIds += id
+                                        if (id.isEmpty()) continue
+                                        val t = ProviderForm.ModelType.fromWire((mObj["type"] as? JsonPrimitive)?.content)
+                                        idsByType.getOrPut(t) { LinkedHashSet() } += id
                                     }
                                 }
-                                if (candidateIds.isEmpty()) return@runCatching incoming
-                                val matched = h.advanced.matchCatalogModels(ids = candidateIds.toList())
-                                if (matched.isEmpty()) return@runCatching incoming
-                                val refs = matched.associate { it.id.trim() to probedToModelForm(it) }
+                                if (idsByType.isEmpty()) return@runCatching incoming
+                                val allRefs = ArrayList<ProviderForm.ModelForm>()
+                                for ((t, ids) in idsByType) {
+                                    val matched = h.advanced.matchCatalogModels(ids = ids.toList(), type = t.wire)
+                                    matched.forEach { allRefs += probedToModelForm(it) }
+                                }
+                                if (allRefs.isEmpty()) return@runCatching incoming
                                 val (enrichedRoot, count) = ProviderForm.enrichModelsConfigJson(
                                     JsonObject(mapOf("providers" to incoming)),
-                                    refs,
+                                    allRefs,
                                 )
                                 if (count > 0) (enrichedRoot["providers"] as? JsonObject) ?: incoming else incoming
                             }.getOrDefault(incoming)

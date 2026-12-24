@@ -27,6 +27,10 @@ class ModelsHost(
     val catalog: suspend (provider: String) -> List<PiResponses.ModelInfo>,
     /** 目录里全部供应商的全部模型（用于未连接内置供应商的默认 Base URL / API 提示）。 */
     val catalogAll: suspend () -> List<PiResponses.ModelInfo> = { emptyList() },
+    /** 官方生图模型目录（`model.list { type: "image", all, provider }`，供 codemode / 扩展调用，不进入 `/model`）。 */
+    val imageModels: suspend (all: Boolean, provider: String?) -> List<PiResponses.ModelInfo> = { _, _ -> emptyList() },
+    /** 官方决策模型目录（`model.list { type: "classifier", all, provider }`，供 codemode / 扩展调用，不进入 `/model`）。 */
+    val classifierModels: suspend (all: Boolean, provider: String?) -> List<PiResponses.ModelInfo> = { _, _ -> emptyList() },
     /**
      * 选中某个模型作为当前模型（`model.set`）。[persist] = false 只改本会话；true 同时写进
      * 全局默认（SDK 的 `ModelMutationOptions.persist`）。

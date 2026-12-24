@@ -55,6 +55,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import app.pi.ui.components.rememberPiClipboard
@@ -112,8 +114,18 @@ internal fun ProviderSheet(
     var confirmLogout by remember(provider.id) { mutableStateOf(false) }
 
     var catalog by remember(provider.id) { mutableStateOf<List<app.pi.protocol.PiResponses.ModelInfo>?>(null) }
+    var imageCatalog by remember(provider.id) { mutableStateOf<List<app.pi.protocol.PiResponses.ModelInfo>>(emptyList()) }
+    var classifierCatalog by remember(provider.id) { mutableStateOf<List<app.pi.protocol.PiResponses.ModelInfo>>(emptyList()) }
     LaunchedEffect(provider.id, provider.configured) {
-        catalog = host()?.let { h -> runCatching { h.catalog(provider.id) }.getOrNull() }
+        val h = host() ?: return@LaunchedEffect
+        coroutineScope {
+            val chatDef = async { runCatching { h.catalog(provider.id) }.getOrNull() }
+            val imageDef = async { runCatching { h.imageModels(true, provider.id) }.getOrDefault(emptyList()) }
+            val classifierDef = async { runCatching { h.classifierModels(true, provider.id) }.getOrDefault(emptyList()) }
+            catalog = chatDef.await()
+            imageCatalog = imageDef.await()
+            classifierCatalog = classifierDef.await()
+        }
     }
 
     // 面板离开组合时，用独立非取消协程发 auth.cancel，确保宿主立刻释放本地 OAuth 回调端口，不再残留 ERR.BUSY。
@@ -231,6 +243,8 @@ internal fun ProviderSheet(
     }
 
     val allModels = (catalog ?: available).map { it.facts() }
+    val imageModels = remember(imageCatalog) { imageCatalog.map { it.facts() } }
+    val classifierModels = remember(classifierCatalog) { classifierCatalog.map { it.facts() } }
     val connection = connectionOf(facts)
     val configured = provider.configured
     val palette = PiTheme.palette
@@ -276,11 +290,24 @@ internal fun ProviderSheet(
                         ) {
                             ConnectionPill(connection)
                             TagPill(facts.id)
-                            if (allModels.isNotEmpty()) {
+                            val countSummary = buildList {
+                                if (allModels.isNotEmpty()) {
+                                    if (imageModels.isNotEmpty() || classifierModels.isNotEmpty()) {
+                                        add(tr("${allModels.size} 对话", "${allModels.size} chat"))
+                                    } else {
+                                        add(tr("${allModels.size} 模型", "${allModels.size} models"))
+                                    }
+                                }
+                                if (imageModels.isNotEmpty()) add(tr("${imageModels.size} 生图", "${imageModels.size} img"))
+                                if (classifierModels.isNotEmpty()) add(tr("${classifierModels.size} 决策", "${classifierModels.size} clf"))
+                            }.joinToString(" · ")
+                            if (countSummary.isNotEmpty()) {
                                 Text(
-                                    tr("${allModels.size} 模型", "${allModels.size} models"),
+                                    countSummary,
                                     style = PiTheme.text.meta,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -799,6 +826,100 @@ internal fun ProviderSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = PiSettingsMetrics.pageHorizontal + PiSpacing.small),
                     )
+                }
+            }
+
+            // ---- 6. 生图模型目录（只读，严格对齐官方不进 /model 语义） ----
+            if (imageModels.isNotEmpty()) {
+                item(key = "img-models-head", contentType = "section_hdr") {
+                    ModelsSectionLabel(
+                        tr("生图模型（${imageModels.size}）", "Image Models (${imageModels.size})"),
+                        subtitle = tr(
+                            "不进入 /model 对话切换，供 codemode 与扩展生图调用。",
+                            "Not shown in /model; used by codemode and extensions.",
+                        ),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                itemsIndexed(
+                    items = imageModels,
+                    key = { _, m -> "img:${m.provider}/${m.id}" },
+                    contentType = { _, _ -> "provider_aux_model_row" },
+                ) { idx, m ->
+                    val isFirst = idx == 0
+                    val isLast = idx == imageModels.lastIndex
+                    val sliceShape = RoundedCornerShape(
+                        topStart = if (isFirst) PiSettingsMetrics.cardRadius else 0.dp,
+                        topEnd = if (isFirst) PiSettingsMetrics.cardRadius else 0.dp,
+                        bottomStart = if (isLast) PiSettingsMetrics.cardRadius else 0.dp,
+                        bottomEnd = if (isLast) PiSettingsMetrics.cardRadius else 0.dp,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = PiSettingsMetrics.pageHorizontal)
+                            .piSurface(
+                                depth = PiDepth.Flat,
+                                shape = sliceShape,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                borderWidth = 0.dp,
+                            ),
+                    ) {
+                        if (!isFirst) ModelsDivider()
+                        ModelRow(
+                            model = m,
+                            current = false,
+                            selected = false,
+                            onClick = null,
+                        )
+                    }
+                }
+            }
+
+            // ---- 7. 决策模型目录（只读，严格对齐官方不进 /model 语义） ----
+            if (classifierModels.isNotEmpty()) {
+                item(key = "clf-models-head", contentType = "section_hdr") {
+                    ModelsSectionLabel(
+                        tr("决策模型（${classifierModels.size}）", "Classifier Models (${classifierModels.size})"),
+                        subtitle = tr(
+                            "不进入 /model 对话切换，供 codemode 与扩展决策/路由调用。",
+                            "Not shown in /model; used by codemode and extensions.",
+                        ),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                itemsIndexed(
+                    items = classifierModels,
+                    key = { _, m -> "clf:${m.provider}/${m.id}" },
+                    contentType = { _, _ -> "provider_aux_model_row" },
+                ) { idx, m ->
+                    val isFirst = idx == 0
+                    val isLast = idx == classifierModels.lastIndex
+                    val sliceShape = RoundedCornerShape(
+                        topStart = if (isFirst) PiSettingsMetrics.cardRadius else 0.dp,
+                        topEnd = if (isFirst) PiSettingsMetrics.cardRadius else 0.dp,
+                        bottomStart = if (isLast) PiSettingsMetrics.cardRadius else 0.dp,
+                        bottomEnd = if (isLast) PiSettingsMetrics.cardRadius else 0.dp,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = PiSettingsMetrics.pageHorizontal)
+                            .piSurface(
+                                depth = PiDepth.Flat,
+                                shape = sliceShape,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                borderWidth = 0.dp,
+                            ),
+                    ) {
+                        if (!isFirst) ModelsDivider()
+                        ModelRow(
+                            model = m,
+                            current = false,
+                            selected = false,
+                            onClick = null,
+                        )
+                    }
                 }
             }
         }

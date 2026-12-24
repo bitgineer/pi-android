@@ -143,4 +143,52 @@ class ModelsPresentationTest {
         )
         assertTrue(COMMON_APIS.any { it.api == "google-interactions" })
     }
+
+    @Test
+    fun capabilityTagsAndOfficialApiListsCoverAllThreeModelTypes() {
+        // Official KnownApi (11), KnownImageApi (3), KnownClassifierApi (5)
+        assertEquals(11, COMMON_APIS.size)
+        assertEquals(3, COMMON_IMAGE_APIS.size)
+        assertEquals(5, COMMON_CLASSIFIER_APIS.size)
+        assertTrue(COMMON_APIS.any { it.api == "pi-messages" })
+        assertTrue(COMMON_IMAGE_APIS.any { it.api == "openrouter-images" })
+        assertTrue(COMMON_IMAGE_APIS.any { it.api == "openrouter-chat-images" })
+        assertTrue(COMMON_IMAGE_APIS.any { it.api == "pi-image" })
+        assertTrue(COMMON_CLASSIFIER_APIS.any { it.api == "typesafe-system-one" })
+        assertTrue(COMMON_CLASSIFIER_APIS.any { it.api == "pi-decision" })
+
+        val img = ModelFacts(
+            provider = "openrouter",
+            id = "google/gemini-3-pro-image-preview",
+            name = "Gemini Image",
+            reasoning = false,
+            images = true,
+            contextWindow = null,
+            inputCost = 0.0,
+            outputCost = 0.0,
+            type = "image",
+            api = "openrouter-chat-images",
+            output = listOf("image", "text"),
+            imageOutputCost = 30.0,
+        )
+        val imgTags = capabilityTags(img)
+        assertTrue(imgTags.contains("openrouter-chat-images"))
+        assertEquals(3, imgTags.size)
+
+        val clf = ModelFacts(
+            provider = "typesafe",
+            id = "system-one",
+            name = "System One",
+            reasoning = false,
+            images = true,
+            contextWindow = 32768,
+            inputCost = null,
+            outputCost = null,
+            type = "classifier",
+            api = "typesafe-system-one",
+        )
+        val clfTags = capabilityTags(clf)
+        assertTrue(clfTags.contains("typesafe-system-one"))
+        assertEquals(3, clfTags.size)
+    }
 }

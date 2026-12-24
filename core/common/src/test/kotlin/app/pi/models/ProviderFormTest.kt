@@ -485,4 +485,263 @@ class ProviderFormTest {
         val overrideOnlyStrict = (ProviderForm(id = "deepseek", compat = ProviderForm.CompatForm(supportsStrictMode = false)).toJson() as ProviderForm.Result.Ok).json
         assertTrue(ProviderForm.hasEffectiveOverride(overrideOnlyStrict))
     }
+
+    @Test
+    fun imageAndClassifierModelsRoundTripAndIsolateSchemaFields() {
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "baseUrl": "https://openrouter.ai/api/v1",
+              "api": "openai-completions",
+              "apiKey": "${'$'}OR_KEY",
+              "imageModelOverrides": {
+                "google/gemini-3-pro-image-preview": { "name": "Nano Banana" }
+              },
+              "classifierModelOverrides": {
+                "system-one": { "contextWindow": 65536 }
+              },
+              "models": [
+                {
+                  "id": "shared-id",
+                  "name": "Chat Variant",
+                  "reasoning": true,
+                  "contextWindow": 128000,
+                  "maxTokens": 8192,
+                  "headers": { "X-Model": "chat" }
+                },
+                {
+                  "id": "shared-id",
+                  "type": "image",
+                  "name": "Image Variant",
+                  "api": "openrouter-chat-images",
+                  "input": ["text", "image"],
+                  "output": ["image", "text"],
+                  "headers": { "X-Image": "yes" },
+                  "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "imageOutput": 30 }
+                },
+                {
+                  "id": "sys-one-custom",
+                  "type": "classifier",
+                  "api": "typesafe-system-one",
+                  "contextWindow": 32768,
+                  "input": ["text", "image"],
+                  "compat": {
+                    "imageInput": "assets",
+                    "sendImageOptInHeader": true
+                  }
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val form = ProviderForm.from("multi-gw", raw)
+        assertEquals(2, form.modelOverridesCount)
+        assertEquals(3, form.models.size)
+
+        val chat = form.models[0]
+        val img = form.models[1]
+        val clf = form.models[2]
+        assertEquals(ProviderForm.ModelType.Chat, chat.type)
+        assertEquals("X-Model: chat", chat.headersText)
+
+        assertEquals(ProviderForm.ModelType.Image, img.type)
+        assertEquals("openrouter-chat-images", img.api)
+        assertTrue(img.acceptsImages)
+        assertTrue(img.outputsText)
+        assertEquals("X-Image: yes", img.headersText)
+        assertEquals("30", img.costImageOutput)
+
+        assertEquals(ProviderForm.ModelType.Classifier, clf.type)
+        assertEquals("typesafe-system-one", clf.api)
+        assertEquals("32768", clf.contextWindow)
+        assertTrue(clf.acceptsImages)
+        assertEquals("assets", clf.compat.imageInput)
+        assertEquals(true, clf.compat.sendImageOptInHeader)
+
+        // Same model ID across chat & image is allowed and round-trips cleanly
+        val ok = form.toJson() as ProviderForm.Result.Ok
+        val outModels = ok.json["models"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(3, outModels.size)
+
+        // Chat omits type & output
+        assertNull(outModels[0]["type"])
+        assertNull(outModels[0]["output"])
+        assertEquals("chat", outModels[0]["headers"]!!.jsonObject["X-Model"]!!.jsonPrimitive.content)
+
+        // Image writes type=image, output=[image, text], strips chat/classifier-only keys
+        assertEquals("image", outModels[1]["type"]!!.jsonPrimitive.content)
+        assertEquals(listOf("image", "text"), outModels[1]["output"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNull(outModels[1]["reasoning"])
+        assertNull(outModels[1]["contextWindow"])
+        assertNull(outModels[1]["maxTokens"])
+        assertNull(outModels[1]["compat"])
+        assertEquals("yes", outModels[1]["headers"]!!.jsonObject["X-Image"]!!.jsonPrimitive.content)
+
+        // Classifier writes type=classifier, contextWindow, System One compat only
+        assertEquals("classifier", outModels[2]["type"]!!.jsonPrimitive.content)
+        assertEquals("32768", outModels[2]["contextWindow"]!!.jsonPrimitive.content)
+        assertNull(outModels[2]["reasoning"])
+        assertNull(outModels[2]["maxTokens"])
+        assertNull(outModels[2]["output"])
+        val clfCompat = outModels[2]["compat"]!!.jsonObject
+        assertEquals("assets", clfCompat["imageInput"]!!.jsonPrimitive.content)
+        assertEquals(true, clfCompat["sendImageOptInHeader"]!!.jsonPrimitive.boolean)
+
+        // Built-in override with only imageModelOverrides / classifierModelOverrides counts as effective
+        assertTrue(ProviderForm.hasEffectiveOverride(Json.parseToJsonElement("""{"imageModelOverrides":{"a":{"name":"b"}}}""").jsonObject))
+        assertTrue(ProviderForm.hasEffectiveOverride(Json.parseToJsonElement("""{"classifierModelOverrides":{"a":{"contextWindow":8192}}}""").jsonObject))
+    }
+
+    @Test
+    fun rejectsSameTypeDuplicatesMissingClassifierContextAndCrossTypeApis() {
+        // Duplicate within the same type is rejected
+        val dupImg = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "flux", type = ProviderForm.ModelType.Image, api = "openrouter-images"),
+                ProviderForm.ModelForm(id = "flux", type = ProviderForm.ModelType.Image, api = "openrouter-images"),
+            ),
+        ).toJson()
+        assertTrue(dupImg is ProviderForm.Result.Invalid)
+
+        // Classifier requires positive integer contextWindow
+        val missingCtx = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "clf-1", type = ProviderForm.ModelType.Classifier, api = "typesafe-system-one"),
+            ),
+        ).toJson()
+        assertTrue(missingCtx is ProviderForm.Result.Invalid)
+
+        // Cross-type official API mismatches are rejected
+        val imgWithChatApi = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "img-1", type = ProviderForm.ModelType.Image, api = "openai-completions"),
+            ),
+        ).toJson()
+        assertTrue(imgWithChatApi is ProviderForm.Result.Invalid)
+
+        val clfWithImageApi = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "clf-1", type = ProviderForm.ModelType.Classifier, api = "openrouter-images", contextWindow = "32768"),
+            ),
+        ).toJson()
+        assertTrue(clfWithImageApi is ProviderForm.Result.Invalid)
+
+        val chatWithClassifierApi = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "chat-1", type = ProviderForm.ModelType.Chat, api = "typesafe-system-one"),
+            ),
+        ).toJson()
+        assertTrue(chatWithClassifierApi is ProviderForm.Result.Invalid)
+
+        // Custom unknown extension APIs remain allowed for any type
+        val customExtImg = ProviderForm(
+            id = "p",
+            models = listOf(
+                ProviderForm.ModelForm(id = "img-ext", type = ProviderForm.ModelType.Image, api = "my-custom-image-api"),
+            ),
+        ).toJson()
+        assertTrue(customExtImg is ProviderForm.Result.Ok)
+    }
+
+    @Test
+    fun enrichModelsConfigJsonIsolatesByModelTypeAndNeverPollutesImageOrClassifier() {
+        val chatRef = ProviderForm.fromProbedModel(
+            id = "shared-model",
+            type = "chat",
+            contextWindow = 200000,
+            maxTokens = 16384,
+            reasoning = true,
+            acceptsImages = true,
+        )
+        val imgRef = ProviderForm.fromProbedModel(
+            id = "shared-model",
+            type = "image",
+            api = "openrouter-chat-images",
+            acceptsImages = true,
+            output = listOf("image", "text"),
+        )
+        val clfRef = ProviderForm.fromProbedModel(
+            id = "sys-one",
+            type = "classifier",
+            api = "typesafe-system-one",
+            contextWindow = 32768,
+            acceptsImages = true,
+        )
+
+        val root = Json.parseToJsonElement(
+            """
+            {
+              "providers": {
+                "gw": {
+                  "baseUrl": "https://gw.example.com/v1",
+                  "api": "openai-completions",
+                  "models": [
+                    { "id": "shared-model" },
+                    { "id": "shared-model", "type": "image" },
+                    { "id": "sys-one", "type": "classifier", "contextWindow": 32768 }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val (enrichedRoot, count) = ProviderForm.enrichModelsConfigJson(root, listOf(chatRef, imgRef, clfRef))
+        assertEquals(3, count)
+        val out = enrichedRoot["providers"]!!.jsonObject["gw"]!!.jsonObject["models"]!!.jsonArray.map { it.jsonObject }
+
+        // Chat enriched with chat fields only
+        assertEquals(true, out[0]["reasoning"]!!.jsonPrimitive.boolean)
+        assertEquals("200000", out[0]["contextWindow"]!!.jsonPrimitive.content)
+        assertNull(out[0]["output"])
+
+        // Image enriched with image fields only — NO reasoning / contextWindow / maxTokens leaked!
+        assertEquals("image", out[1]["type"]!!.jsonPrimitive.content)
+        assertEquals("openrouter-chat-images", out[1]["api"]!!.jsonPrimitive.content)
+        assertEquals(listOf("image", "text"), out[1]["output"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNull(out[1]["reasoning"])
+        assertNull(out[1]["contextWindow"])
+        assertNull(out[1]["maxTokens"])
+
+        // Classifier enriched with classifier fields only — NO reasoning / maxTokens / output leaked!
+        assertEquals("classifier", out[2]["type"]!!.jsonPrimitive.content)
+        assertEquals("typesafe-system-one", out[2]["api"]!!.jsonPrimitive.content)
+        assertEquals(listOf("text", "image"), out[2]["input"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNull(out[2]["reasoning"])
+        assertNull(out[2]["maxTokens"])
+        assertNull(out[2]["output"])
+    }
+
+    @Test
+    fun formatSdkProviderErrorExplainsPi111Messages() {
+        val noApi = ProviderForm.formatSdkProviderError(
+            raw = """Provider foo: model bar has no "api" specified (and provider has no default "api")""",
+            providerId = "foo",
+            overriding = false,
+            hasExistingOverride = false,
+        )
+        assertTrue(noApi.contains("api"))
+
+        val wrongApi = ProviderForm.formatSdkProviderError(
+            raw = """Provider foo: model bar has type "image" but api "openai-completions" is a chat API""",
+            providerId = "foo",
+            overriding = false,
+            hasExistingOverride = false,
+        )
+        assertTrue(wrongApi.contains("chat"))
+
+        val overrideMsg = ProviderForm.formatSdkProviderError(
+            raw = "Provider openrouter: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", \"imageModelOverrides\", \"classifierModelOverrides\", or \"models\"",
+            providerId = "openrouter",
+            overriding = true,
+            hasExistingOverride = false,
+        )
+        assertTrue(overrideMsg.contains("openrouter"))
+    }
 }

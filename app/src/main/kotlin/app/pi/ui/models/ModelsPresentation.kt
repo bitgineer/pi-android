@@ -263,6 +263,16 @@ data class ModelFacts(
     val label: String? = null,
     /** Pi 1.9.0 同类模型排序权重：数值越小排越前，未设置时为 0。 */
     val rank: Int = 0,
+    /** 官方模型类型：`"chat"` | `"image"` | `"classifier"`。 */
+    val type: String = "chat",
+    /** 模型协议标识（如 `openrouter-images`、`typesafe-system-one`）。 */
+    val api: String? = null,
+    /** 生图模型输出模态（如 `["image"]` 或 `["image", "text"]`）。 */
+    val output: List<String> = emptyList(),
+    /** 生图模型图片输出单价（美元 / 百万 token）。 */
+    val imageOutputCost: Double? = null,
+    /** 目录模式下是否已具备可用凭据。 */
+    val available: Boolean = true,
 ) {
     val title: String get() = name.ifBlank { id }
     fun sameAs(provider: String?, id: String?): Boolean = provider == this.provider && id == this.id
@@ -291,12 +301,24 @@ fun priceLabel(input: Double?, output: Double?): String? {
 internal fun trimmed(d: Double): String =
     BigDecimal.valueOf(d).stripTrailingZeros().let { if (it.scale() < 0) it.setScale(0) else it }.toPlainString()
 
-/** 模型行上的能力小标签，顺序固定：推理、看图、上下文。 */
-fun capabilityTags(m: ModelFacts): List<String> = listOfNotNull(
-    if (m.reasoning) tr("推理", "Reasoning") else null,
-    if (m.images) tr("看图", "Vision") else null,
-    contextLabel(m.contextWindow)?.let { tr("$it 上下文", "$it ctx") },
-)
+/** 模型行上的能力小标签：严格按官方模型类型展示真实能力，不臆造不适用字段。 */
+fun capabilityTags(m: ModelFacts): List<String> = when (m.type) {
+    "image" -> listOfNotNull(
+        if (m.images) tr("图生图", "Image-to-Image") else tr("文生图", "Text-to-Image"),
+        if ("text" in m.output) tr("含文本输出", "Text + Image") else null,
+        m.api?.takeIf { it.isNotBlank() },
+    )
+    "classifier" -> listOfNotNull(
+        if (m.images) tr("含图片输入", "Image Input") else null,
+        contextLabel(m.contextWindow)?.let { tr("$it 上下文", "$it ctx") },
+        m.api?.takeIf { it.isNotBlank() },
+    )
+    else -> listOfNotNull(
+        if (m.reasoning) tr("推理", "Reasoning") else null,
+        if (m.images) tr("看图", "Vision") else null,
+        contextLabel(m.contextWindow)?.let { tr("$it 上下文", "$it ctx") },
+    )
+}
 
 fun searchModels(models: List<ModelFacts>, providerNames: Map<String, String>, query: String): List<ModelFacts> =
     models
@@ -406,8 +428,39 @@ val COMMON_APIS: List<ApiChoice>
         ApiChoice("anthropic-messages", "Anthropic"),
         ApiChoice("google-generative-ai", "Gemini"),
         ApiChoice("google-interactions", "Gemini Interactions"),
+        ApiChoice("google-vertex", "Vertex AI"),
+        ApiChoice("openai-codex-responses", "OpenAI Codex"),
         ApiChoice("azure-openai-responses", "Azure Responses"),
+        ApiChoice("mistral-conversations", "Mistral"),
         ApiChoice("bedrock-converse-stream", "Bedrock"),
+        ApiChoice("pi-messages", "Pi Messages"),
+    )
+
+/** 官方 `@earendil-works/pi-ai@1.11.0` `KnownImageApi`。 */
+val COMMON_IMAGE_APIS: List<ApiChoice>
+    get() = listOf(
+        ApiChoice("openrouter-images", "openrouter-images"),
+        ApiChoice("openrouter-chat-images", "openrouter-chat-images"),
+        ApiChoice("pi-image", "pi-image"),
+    )
+
+/** 官方 `@earendil-works/pi-ai@1.11.0` `KnownClassifierApi`。 */
+val COMMON_CLASSIFIER_APIS: List<ApiChoice>
+    get() = listOf(
+        ApiChoice("typesafe-system-one", "typesafe-system-one"),
+        ApiChoice("cloudflare-workers-ai-system-one", "cloudflare-workers-ai-system-one"),
+        ApiChoice("openai-decisions", "openai-decisions"),
+        ApiChoice("llama-cpp-classify", "llama-cpp-classify"),
+        ApiChoice("pi-decision", "pi-decision"),
+    )
+
+/** System One 决策模型图片入参格式（对齐 `models.schema.json#compat.imageInput`）。 */
+val CLASSIFIER_IMAGE_INPUT_OPTIONS: List<Pair<String, String>>
+    get() = listOf(
+        "" to tr("自动", "Auto"),
+        "assets" to "assets",
+        "images" to "images",
+        "state-image-urls" to "state-image-urls",
     )
 
 /** `compat.thinkingFormat` 常用值（对齐 `@earendil-works/pi-ai/providers/compat-schema`）。 */

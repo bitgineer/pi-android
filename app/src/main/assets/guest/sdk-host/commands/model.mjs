@@ -60,21 +60,55 @@ export function register(reg, { controller }) {
    * 每条模型同时附带官方 `supportedThinkingLevels`（与 `pi-ai/dist/models.js` 一致），供「逐模型思考等级」
    * 选择器直接展示该模型真实支持的档位。
    */
+  const VALID_MODEL_TYPES = new Set(["chat", "image", "classifier"]);
   reg.add("model.list", async (args) => {
     const rt = controller.requireSession().modelRuntime;
+    const modelType = (optStr(args, "type") ?? "chat").trim().toLowerCase() || "chat";
+    if (!VALID_MODEL_TYPES.has(modelType)) {
+      throw bad(`不支持的模型类型：${modelType}（可选 chat / image / classifier）`);
+    }
+    const includeAll = bool(args, "all", false);
+    const provider = optStr(args, "provider");
+    if (modelType === "image" || modelType === "classifier") {
+      if (!includeAll) {
+        const list =
+          typeof rt.getAvailableOfType === "function"
+            ? await rt.getAvailableOfType(modelType, provider)
+            : [];
+        return {
+          models: list.map((m) => ({
+            ...m,
+            type: modelType,
+            available: true,
+          })),
+        };
+      }
+      const list =
+        typeof rt.getModelsOfType === "function"
+          ? rt.getModelsOfType(modelType, provider)
+          : [];
+      return {
+        models: list.map((m) => ({
+          ...m,
+          type: modelType,
+          available: rt.hasConfiguredAuth(m.provider),
+        })),
+      };
+    }
     const sdkFn = await resolveSupportedThinkingLevelsFn(controller.cfg.piDir);
-    if (!bool(args, "all", false)) {
+    if (!includeAll) {
       return {
         models: rt.getAvailableSnapshot().map((m) => ({
           ...m,
+          type: "chat",
           supportedThinkingLevels: supportedThinkingLevelsOf(m, sdkFn),
         })),
       };
     }
-    const provider = optStr(args, "provider");
     return {
       models: rt.getModels(provider).map((m) => ({
         ...m,
+        type: "chat",
         available: rt.hasConfiguredAuth(m.provider),
         supportedThinkingLevels: supportedThinkingLevelsOf(m, sdkFn),
       })),

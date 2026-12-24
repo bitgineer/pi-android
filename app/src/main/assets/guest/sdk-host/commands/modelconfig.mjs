@@ -920,10 +920,27 @@ export function findCatalogReference(rawId, index, { providerId = "", api = "" }
 /**
  * 用 Pi 内置模型目录为探测结果补全上游省略的能力字段（上游明确声明的字段永远优先，绝不覆盖）。
  */
-export function enrichProbedModels(probedModels, catalogModels, { providerId = "", api = "", builtinIds = null } = {}) {
+function extractClassifierCompat(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.imageInput === "string" && raw.imageInput.trim()) {
+    out.imageInput = raw.imageInput.trim();
+  }
+  if (typeof raw.sendImageOptInHeader === "boolean") {
+    out.sendImageOptInHeader = raw.sendImageOptInHeader;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function enrichProbedModels(
+  probedModels,
+  catalogModels,
+  { providerId = "", api = "", builtinIds = null, type = "chat" } = {},
+) {
   if (!Array.isArray(probedModels) || probedModels.length === 0) return [];
   if (!Array.isArray(catalogModels) || catalogModels.length === 0) return probedModels;
 
+  const modelType = type === "image" || type === "classifier" ? type : "chat";
   const index = buildCatalogIndex(catalogModels, { excludeProviderId: providerId, builtinIds });
   return probedModels.map((item) => {
     const ref = findCatalogReference(item.id, index, { providerId, api });
@@ -933,21 +950,116 @@ export function enrichProbedModels(probedModels, catalogModels, { providerId = "
     let filledAny = false;
 
     const refAcceptsImages = Array.isArray(ref.input) ? ref.input.includes("image") : null;
-    const refReasoning = typeof ref.reasoning === "boolean" ? ref.reasoning : null;
-    const refContext = positiveInt(ref.contextWindow);
-    const refMaxTokens = positiveInt(ref.maxTokens);
     const refCost = parseCostMetadata(ref);
     const refInputLimits = parseInputLimits(ref);
-    const refThinking = parseThinkingMetadata(ref);
     const refDisplay =
       typeof ref.name === "string" && ref.name.trim() && ref.name.trim() !== ref.id && ref.name.trim() !== item.id
         ? ref.name.trim()
         : null;
+    const refApi = typeof ref.api === "string" && ref.api.trim() ? ref.api.trim() : null;
+    const matchedCatalogId = ref.provider ? `${ref.provider}/${ref.id}` : ref.id;
 
     let name = item.name;
     if (!name && refDisplay) {
       name = refDisplay;
     }
+
+    let acceptsImages = item.acceptsImages;
+    if (acceptsImages === null && refAcceptsImages !== null) {
+      acceptsImages = refAcceptsImages;
+      filledAny = true;
+    }
+
+    let cost = item.cost ?? null;
+    if (cost === null && refCost !== null) {
+      cost = refCost;
+      filledAny = true;
+    }
+
+    let inputLimits = item.inputLimits ?? null;
+    if (inputLimits === null && acceptsImages === true && refInputLimits !== null) {
+      inputLimits = refInputLimits;
+      filledAny = true;
+    }
+
+    if (modelType === "image") {
+      const refOutput = Array.isArray(ref.output)
+        ? ref.output.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+        : null;
+      let resolvedApi = item.api ?? null;
+      if (!resolvedApi && refApi) {
+        resolvedApi = refApi;
+        filledAny = true;
+      }
+      let output = Array.isArray(item.output) && item.output.length > 0 ? item.output : null;
+      if (!output && refOutput && refOutput.length > 0) {
+        output = refOutput;
+        filledAny = true;
+      }
+      const metadataSource = filledAny ? (hadUpstream ? "merged" : "builtin") : item.metadataSource;
+      return {
+        ...item,
+        type: "image",
+        name,
+        api: resolvedApi,
+        contextWindow: null,
+        maxTokens: null,
+        reasoning: null,
+        thinkingLevelMap: null,
+        thinkingLevels: null,
+        acceptsImages,
+        output,
+        cost,
+        inputLimits,
+        compat: null,
+        metadataSource,
+        matchedCatalogId,
+      };
+    }
+
+    if (modelType === "classifier") {
+      const refContext = positiveInt(ref.contextWindow);
+      const refCompat = extractClassifierCompat(ref.compat);
+      let resolvedApi = item.api ?? null;
+      if (!resolvedApi && refApi) {
+        resolvedApi = refApi;
+        filledAny = true;
+      }
+      let contextWindow = item.contextWindow;
+      if (contextWindow === null && refContext !== null) {
+        contextWindow = refContext;
+        filledAny = true;
+      }
+      let compat = item.compat ?? null;
+      if (!compat && refCompat) {
+        compat = refCompat;
+        filledAny = true;
+      }
+      const metadataSource = filledAny ? (hadUpstream ? "merged" : "builtin") : item.metadataSource;
+      return {
+        ...item,
+        type: "classifier",
+        name,
+        api: resolvedApi,
+        contextWindow,
+        maxTokens: null,
+        reasoning: null,
+        thinkingLevelMap: null,
+        thinkingLevels: null,
+        acceptsImages,
+        output: null,
+        cost,
+        inputLimits,
+        compat,
+        metadataSource,
+        matchedCatalogId,
+      };
+    }
+
+    const refReasoning = typeof ref.reasoning === "boolean" ? ref.reasoning : null;
+    const refContext = positiveInt(ref.contextWindow);
+    const refMaxTokens = positiveInt(ref.maxTokens);
+    const refThinking = parseThinkingMetadata(ref);
 
     let contextWindow = item.contextWindow;
     if (contextWindow === null && refContext !== null) {
@@ -967,12 +1079,6 @@ export function enrichProbedModels(probedModels, catalogModels, { providerId = "
       filledAny = true;
     }
 
-    let acceptsImages = item.acceptsImages;
-    if (acceptsImages === null && refAcceptsImages !== null) {
-      acceptsImages = refAcceptsImages;
-      filledAny = true;
-    }
-
     let thinkingLevelMap = item.thinkingLevelMap;
     let thinkingLevels = item.thinkingLevels;
     if (reasoning === true && thinkingLevelMap === null && refThinking.thinkingLevelMap !== null) {
@@ -981,23 +1087,11 @@ export function enrichProbedModels(probedModels, catalogModels, { providerId = "
       filledAny = true;
     }
 
-    let cost = item.cost ?? null;
-    if (cost === null && refCost !== null) {
-      cost = refCost;
-      filledAny = true;
-    }
-
-    let inputLimits = item.inputLimits ?? null;
-    if (inputLimits === null && acceptsImages === true && refInputLimits !== null) {
-      inputLimits = refInputLimits;
-      filledAny = true;
-    }
-
     const metadataSource = filledAny ? (hadUpstream ? "merged" : "builtin") : item.metadataSource;
-    const matchedCatalogId = ref.provider ? `${ref.provider}/${ref.id}` : ref.id;
 
     return {
       ...item,
+      type: "chat",
       name,
       contextWindow,
       maxTokens,
@@ -1049,10 +1143,17 @@ export function register(reg, { controller, hub }) {
   const authPath = () => join(controller.cfg.agentDir, "auth.json");
   const runtime = () => controller.requireSession().modelRuntime;
 
-  function catalogSnapshot() {
+  function catalogSnapshot(type = "chat") {
     try {
       const rt = runtime();
-      const models = typeof rt?.getModels === "function" ? rt.getModels() : [];
+      const models =
+        type === "image" || type === "classifier"
+          ? typeof rt?.getModelsOfType === "function"
+            ? rt.getModelsOfType(type)
+            : []
+          : typeof rt?.getModels === "function"
+            ? rt.getModels()
+            : [];
       const builtinIds = rt?.builtins instanceof Set ? rt.builtins : null;
       return { models: Array.isArray(models) ? models : [], builtinIds };
     } catch {
@@ -1184,6 +1285,8 @@ export function register(reg, { controller, hub }) {
     if (!rawIds) throw bad("ids 必须是字符串数组");
     const providerId = (optStr(args, "providerId") ?? "").trim();
     const api = (optStr(args, "api") ?? "").trim();
+    const rawType = (optStr(args, "type") ?? "chat").trim().toLowerCase();
+    const modelType = rawType === "image" || rawType === "classifier" ? rawType : "chat";
 
     const seeds = [];
     const seen = new Set();
@@ -1194,23 +1297,27 @@ export function register(reg, { controller, hub }) {
       seen.add(id);
       seeds.push({
         id,
+        type: modelType,
         name: null,
+        api: null,
         contextWindow: null,
         maxTokens: null,
         reasoning: null,
         acceptsImages: null,
+        output: null,
         thinkingLevelMap: null,
         thinkingLevels: null,
         thinkingDegraded: null,
         thinkingUnmapped: null,
         cost: null,
         inputLimits: null,
+        compat: null,
         metadataSource: null,
         matchedCatalogId: null,
       });
     }
-    const { models: catalog, builtinIds } = catalogSnapshot();
-    const matched = enrichProbedModels(seeds, catalog, { providerId, api, builtinIds }).filter(
+    const { models: catalog, builtinIds } = catalogSnapshot(modelType);
+    const matched = enrichProbedModels(seeds, catalog, { providerId, api, builtinIds, type: modelType }).filter(
       (m) => m.matchedCatalogId !== null,
     );
     return { matches: matched };

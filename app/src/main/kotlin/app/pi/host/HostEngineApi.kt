@@ -118,6 +118,23 @@ class HostEngineApi(private val commands: HostCommands) {
             read("model.list", obj { put("all", JsonPrimitive(true)); if (provider != null) put("provider", JsonPrimitive(provider)) }),
         )
 
+    /** 按官方模型类型查询模型目录（`"chat"` | `"image"` | `"classifier"`，调用 SDK `getAvailableOfType` / `getModelsOfType`）。 */
+    suspend fun getModelsOfType(
+        type: String,
+        all: Boolean = false,
+        provider: String? = null,
+    ): List<PiResponses.ModelInfo> =
+        PiResponses.availableModels(
+            read(
+                "model.list",
+                obj {
+                    put("type", JsonPrimitive(type))
+                    if (all) put("all", JsonPrimitive(true))
+                    if (provider != null) put("provider", JsonPrimitive(provider))
+                },
+            ),
+        )
+
     suspend fun getAvailableThinkingLevels(): List<String> = PiResponses.thinkingLevels(read("thinking.levels"))
 
     suspend fun getCommands(): List<PiResponses.SlashCommand> = PiResponses.slashCommands(read("catalog.commands"))

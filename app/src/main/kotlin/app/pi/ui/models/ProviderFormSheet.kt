@@ -98,6 +98,13 @@ private val OUTPUT_PRESETS = listOf(
     "64K" to "65536",
 )
 
+private val CLASSIFIER_CONTEXT_PRESETS = listOf(
+    "8K" to "8192",
+    "32K" to "32768",
+    "64K" to "65536",
+    "128K" to "128000",
+)
+
 internal fun probedToModelForm(m: HostAdvanced.ProbedModel): ProviderForm.ModelForm =
     ProviderForm.fromProbedModel(
         id = m.id,
@@ -113,6 +120,10 @@ internal fun probedToModelForm(m: HostAdvanced.ProbedModel): ProviderForm.ModelF
         costCacheWrite = m.cost?.cacheWrite,
         costImageOutput = m.cost?.imageOutput,
         inputLimits = m.inputLimits,
+        type = m.type,
+        api = m.api,
+        output = m.output,
+        compat = m.compat,
     )
 
 /**
@@ -227,10 +238,10 @@ internal fun ProviderFormSheet(
 
             if (f.modelOverridesCount > 0) {
                 FormBanner(
-                    title = tr("保留内置模型覆盖", "Built-in modelOverrides Preserved"),
+                    title = tr("保留内置模型覆盖", "Built-in Model Overrides Preserved"),
                     text = tr(
-                        "该配置包含 ${f.modelOverridesCount} 条 modelOverrides，保存时完整保留；如需微调请使用「导入 / 编辑 models.json」。",
-                        "Includes ${f.modelOverridesCount} modelOverrides entries preserved lossless on save. Edit them in \"Import / Edit models.json\" if needed.",
+                        "该配置包含 ${f.modelOverridesCount} 条内置模型覆盖（modelOverrides / imageModelOverrides / classifierModelOverrides），保存时完整保留；如需微调请使用「导入 / 编辑 models.json」。",
+                        "Includes ${f.modelOverridesCount} built-in override entries (modelOverrides / imageModelOverrides / classifierModelOverrides) preserved lossless on save. Edit them in \"Import / Edit models.json\" if needed.",
                     ),
                     tone = palette.accent,
                     icon = PiIcons.Info,
@@ -715,9 +726,10 @@ internal fun ProviderFormSheet(
     editingModel?.let { target ->
         val existingIdx = (target as? ModelEditTarget.Existing)?.index
         val initialModel = existingIdx?.let { f.models.getOrNull(it) } ?: ProviderForm.ModelForm()
-        val otherModelIds = remember(f.models, existingIdx) {
+        val otherModelKeys = remember(f.models, existingIdx) {
             f.models.mapIndexedNotNull { idx, m ->
-                if (idx == existingIdx) null else m.id.trim().takeIf(String::isNotEmpty)
+                val clean = m.id.trim()
+                if (idx == existingIdx || clean.isEmpty()) null else (m.type to clean)
             }.toSet()
         }
         ModelDetailEditorSheet(
@@ -725,7 +737,7 @@ internal fun ProviderFormSheet(
             isNew = target is ModelEditTarget.New,
             providerApi = f.api.ifBlank { activeHint?.defaultApi.orEmpty() },
             providerId = activeId,
-            otherModelIds = otherModelIds,
+            otherModelKeys = otherModelKeys,
             host = host,
             onDismiss = { editingModel = null },
             onDelete = existingIdx?.let { idx ->
@@ -748,19 +760,25 @@ internal fun ProviderFormSheet(
 
     // ---- 上游拉取多选 Sheet ----
     probeResult?.let { result ->
-        val existingIds = remember(f.models) {
-            f.models.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }.toSet()
+        val existingChatIds = remember(f.models) {
+            f.models.filter { it.type == ProviderForm.ModelType.Chat }
+                .mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }
+                .toSet()
         }
         ProbeModelsPickerSheet(
             result = result,
-            existingIds = existingIds,
+            existingIds = existingChatIds,
             onDismiss = { probeResult = null },
             onConfirm = { picked ->
                 val incoming = picked.map(::probedToModelForm)
-                val beforeIds = f.models.mapNotNull { it.id.trim().takeIf(String::isNotEmpty) }.toSet()
+                val beforeKeys = f.models.mapNotNull { m ->
+                    m.id.trim().takeIf(String::isNotEmpty)?.let { m.type to it }
+                }.toSet()
                 val merged = ProviderForm.mergeProbedModels(f.models, incoming)
-                val addedModels = merged.filter { it.id.trim().isNotEmpty() && it.id.trim() !in beforeIds }
-                val addedCount = addedModels.size
+                val addedCount = merged.count { m ->
+                    val cid = m.id.trim()
+                    cid.isNotEmpty() && (m.type to cid) !in beforeKeys
+                }
                 f = f.copy(models = merged)
                 probeResult = null
                 if (addedCount > 0) {
@@ -802,8 +820,7 @@ internal fun ProviderFormSheet(
     }
 }
 
-/** 供应商表单内的紧凑模型摘要行：一眼看清视觉/推理/上下文/价格，轻点进入独立编辑面板。 */
-@OptIn(ExperimentalLayoutApi::class)
+/** 供应商表单内的紧凑模型摘要行：按官方类型（对话 / 生图 / 决策）呈现无框中点元信息，轻点进入独立编辑面板。 */
 @Composable
 private fun ConfiguredModelRow(
     model: ProviderForm.ModelForm,
@@ -811,14 +828,24 @@ private fun ConfiguredModelRow(
     onClick: () -> Unit,
 ) {
     val palette = PiTheme.palette
-    val hasAdvanced = model.api.isNotBlank() ||
-        model.baseUrl.isNotBlank() ||
-        model.compat.hasUiFields ||
-        model.compat.extra.isNotEmpty()
+    val hasAdvanced = when (model.type) {
+        ProviderForm.ModelType.Chat -> model.api.isNotBlank() ||
+            model.baseUrl.isNotBlank() ||
+            model.headersText.isNotBlank() ||
+            model.compat.hasUiFields ||
+            model.compat.extra.isNotEmpty()
+        ProviderForm.ModelType.Image -> model.baseUrl.isNotBlank() ||
+            model.headersText.isNotBlank()
+        ProviderForm.ModelType.Classifier -> model.baseUrl.isNotBlank() ||
+            model.headersText.isNotBlank() ||
+            model.compat.hasClassifierUiFields ||
+            model.compat.extra.isNotEmpty()
+    }
     val ctxLong = model.contextWindow.trim().toLongOrNull()?.takeIf { it > 0 }
     val maxOutLong = model.maxTokens.trim().toLongOrNull()?.takeIf { it > 0 }
     val costIn = model.costInput.trim().toDoubleOrNull()
     val costOut = model.costOutput.trim().toDoubleOrNull()
+    val costImgOut = model.costImageOutput.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
     val price = priceLabel(costIn, costOut)
 
     Row(
@@ -834,13 +861,24 @@ private fun ConfiguredModelRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                model.name.ifBlank { model.id }.ifBlank { tr("新模型 #${index + 1}", "New Model #${index + 1}") },
-                style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    model.name.ifBlank { model.id }.ifBlank { tr("新模型 #${index + 1}", "New Model #${index + 1}") },
+                    style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                when (model.type) {
+                    ProviderForm.ModelType.Image -> TagPill(tr("生图", "Image"), tone = palette.accent)
+                    ProviderForm.ModelType.Classifier -> TagPill(tr("决策", "Classifier"), tone = palette.accent)
+                    ProviderForm.ModelType.Chat -> Unit
+                }
+            }
             if (model.id.isNotBlank() && model.name.isNotBlank() && model.name != model.id) {
                 Text(
                     model.id,
@@ -850,41 +888,44 @@ private fun ConfiguredModelRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            val pills = buildList<Pair<String, Boolean>> {
-                if (model.acceptsImages) add(tr("视觉", "Vision") to true)
-                model.extraInputModalities.forEach { add(it to false) }
-                if (model.reasoning) {
-                    val eff = ProviderForm.effectiveThinkingLevels(model.thinkingLevelMap)
-                    val ext = buildList {
-                        if ("xhigh" in eff) add("xhigh")
-                        if ("max" in eff) add("max")
-                    }.joinToString("/")
-                    val label = if (ext.isNotEmpty()) tr("推理 · $ext", "Reasoning · $ext") else tr("推理", "Reasoning")
-                    add(label to true)
-                }
-                contextLabel(ctxLong)?.let { add(tr("$it 上下文", "$it ctx") to false) }
-                contextLabel(maxOutLong)?.let { add(tr("输出 $it", "Out $it") to false) }
-                price?.let { add("$it /M" to false) }
-                if (hasAdvanced) add(tr("已调优", "Tuned") to false)
-            }
-            if (pills.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    pills.forEach { (label, highlight) ->
-                        TagPill(label, tone = if (highlight) palette.accent else palette.muted)
+            val metaItems = when (model.type) {
+                ProviderForm.ModelType.Image -> buildList {
+                    add(if (model.acceptsImages) tr("图生图", "Image-to-Image") else tr("文生图", "Text-to-Image"))
+                    if (model.outputsText) add(tr("含文本输出", "Text + Image"))
+                    model.extraOutputModalities.forEach { add(it) }
+                    model.api.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    if (costImgOut != null) {
+                        add(tr("出图 \$${trimmed(costImgOut)} /M", "Img \$${trimmed(costImgOut)} /M"))
+                    } else {
+                        price?.let { add("$it /M") }
                     }
+                    if (hasAdvanced) add(tr("已调优", "Tuned"))
                 }
-            } else {
-                Text(
-                    tr("纯文本", "Text only"),
-                    style = PiTheme.text.meta,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                ProviderForm.ModelType.Classifier -> buildList {
+                    if (model.acceptsImages) add(tr("含图片输入", "Image Input"))
+                    contextLabel(ctxLong)?.let { add(tr("$it 上下文", "$it ctx")) }
+                    model.api.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    price?.let { add("$it /M") }
+                    if (hasAdvanced) add(tr("已调优", "Tuned"))
+                }
+                ProviderForm.ModelType.Chat -> buildList {
+                    if (model.acceptsImages) add(tr("视觉", "Vision"))
+                    model.extraInputModalities.forEach { add(it) }
+                    if (model.reasoning) {
+                        val eff = ProviderForm.effectiveThinkingLevels(model.thinkingLevelMap)
+                        val ext = buildList {
+                            if ("xhigh" in eff) add("xhigh")
+                            if ("max" in eff) add("max")
+                        }.joinToString("/")
+                        add(if (ext.isNotEmpty()) tr("推理 · $ext", "Reasoning · $ext") else tr("推理", "Reasoning"))
+                    }
+                    contextLabel(ctxLong)?.let { add(tr("$it 上下文", "$it ctx")) }
+                    contextLabel(maxOutLong)?.let { add(tr("输出 $it", "Out $it")) }
+                    price?.let { add("$it /M") }
+                    if (hasAdvanced) add(tr("已调优", "Tuned"))
+                }.ifEmpty { listOf(tr("纯文本", "Text only")) }
             }
+            TagRow(tags = metaItems)
         }
         Icon(
             imageVector = PiIcons.ChevronRight,
@@ -895,15 +936,14 @@ private fun ConfiguredModelRow(
     }
 }
 
-/** 独立的单模型详情编辑器：新增模型输入 ID 时自动静默匹配内置目录默认值，手改后绝不覆盖。 */
-@OptIn(ExperimentalLayoutApi::class)
+/** 独立的单模型详情编辑器：对齐官方 `chat / image / classifier` 三类 Schema，新增输入 ID 自动按类型静默匹配内置目录。 */
 @Composable
 private fun ModelDetailEditorSheet(
     initial: ProviderForm.ModelForm,
     isNew: Boolean,
     providerApi: String,
     providerId: String,
-    otherModelIds: Set<String>,
+    otherModelKeys: Set<Pair<ProviderForm.ModelType, String>>,
     host: () -> ModelsHost?,
     onDismiss: () -> Unit,
     onDelete: (() -> Unit)?,
@@ -912,34 +952,47 @@ private fun ModelDetailEditorSheet(
     val palette = PiTheme.palette
     var draft by remember(initial) { mutableStateOf(initial) }
     val hasAdvancedInitially = remember(initial) {
-        initial.api.isNotBlank() ||
-            initial.baseUrl.isNotBlank() ||
-            initial.hasCost ||
-            initial.compat.hasUiFields ||
-            initial.compat.extra.isNotEmpty()
+        when (initial.type) {
+            ProviderForm.ModelType.Chat -> initial.api.isNotBlank() ||
+                initial.baseUrl.isNotBlank() ||
+                initial.headersText.isNotBlank() ||
+                initial.hasCost ||
+                initial.compat.hasUiFields ||
+                initial.compat.extra.isNotEmpty()
+            ProviderForm.ModelType.Image -> initial.baseUrl.isNotBlank() ||
+                initial.headersText.isNotBlank() ||
+                initial.hasCost
+            ProviderForm.ModelType.Classifier -> initial.baseUrl.isNotBlank() ||
+                initial.headersText.isNotBlank() ||
+                initial.hasCost ||
+                initial.compat.hasClassifierUiFields ||
+                initial.compat.extra.isNotEmpty()
+        }
     }
     var advancedOpen by remember(initial) { mutableStateOf(hasAdvancedInitially) }
     var userTouchedVision by remember(initial) { mutableStateOf(!isNew) }
     var userTouchedReasoning by remember(initial) { mutableStateOf(!isNew) }
-    var lastAutoMatchedId by remember(initial) { mutableStateOf("") }
+    var lastAutoMatchedKey by remember(initial) { mutableStateOf<Pair<ProviderForm.ModelType, String>?>(null) }
     var validationError by remember(initial) { mutableStateOf<String?>(null) }
 
-    // 新增模型输入 ID 后防抖自动静默匹配 Pi 内置目录，填补空白能力（不覆盖任何已手调项）
-    LaunchedEffect(isNew, draft.id) {
+    // 新增模型输入 ID 或切换类型后，防抖按当前 type 静默匹配 Pi 内置目录，填补空白能力（不覆盖已手调项）
+    LaunchedEffect(isNew, draft.id, draft.type) {
         if (!isNew) return@LaunchedEffect
         val cleanId = draft.id.trim()
-        if (cleanId.length < 3 || cleanId == lastAutoMatchedId) return@LaunchedEffect
+        val matchKey = draft.type to cleanId
+        if (cleanId.length < 3 || matchKey == lastAutoMatchedKey) return@LaunchedEffect
         delay(420L)
         val h = host() ?: return@LaunchedEffect
         val matched = runCatching {
             h.advanced.matchCatalogModels(
                 ids = listOf(cleanId),
                 providerId = providerId.ifBlank { null },
-                api = providerApi.ifBlank { null },
+                api = if (draft.type == ProviderForm.ModelType.Chat) providerApi.ifBlank { null } else draft.api.ifBlank { null },
+                type = draft.type.wire,
             ).firstOrNull()
         }.getOrNull() ?: return@LaunchedEffect
-        if (draft.id.trim() != cleanId) return@LaunchedEffect
-        lastAutoMatchedId = cleanId
+        if (draft.id.trim() != cleanId || draft.type != matchKey.first) return@LaunchedEffect
+        lastAutoMatchedKey = matchKey
         val ref = probedToModelForm(matched)
         val (enriched, delta) = ProviderForm.enrichModel(draft, ref)
         if (delta > 0) {
@@ -950,11 +1003,30 @@ private fun ModelDetailEditorSheet(
         }
     }
 
-    val hasAdvancedNow = draft.api.isNotBlank() ||
-        draft.baseUrl.isNotBlank() ||
-        draft.hasCost ||
-        draft.compat.hasUiFields ||
-        draft.compat.extra.isNotEmpty()
+    val hasAdvancedNow = when (draft.type) {
+        ProviderForm.ModelType.Chat -> draft.api.isNotBlank() ||
+            draft.baseUrl.isNotBlank() ||
+            draft.headersText.isNotBlank() ||
+            draft.hasCost ||
+            draft.compat.hasUiFields ||
+            draft.compat.extra.isNotEmpty()
+        ProviderForm.ModelType.Image -> draft.baseUrl.isNotBlank() ||
+            draft.headersText.isNotBlank() ||
+            draft.hasCost
+        ProviderForm.ModelType.Classifier -> draft.baseUrl.isNotBlank() ||
+            draft.headersText.isNotBlank() ||
+            draft.hasCost ||
+            draft.compat.hasClassifierUiFields ||
+            draft.compat.extra.isNotEmpty()
+    }
+    val modelHeadersInvalid = remember(draft.headersText) {
+        draft.headersText.isNotBlank() && ProviderForm.parseHeaders(draft.headersText) == null
+    }
+    val apiMismatch = remember(draft.id, draft.type, draft.api) {
+        val cleanApi = draft.api.trim()
+        if (cleanApi.isEmpty()) null
+        else ProviderForm.apiTypeMismatchError(draft.id.trim().ifBlank { "model" }, draft.type, cleanApi)
+    }
 
     PiSheet(onDismiss = onDismiss, fullHeight = true) {
         Column(
@@ -976,32 +1048,44 @@ private fun ModelDetailEditorSheet(
                     modifier = Modifier.weight(1f).padding(start = PiSpacing.small),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        if (isNew) tr("添加模型", "Add Model")
-                        else draft.name.ifBlank { draft.id }.ifBlank { tr("编辑模型", "Edit Model") },
-                        style = PiType.title,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        TagPill(
-                            if (draft.acceptsImages) tr("视觉", "Vision") else tr("纯文本", "Text"),
-                            tone = if (draft.acceptsImages) palette.accent else palette.muted,
+                        Text(
+                            if (isNew) tr("添加模型", "Add Model")
+                            else draft.name.ifBlank { draft.id }.ifBlank { tr("编辑模型", "Edit Model") },
+                            style = PiType.title,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (draft.reasoning) {
-                            TagPill(tr("深度思考", "Reasoning"), tone = palette.accent)
-                        }
-                        contextLabel(draft.contextWindow.trim().toLongOrNull())?.let {
-                            TagPill(tr("$it 上下文", "$it ctx"))
-                        }
-                        contextLabel(draft.maxTokens.trim().toLongOrNull())?.let {
-                            TagPill(tr("输出 $it", "Out $it"))
+                        when (draft.type) {
+                            ProviderForm.ModelType.Image -> TagPill(tr("生图", "Image"), tone = palette.accent)
+                            ProviderForm.ModelType.Classifier -> TagPill(tr("决策", "Classifier"), tone = palette.accent)
+                            ProviderForm.ModelType.Chat -> Unit
                         }
                     }
+                    val previewMeta = when (draft.type) {
+                        ProviderForm.ModelType.Image -> buildList {
+                            add(if (draft.acceptsImages) tr("图生图", "Image-to-Image") else tr("文生图", "Text-to-Image"))
+                            if (draft.outputsText) add(tr("含文本输出", "Text + Image"))
+                            draft.api.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                        }
+                        ProviderForm.ModelType.Classifier -> buildList {
+                            if (draft.acceptsImages) add(tr("含图片输入", "Image Input"))
+                            contextLabel(draft.contextWindow.trim().toLongOrNull())?.let { add(tr("$it 上下文", "$it ctx")) }
+                            draft.api.trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                        }.ifEmpty { listOf(tr("决策模型", "Classifier")) }
+                        ProviderForm.ModelType.Chat -> buildList {
+                            add(if (draft.acceptsImages) tr("视觉", "Vision") else tr("纯文本", "Text"))
+                            if (draft.reasoning) add(tr("深度思考", "Reasoning"))
+                            contextLabel(draft.contextWindow.trim().toLongOrNull())?.let { add(tr("$it 上下文", "$it ctx")) }
+                            contextLabel(draft.maxTokens.trim().toLongOrNull())?.let { add(tr("输出 $it", "Out $it")) }
+                        }
+                    }
+                    TagRow(tags = previewMeta)
                 }
                 val sheetDismiss = LocalPiSheetDismiss.current
                 Box(
@@ -1027,22 +1111,77 @@ private fun ModelDetailEditorSheet(
                 }
             }
 
-            // ---- 1. 标识与名称 ----
-            ModelsSectionLabel(tr("模型标识", "Identity"))
+            // ---- 1. 类型与标识 ----
+            ModelsSectionLabel(tr("类型与标识", "Type & Identity"))
             ModelsCard {
                 Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            tr("模型类型（type）", "Model Type (type)"),
+                            style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+                        )
+                        val typeEntries = ProviderForm.ModelType.entries
+                        McpSegmentedTrack(
+                            options = listOf(
+                                tr("对话 · chat", "Chat"),
+                                tr("生图 · image", "Image"),
+                                tr("决策 · classifier", "Classifier"),
+                            ),
+                            selectedIndex = typeEntries.indexOf(draft.type).coerceAtLeast(0),
+                            onSelect = { idx ->
+                                val nextType = typeEntries[idx]
+                                if (nextType != draft.type) {
+                                    validationError = null
+                                    // 若当前填的 api 属于旧类型专属内置协议，切换时清掉以免立刻报错
+                                    val clearedApi = if (ProviderForm.apiTypeMismatchError("model", nextType, draft.api.trim()) != null) {
+                                        ""
+                                    } else {
+                                        draft.api
+                                    }
+                                    draft = draft.copy(
+                                        type = nextType,
+                                        api = clearedApi,
+                                    )
+                                }
+                            },
+                        )
+                        if (draft.type != ProviderForm.ModelType.Chat) {
+                            Text(
+                                when (draft.type) {
+                                    ProviderForm.ModelType.Image -> tr(
+                                        "官方 image 模型不进入 /model 对话切换，仅供 codemode 与扩展生图调用。",
+                                        "Official image models do not appear in /model; they are used by codemode and extensions.",
+                                    )
+                                    ProviderForm.ModelType.Classifier -> tr(
+                                        "官方 classifier 决策模型不进入 /model 对话切换，仅供 codemode 与扩展决策/路由调用。",
+                                        "Official classifier models do not appear in /model; they are used by codemode and extensions.",
+                                    )
+                                    ProviderForm.ModelType.Chat -> ""
+                                },
+                                style = PiTheme.text.meta,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
                     LabeledField(
                         label = tr("模型 ID", "Model ID"),
                         value = draft.id,
-                        placeholder = "gpt-4o / claude-sonnet-4-5 / deepseek-r1",
+                        placeholder = when (draft.type) {
+                            ProviderForm.ModelType.Chat -> "gpt-4o / claude-sonnet-4-5 / deepseek-r1"
+                            ProviderForm.ModelType.Image -> "black-forest-labs/flux.2-pro / google/gemini-3-pro-image-preview"
+                            ProviderForm.ModelType.Classifier -> "system-one / @cf/meta/llama-3.1-8b-instruct"
+                        },
                         keyboardType = KeyboardType.Ascii,
                         clearable = true,
-                        error = if (draft.id.trim().isNotEmpty() && draft.id.trim() in otherModelIds) {
-                            tr("当前供应商已存在同名模型 ID", "Duplicate model ID in this provider")
+                        error = if (draft.id.trim().isNotEmpty() && (draft.type to draft.id.trim()) in otherModelKeys) {
+                            tr("当前供应商已存在同类型同名模型 ID", "Duplicate model ID for this type in this provider")
                         } else {
                             null
                         },
                     ) { draft = draft.copy(id = it) }
+
                     LabeledField(
                         label = tr("显示名（可选）", "Display Name (optional)"),
                         value = draft.name,
@@ -1050,147 +1189,289 @@ private fun ModelDetailEditorSheet(
                         monospace = false,
                         clearable = true,
                     ) { draft = draft.copy(name = it) }
-                }
-            }
 
-            // ---- 2. 核心能力 ----
-            ModelsSectionLabel(tr("核心能力", "Capabilities"))
-            ModelsCard {
-                Column {
-                    val hasInputLimits = draft.extra.containsKey("inputLimits")
-                    val visionSupporting = buildList {
-                        if (draft.extraInputModalities.isNotEmpty()) {
-                            add(tr("同时保留模态：${draft.extraInputModalities.joinToString(", ")}", "Preserves extra modalities: ${draft.extraInputModalities.joinToString(", ")}"))
-                        }
-                        if (hasInputLimits) {
-                            add(tr("已附带图片压缩上限 (inputLimits)", "Includes image resize limits (inputLimits)"))
-                        }
-                        if (isEmpty()) {
-                            add(tr("开启后允许发送图片给该模型（写入 input: [text, image]）", "Allows sending images to this model (writes input: [text, image])"))
-                        }
-                    }.joinToString(" · ")
-                    PiSettingsToggleRow(
-                        title = tr("支持视觉图片输入", "Accepts Images (Vision)"),
-                        supporting = visionSupporting,
-                        checked = draft.acceptsImages,
-                        onCheckedChange = {
-                            userTouchedVision = true
-                            draft = draft.copy(acceptsImages = it)
-                        },
-                    )
-                    ModelsDivider()
-                    PiSettingsToggleRow(
-                        title = tr("支持深度思考（推理模型）", "Reasoning Model"),
-                        supporting = tr("开启后在聊天栏显示思考深度切换器", "Shows thinking effort selector in chat"),
-                        checked = draft.reasoning,
-                        onCheckedChange = {
-                            userTouchedReasoning = true
-                            draft = draft.copy(reasoning = it)
-                        },
-                    )
-                    if (draft.reasoning) {
-                        ModelsDivider()
-                        val hasRawExtraThinking = draft.extra.containsKey("thinkingLevelMap")
-                        val effectiveLevels = ProviderForm.effectiveThinkingLevels(draft.thinkingLevelMap)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = ModelsCardPadding, vertical = 11.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                    // 生图与决策模型不继承供应商顶层 api，在主区直接提供官方协议选择与自由输入
+                    if (draft.type != ProviderForm.ModelType.Chat) {
+                        val apiPresets = if (draft.type == ProviderForm.ModelType.Image) COMMON_IMAGE_APIS else COMMON_CLASSIFIER_APIS
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                tr("模型协议（api · 不继承供应商顶层 api）", "Model API (does not inherit provider api)"),
+                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+                            )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(
-                                    tr("思考档位（thinkingLevelMap）", "Thinking Levels (thinkingLevelMap)"),
-                                    style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
-                                )
-                                if (!hasRawExtraThinking && draft.hasCustomThinkingLevels) {
-                                    Text(
-                                        tr("恢复默认", "Reset"),
-                                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
-                                        color = palette.accent,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .piClickable(
-                                                pressedScale = PiMotion.pressScale,
-                                                haptic = PiHaptic.Tick,
-                                                onClick = { draft = draft.copy(thinkingLevelMap = emptyMap()) },
-                                            )
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                apiPresets.forEach { choice ->
+                                    PiChip(
+                                        text = choice.label,
+                                        selected = draft.api.trim() == choice.api,
+                                        onClick = { draft = draft.copy(api = choice.api) },
                                     )
                                 }
                             }
-                            if (hasRawExtraThinking) {
-                                Text(
-                                    tr(
-                                        "该模型在 models.json 中含非标准 thinkingLevelMap，保存时将原样保留。",
-                                        "This model has a custom thinkingLevelMap in models.json that will be preserved as-is.",
-                                    ),
-                                    style = PiTheme.text.meta,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    ProviderForm.MODEL_THINKING_LEVELS.forEach { lvl ->
-                                        PiChip(
-                                            text = thinkingLabelOf(lvl),
-                                            selected = lvl in effectiveLevels,
-                                            onClick = {
-                                                draft = draft.copy(
-                                                    thinkingLevelMap = ProviderForm.toggleThinkingLevel(draft.thinkingLevelMap, lvl),
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                                val wireOverrides = draft.thinkingLevelMap.entries
-                                    .filter { (k, v) -> v != null && v != k }
-                                    .map { (k, v) -> "$k→$v" }
-                                Text(
-                                    if (wireOverrides.isNotEmpty()) {
-                                        tr(
-                                            "默认开启 off–high，点选 xhigh / max 可解锁扩展档位 · 映射：${wireOverrides.joinToString(", ")}",
-                                            "off–high enabled by default; tap xhigh / max for extended tiers · Wire: ${wireOverrides.joinToString(", ")}",
-                                        )
-                                    } else {
-                                        tr(
-                                            "默认开启 off–high，点选 xhigh / max 可解锁扩展档位",
-                                            "off–high enabled by default; tap xhigh / max to unlock extended tiers",
-                                        )
-                                    },
-                                    style = PiTheme.text.meta,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            LabeledField(
+                                label = tr("协议 ID（或自定义扩展协议）", "API ID (or custom extension API)"),
+                                value = draft.api,
+                                placeholder = if (draft.type == ProviderForm.ModelType.Image) "openrouter-images" else "typesafe-system-one",
+                                keyboardType = KeyboardType.Ascii,
+                                clearable = true,
+                                error = apiMismatch,
+                            ) { draft = draft.copy(api = it) }
+                            Text(
+                                tr(
+                                    "新增模型通常需指定对应协议；仅当覆盖同类型内置模型时可留空。",
+                                    "Usually required for new models; may be left blank only when overriding a built-in model of the same type.",
+                                ),
+                                style = PiTheme.text.meta,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
             }
 
-            // ---- 3. 上下文与输出额度 ----
-            ModelsSectionLabel(tr("上下文与输出额度", "Context & Output Limits"))
+            // ---- 2. 核心能力（严格按官方模型类型分派） ----
+            ModelsSectionLabel(tr("核心能力", "Capabilities"))
             ModelsCard {
-                Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column {
+                    val hasInputLimits = draft.extra.containsKey("inputLimits")
+                    when (draft.type) {
+                        ProviderForm.ModelType.Chat -> {
+                            val visionSupporting = buildList {
+                                if (draft.extraInputModalities.isNotEmpty()) {
+                                    add(tr("同时保留模态：${draft.extraInputModalities.joinToString(", ")}", "Preserves extra modalities: ${draft.extraInputModalities.joinToString(", ")}"))
+                                }
+                                if (hasInputLimits) {
+                                    add(tr("已附带图片压缩上限 (inputLimits)", "Includes image resize limits (inputLimits)"))
+                                }
+                                if (isEmpty()) {
+                                    add(tr("开启后允许发送图片给该模型（写入 input: [text, image]）", "Allows sending images to this model (writes input: [text, image])"))
+                                }
+                            }.joinToString(" · ")
+                            PiSettingsToggleRow(
+                                title = tr("支持视觉图片输入", "Accepts Images (Vision)"),
+                                supporting = visionSupporting,
+                                checked = draft.acceptsImages,
+                                onCheckedChange = {
+                                    userTouchedVision = true
+                                    draft = draft.copy(acceptsImages = it)
+                                },
+                            )
+                            ModelsDivider()
+                            PiSettingsToggleRow(
+                                title = tr("支持深度思考（推理模型）", "Reasoning Model"),
+                                supporting = tr("开启后在聊天栏显示思考深度切换器", "Shows thinking effort selector in chat"),
+                                checked = draft.reasoning,
+                                onCheckedChange = {
+                                    userTouchedReasoning = true
+                                    draft = draft.copy(reasoning = it)
+                                },
+                            )
+                            if (draft.reasoning) {
+                                ModelsDivider()
+                                val hasRawExtraThinking = draft.extra.containsKey("thinkingLevelMap")
+                                val effectiveLevels = ProviderForm.effectiveThinkingLevels(draft.thinkingLevelMap)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = ModelsCardPadding, vertical = 11.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            tr("思考档位（thinkingLevelMap）", "Thinking Levels (thinkingLevelMap)"),
+                                            style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+                                        )
+                                        if (!hasRawExtraThinking && draft.hasCustomThinkingLevels) {
+                                            Text(
+                                                tr("恢复默认", "Reset"),
+                                                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                                                color = palette.accent,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .piClickable(
+                                                        pressedScale = PiMotion.pressScale,
+                                                        haptic = PiHaptic.Tick,
+                                                        onClick = { draft = draft.copy(thinkingLevelMap = emptyMap()) },
+                                                    )
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    if (hasRawExtraThinking) {
+                                        Text(
+                                            tr(
+                                                "该模型在 models.json 中含非标准 thinkingLevelMap，保存时将原样保留。",
+                                                "This model has a custom thinkingLevelMap in models.json that will be preserved as-is.",
+                                            ),
+                                            style = PiTheme.text.meta,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            ProviderForm.MODEL_THINKING_LEVELS.forEach { lvl ->
+                                                PiChip(
+                                                    text = thinkingLabelOf(lvl),
+                                                    selected = lvl in effectiveLevels,
+                                                    onClick = {
+                                                        draft = draft.copy(
+                                                            thinkingLevelMap = ProviderForm.toggleThinkingLevel(draft.thinkingLevelMap, lvl),
+                                                        )
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        val wireOverrides = draft.thinkingLevelMap.entries
+                                            .filter { (k, v) -> v != null && v != k }
+                                            .map { (k, v) -> "$k→$v" }
+                                        Text(
+                                            if (wireOverrides.isNotEmpty()) {
+                                                tr(
+                                                    "默认开启 off–high，点选 xhigh / max 可解锁扩展档位 · 映射：${wireOverrides.joinToString(", ")}",
+                                                    "off–high enabled by default; tap xhigh / max for extended tiers · Wire: ${wireOverrides.joinToString(", ")}",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "默认开启 off–high，点选 xhigh / max 可解锁扩展档位",
+                                                    "off–high enabled by default; tap xhigh / max to unlock extended tiers",
+                                                )
+                                            },
+                                            style = PiTheme.text.meta,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        ProviderForm.ModelType.Image -> {
+                            PiSettingsToggleRow(
+                                title = tr("支持参考图输入（图生图）", "Accepts Reference Images (Image-to-Image)"),
+                                supporting = tr(
+                                    "开启后写入 input: [text, image]，支持传入参考图编辑或变体生成",
+                                    "Writes input: [text, image] for image editing and image-to-image workflows",
+                                ),
+                                checked = draft.acceptsImages,
+                                onCheckedChange = {
+                                    userTouchedVision = true
+                                    draft = draft.copy(acceptsImages = it)
+                                },
+                            )
+                            ModelsDivider()
+                            val outSupporting = buildList {
+                                if (draft.extraOutputModalities.isNotEmpty()) {
+                                    add(tr("同时保留输出模态：${draft.extraOutputModalities.joinToString(", ")}", "Preserves output modalities: ${draft.extraOutputModalities.joinToString(", ")}"))
+                                }
+                                if (isEmpty()) {
+                                    add(tr("官方默认输出 [image]；如使用 openrouter-chat-images 等会同时返回文本的端点请开启", "Defaults to [image]; enable for endpoints like openrouter-chat-images that also return text"))
+                                }
+                            }.joinToString(" · ")
+                            PiSettingsToggleRow(
+                                title = tr("同时输出文本（output 含 text）", "Also Outputs Text (output includes text)"),
+                                supporting = outSupporting,
+                                checked = draft.outputsText,
+                                onCheckedChange = { draft = draft.copy(outputsText = it) },
+                            )
+                        }
+
+                        ProviderForm.ModelType.Classifier -> {
+                            PiSettingsToggleRow(
+                                title = tr("支持图片输入（input 含 image）", "Accepts Image Input"),
+                                supporting = if (hasInputLimits) {
+                                    tr("已附带图片压缩上限 (inputLimits)", "Includes image resize limits (inputLimits)")
+                                } else {
+                                    tr("允许决策调用附带图片（写入 input: [text, image]）", "Allows image attachments in classification requests (writes input: [text, image])")
+                                },
+                                checked = draft.acceptsImages,
+                                onCheckedChange = {
+                                    userTouchedVision = true
+                                    draft = draft.copy(acceptsImages = it)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ---- 3. 上下文与输出额度（Chat: 上下文 + 最大输出；Classifier: 必填上下文；Image: 无） ----
+            if (draft.type == ProviderForm.ModelType.Chat) {
+                ModelsSectionLabel(tr("上下文与输出额度", "Context & Output Limits"))
+                ModelsCard {
+                    Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LabeledField(
+                                label = tr("上下文窗口（tokens）", "Context Window (tokens)"),
+                                value = draft.contextWindow,
+                                placeholder = "128000",
+                                keyboardType = KeyboardType.Number,
+                                clearable = true,
+                            ) { draft = draft.copy(contextWindow = it) }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CONTEXT_PRESETS.forEach { (label, tokens) ->
+                                    PiChip(
+                                        text = label,
+                                        selected = draft.contextWindow.trim() == tokens,
+                                        onClick = { draft = draft.copy(contextWindow = tokens) },
+                                    )
+                                }
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LabeledField(
+                                label = tr("最大输出（maxTokens）", "Max Output (maxTokens)"),
+                                value = draft.maxTokens,
+                                placeholder = "16384",
+                                keyboardType = KeyboardType.Number,
+                                clearable = true,
+                            ) { draft = draft.copy(maxTokens = it) }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OUTPUT_PRESETS.forEach { (label, tokens) ->
+                                    PiChip(
+                                        text = label,
+                                        selected = draft.maxTokens.trim() == tokens,
+                                        onClick = { draft = draft.copy(maxTokens = tokens) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (draft.type == ProviderForm.ModelType.Classifier) {
+                ModelsSectionLabel(tr("上下文窗口（必填）", "Context Window (Required)"))
+                ModelsCard {
+                    Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val ctxInvalid = draft.contextWindow.trim().let { t ->
+                            t.isNotEmpty() && (t.toLongOrNull()?.takeIf { it > 0 } == null)
+                        }
                         LabeledField(
-                            label = tr("上下文窗口（tokens）", "Context Window (tokens)"),
+                            label = tr("上下文窗口（tokens · 官方 Schema 必填正整数）", "Context Window (tokens · required positive integer)"),
                             value = draft.contextWindow,
-                            placeholder = "128000",
+                            placeholder = "32768",
                             keyboardType = KeyboardType.Number,
                             clearable = true,
+                            error = if (ctxInvalid) tr("必须为正整数", "Must be a positive integer") else null,
                         ) { draft = draft.copy(contextWindow = it) }
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            CONTEXT_PRESETS.forEach { (label, tokens) ->
+                            CLASSIFIER_CONTEXT_PRESETS.forEach { (label, tokens) ->
                                 PiChip(
                                     text = label,
                                     selected = draft.contextWindow.trim() == tokens,
@@ -1199,31 +1480,10 @@ private fun ModelDetailEditorSheet(
                             }
                         }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        LabeledField(
-                            label = tr("最大输出（maxTokens）", "Max Output (maxTokens)"),
-                            value = draft.maxTokens,
-                            placeholder = "16384",
-                            keyboardType = KeyboardType.Number,
-                            clearable = true,
-                        ) { draft = draft.copy(maxTokens = it) }
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OUTPUT_PRESETS.forEach { (label, tokens) ->
-                                PiChip(
-                                    text = label,
-                                    selected = draft.maxTokens.trim() == tokens,
-                                    onClick = { draft = draft.copy(maxTokens = tokens) },
-                                )
-                            }
-                        }
-                    }
                 }
             }
 
-            // ---- 4. 进阶参数（折叠） ----
+            // ---- 4. 进阶参数（折叠，按模型类型严格展示合法字段） ----
             ModelsCard(accent = advancedOpen) {
                 Column {
                     Row(
@@ -1244,16 +1504,25 @@ private fun ModelDetailEditorSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    tr("进阶参数（单模型覆盖 · 价格 · compat）", "Advanced (Overrides · Pricing · compat)"),
+                                    when (draft.type) {
+                                        ProviderForm.ModelType.Chat -> tr("进阶参数（单模型覆盖 · 请求头 · 价格 · compat）", "Advanced (Overrides · Headers · Pricing · compat)")
+                                        ProviderForm.ModelType.Image -> tr("进阶参数（地址覆盖 · 请求头 · 价格）", "Advanced (URL Override · Headers · Pricing)")
+                                        ProviderForm.ModelType.Classifier -> tr("进阶参数（地址覆盖 · 请求头 · 价格 · System One compat）", "Advanced (URL · Headers · Pricing · System One compat)")
+                                    },
                                     style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
                                     color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (hasAdvancedNow) {
                                     TagPill(tr("已配置", "Configured"), tone = palette.accent)
                                 }
                             }
                             Text(
-                                tr("按需为单个模型覆盖协议/地址、填写百万 token 价格或兼容开关", "Override API/URL, USD/1M pricing, or compat per model"),
+                                when (draft.type) {
+                                    ProviderForm.ModelType.Chat -> tr("按需为单个模型覆盖协议/地址/请求头、填写百万 token 价格或兼容开关", "Override API/URL/headers, USD/1M pricing, or compat per model")
+                                    ProviderForm.ModelType.Image -> tr("按需覆盖地址、模型级请求头，或填写生图出图单价（imageOutput）", "Override URL/headers or specify image output pricing (imageOutput)")
+                                    ProviderForm.ModelType.Classifier -> tr("按需覆盖地址、模型级请求头、单价或 System One 图片入参兼容项", "Override URL/headers, pricing, or System One imageInput compat")
+                                },
                                 style = PiTheme.text.meta,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1268,24 +1537,45 @@ private fun ModelDetailEditorSheet(
                     if (advancedOpen) {
                         ModelsDivider()
                         Column(Modifier.padding(ModelsCardPadding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (draft.type == ProviderForm.ModelType.Chat) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    LabeledField(
+                                        label = tr("协议覆盖", "API Override"),
+                                        value = draft.api,
+                                        placeholder = providerApi.ifBlank { "openai-completions" },
+                                        modifier = Modifier.weight(1f),
+                                        keyboardType = KeyboardType.Ascii,
+                                        clearable = true,
+                                        error = apiMismatch,
+                                    ) { draft = draft.copy(api = it) }
+                                    LabeledField(
+                                        label = tr("地址覆盖", "URL Override"),
+                                        value = draft.baseUrl,
+                                        placeholder = tr("沿用供应商", "Inherits"),
+                                        modifier = Modifier.weight(1f),
+                                        keyboardType = KeyboardType.Uri,
+                                        clearable = true,
+                                    ) { draft = draft.copy(baseUrl = it) }
+                                }
+                            } else {
                                 LabeledField(
-                                    label = tr("协议覆盖", "API Override"),
-                                    value = draft.api,
-                                    placeholder = providerApi.ifBlank { "openai-completions" },
-                                    modifier = Modifier.weight(1f),
-                                    keyboardType = KeyboardType.Ascii,
-                                    clearable = true,
-                                ) { draft = draft.copy(api = it) }
-                                LabeledField(
-                                    label = tr("地址覆盖", "URL Override"),
+                                    label = tr("地址覆盖（baseUrl）", "URL Override (baseUrl)"),
                                     value = draft.baseUrl,
-                                    placeholder = tr("沿用供应商", "Inherits"),
-                                    modifier = Modifier.weight(1f),
+                                    placeholder = tr("留空沿用供应商 Base URL", "Leave blank to inherit provider Base URL"),
                                     keyboardType = KeyboardType.Uri,
                                     clearable = true,
                                 ) { draft = draft.copy(baseUrl = it) }
                             }
+
+                            LabeledField(
+                                label = tr("模型级请求头（headers，每行「名称: 值」）", "Model Headers (one 'Name: Value' per line)"),
+                                value = draft.headersText,
+                                placeholder = "X-Custom-Header: value",
+                                singleLine = false,
+                                keyboardType = KeyboardType.Ascii,
+                                error = if (modelHeadersInvalid) tr("每行需要写成「名称: 值」", "Use 'Name: Value' per line") else null,
+                            ) { draft = draft.copy(headersText = it) }
+
                             Text(
                                 tr("价格（美元 / 百万 token，均可选；填价格需同时提供输入与输出）", "Pricing (USD / 1M tokens, optional; input & output required together)"),
                                 style = PiTheme.text.meta,
@@ -1295,7 +1585,7 @@ private fun ModelDetailEditorSheet(
                                 LabeledField(
                                     label = tr("输入", "Input"),
                                     value = draft.costInput,
-                                    placeholder = "3",
+                                    placeholder = if (draft.type == ProviderForm.ModelType.Image) "0" else "3",
                                     modifier = Modifier.weight(1f),
                                     keyboardType = KeyboardType.Decimal,
                                     clearable = true,
@@ -1303,11 +1593,20 @@ private fun ModelDetailEditorSheet(
                                 LabeledField(
                                     label = tr("输出", "Output"),
                                     value = draft.costOutput,
-                                    placeholder = "15",
+                                    placeholder = if (draft.type == ProviderForm.ModelType.Image) "0" else "15",
                                     modifier = Modifier.weight(1f),
                                     keyboardType = KeyboardType.Decimal,
                                     clearable = true,
                                 ) { draft = draft.copy(costOutput = it) }
+                            }
+                            if (draft.type == ProviderForm.ModelType.Image) {
+                                LabeledField(
+                                    label = tr("图片输出单价（imageOutput · 美元 / 百万 token）", "Image Output Rate (imageOutput · USD / 1M)"),
+                                    value = draft.costImageOutput,
+                                    placeholder = tr("例如 30；留空沿用输出价", "e.g. 30; defaults to output rate"),
+                                    keyboardType = KeyboardType.Decimal,
+                                    clearable = true,
+                                ) { draft = draft.copy(costImageOutput = it) }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 LabeledField(
@@ -1327,20 +1626,32 @@ private fun ModelDetailEditorSheet(
                                     clearable = true,
                                 ) { draft = draft.copy(costCacheWrite = it) }
                             }
-                            LabeledField(
-                                label = tr("图片输出（可选 · imageOutput）", "Image Output (optional · imageOutput)"),
-                                value = draft.costImageOutput,
-                                placeholder = tr("留空沿用输出价", "Defaults to output rate"),
-                                keyboardType = KeyboardType.Decimal,
-                                clearable = true,
-                            ) { draft = draft.copy(costImageOutput = it) }
+                            if (draft.type == ProviderForm.ModelType.Chat) {
+                                LabeledField(
+                                    label = tr("图片输出（可选 · imageOutput）", "Image Output (optional · imageOutput)"),
+                                    value = draft.costImageOutput,
+                                    placeholder = tr("留空沿用输出价", "Defaults to output rate"),
+                                    keyboardType = KeyboardType.Decimal,
+                                    clearable = true,
+                                ) { draft = draft.copy(costImageOutput = it) }
+                            }
                         }
-                        ModelsDivider()
-                        CompatEditorFields(
-                            compat = draft.compat,
-                            onChange = { draft = draft.copy(compat = it) },
-                            modifier = Modifier.padding(ModelsCardPadding),
-                        )
+
+                        if (draft.type == ProviderForm.ModelType.Chat) {
+                            ModelsDivider()
+                            CompatEditorFields(
+                                compat = draft.compat,
+                                onChange = { draft = draft.copy(compat = it) },
+                                modifier = Modifier.padding(ModelsCardPadding),
+                            )
+                        } else if (draft.type == ProviderForm.ModelType.Classifier) {
+                            ModelsDivider()
+                            ClassifierCompatEditorFields(
+                                compat = draft.compat,
+                                onChange = { draft = draft.copy(compat = it) },
+                                modifier = Modifier.padding(ModelsCardPadding),
+                            )
+                        }
                     }
                 }
             }
@@ -1394,8 +1705,8 @@ private fun ModelDetailEditorSheet(
                             validationError = tr("模型 ID 不能为空。", "Model ID cannot be empty.")
                             return@PiPrimaryButton
                         }
-                        if (cleanId in otherModelIds) {
-                            validationError = tr("当前供应商已存在同名模型「$cleanId」。", "Duplicate model ID \"$cleanId\" in this provider.")
+                        if ((draft.type to cleanId) in otherModelKeys) {
+                            validationError = tr("当前供应商已存在同类型同名模型「$cleanId」。", "Duplicate model ID \"$cleanId\" for this type in this provider.")
                             return@PiPrimaryButton
                         }
                         val check = ProviderForm(id = "check", models = listOf(draft.copy(id = cleanId))).toJson()
@@ -1408,6 +1719,56 @@ private fun ModelDetailEditorSheet(
                 )
             }
         }
+    }
+}
+
+/** 决策模型专属 System One `compat` 字段（严格对齐 `models.schema.json` `ClassifierModelCompat`）。 */
+@Composable
+private fun ClassifierCompatEditorFields(
+    compat: ProviderForm.CompatForm,
+    onChange: (ProviderForm.CompatForm) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                tr("图片入参格式（compat.imageInput）", "Image Input Format (compat.imageInput)"),
+                style = PiTheme.text.meta.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CLASSIFIER_IMAGE_INPUT_OPTIONS.forEach { (value, label) ->
+                    PiChip(
+                        text = label,
+                        selected = compat.imageInput == value,
+                        onClick = { onChange(compat.copy(imageInput = value)) },
+                    )
+                }
+            }
+        }
+        CompatTriStateRow(
+            label = tr("发送图片 Opt-In 请求头（sendImageOptInHeader）", "Send Image Opt-In Header (sendImageOptInHeader)"),
+            value = compat.sendImageOptInHeader,
+            onChange = { onChange(compat.copy(sendImageOptInHeader = it)) },
+        )
+        Text(
+            if (compat.extra.isNotEmpty()) {
+                tr(
+                    "其余 ${compat.extra.size} 项自定义 compat 字段将在保存时原样保留。",
+                    "${compat.extra.size} additional compat field(s) will be preserved on save.",
+                )
+            } else {
+                tr(
+                    "仅对 System One 兼容端点生效，其余留「自动」即可。",
+                    "Applies to System One compatible endpoints; leave as Auto otherwise.",
+                )
+            },
+            style = PiTheme.text.meta,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

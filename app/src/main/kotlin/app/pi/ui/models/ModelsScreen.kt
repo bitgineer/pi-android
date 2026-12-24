@@ -134,6 +134,8 @@ fun ModelsScreen(
             val providersDef = async { runCatching { h.auth.providers() } }
             val modelsDef = async { runCatching { h.models() }.getOrDefault(emptyList()) }
             val catalogAllDef = async { runCatching { h.catalogAll() }.getOrDefault(emptyList()) }
+            val imageModelsDef = async { runCatching { h.imageModels(false, null) }.getOrDefault(emptyList()) }
+            val classifierModelsDef = async { runCatching { h.classifierModels(false, null) }.getOrDefault(emptyList()) }
             val customDef = async { runCatching { h.advanced.modelsConfig() }.getOrNull() }
             val levelsDef = async { runCatching { h.thinkingLevels() }.getOrDefault(emptyList()) }
             val scopedDef = async { runCatching { h.advanced.scopedModels() }.getOrDefault(emptyList()) }
@@ -144,6 +146,8 @@ fun ModelsScreen(
                 providers = providers.getOrDefault(emptyList()),
                 models = modelsDef.await(),
                 allCatalog = catalogAllDef.await(),
+                imageModels = imageModelsDef.await(),
+                classifierModels = classifierModelsDef.await(),
                 custom = customDef.await(),
                 current = h.currentModel(),
                 thinkingLevel = h.currentThinking(),
@@ -711,6 +715,123 @@ fun ModelsScreen(
                 }
             }
 
+            // ---- 2.5 辅助能力模型（官方 image / classifier，仅在有可用模型时出现，默认折叠且只读） ----
+            if (d.imageModels.isNotEmpty() || d.classifierModels.isNotEmpty()) {
+                item(key = "l:aux-models", contentType = "section_label") {
+                    ModelsSectionLabel(
+                        tr("辅助能力模型", "Auxiliary Models"),
+                        Modifier
+                            .piStagger(index = 4, key = "l:aux-models", played = played)
+                            .padding(top = 10.dp),
+                    )
+                }
+                item(key = "c:aux-models", contentType = "aux_models_card") {
+                    var auxExpanded by rememberSaveable { mutableStateOf(false) }
+                    val palette = PiTheme.palette
+                    val totalAux = d.imageModels.size + d.classifierModels.size
+                    val summaryMeta = buildList {
+                        if (d.imageModels.isNotEmpty()) add(tr("生图 ${d.imageModels.size}", "${d.imageModels.size} image"))
+                        if (d.classifierModels.isNotEmpty()) add(tr("决策 ${d.classifierModels.size}", "${d.classifierModels.size} classifier"))
+                        add(tr("供 codemode 与扩展调用，不进入 /model", "Used by codemode & extensions, not /model"))
+                    }
+                    ModelsCard(
+                        accent = auxExpanded,
+                        modifier = Modifier.piStagger(index = 4, key = "c:aux-models", played = played),
+                    ) {
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .piClickable(
+                                        pressedScale = PiMotion.pressScaleSubtle,
+                                        haptic = PiHaptic.Click,
+                                        onClick = { auxExpanded = !auxExpanded },
+                                    )
+                                    .padding(horizontal = ModelsCardPadding, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            tr("生图与决策模型", "Image & Classifier Models"),
+                                            style = PiTheme.text.prose.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        TagPill(tr("$totalAux 个可用", "$totalAux ready"), tone = palette.accent)
+                                    }
+                                    TagRow(tags = summaryMeta)
+                                }
+                                Icon(
+                                    imageVector = if (auxExpanded) PiIcons.ExpandLess else PiIcons.ExpandMore,
+                                    contentDescription = null,
+                                    tint = if (auxExpanded) palette.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            if (auxExpanded) {
+                                if (d.imageModels.isNotEmpty()) {
+                                    ModelsDivider()
+                                    Text(
+                                        tr("生图模型（${d.imageModels.size}）", "Image Models (${d.imageModels.size})"),
+                                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(
+                                            start = ModelsCardPadding,
+                                            end = ModelsCardPadding,
+                                            top = 10.dp,
+                                            bottom = 4.dp,
+                                        ),
+                                    )
+                                    d.imageModels.forEachIndexed { idx, m ->
+                                        if (idx > 0) ModelsDivider(startIndent = ModelsCardPadding)
+                                        val pName = m.provider?.let { names[it] ?: it }
+                                        ModelRow(
+                                            model = m.facts(),
+                                            current = false,
+                                            selected = false,
+                                            onClick = null,
+                                            showProvider = pName,
+                                        )
+                                    }
+                                }
+                                if (d.classifierModels.isNotEmpty()) {
+                                    ModelsDivider()
+                                    Text(
+                                        tr("决策模型（${d.classifierModels.size}）", "Classifier Models (${d.classifierModels.size})"),
+                                        style = PiTheme.text.meta.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(
+                                            start = ModelsCardPadding,
+                                            end = ModelsCardPadding,
+                                            top = 10.dp,
+                                            bottom = 4.dp,
+                                        ),
+                                    )
+                                    d.classifierModels.forEachIndexed { idx, m ->
+                                        if (idx > 0) ModelsDivider(startIndent = ModelsCardPadding)
+                                        val pName = m.provider?.let { names[it] ?: it }
+                                        ModelRow(
+                                            model = m.facts(),
+                                            current = false,
+                                            selected = false,
+                                            onClick = null,
+                                            showProvider = pName,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // ---- 3. 推理、作用域与缓存（100% 对齐 Pi 1.6.1 SDK） ----
             item(key = "l:reasoning", contentType = "section_label") {
                 ModelsSectionLabel(
@@ -1110,6 +1231,8 @@ private data class Data(
     val providers: List<HostAuth.Provider>,
     val models: List<PiResponses.ModelInfo>,
     val allCatalog: List<PiResponses.ModelInfo>,
+    val imageModels: List<PiResponses.ModelInfo> = emptyList(),
+    val classifierModels: List<PiResponses.ModelInfo> = emptyList(),
     val custom: HostAdvanced.ModelsConfig?,
     val current: Pair<String, String>?,
     val thinkingLevel: String,
@@ -1132,7 +1255,9 @@ private data class Data(
                 usingSubscription = p.usingSubscription,
                 source = p.statusSource,
                 offersSubscription = p.isSubscription,
-                modelCount = models.count { it.provider == p.id },
+                modelCount = models.count { it.provider == p.id } +
+                    imageModels.count { it.provider == p.id } +
+                    classifierModels.count { it.provider == p.id },
                 custom = isCustom,
                 offersWebLogin = p.isWebLogin,
                 offersApiKey = p.supportsApiKeyInput,
@@ -1183,6 +1308,11 @@ internal fun PiResponses.ModelInfo.facts() = ModelFacts(
     outputCost = outputCost,
     label = label,
     rank = rank,
+    type = type,
+    api = api,
+    output = output,
+    imageOutputCost = imageOutputCost,
+    available = available,
 )
 
 @Composable

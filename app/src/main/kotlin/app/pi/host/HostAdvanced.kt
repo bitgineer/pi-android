@@ -130,17 +130,21 @@ class HostAdvanced(private val commands: HostCommands) {
 
     data class ProbedModel(
         val id: String,
+        val type: String = "chat",
         val name: String? = null,
+        val api: String? = null,
         val contextWindow: Int? = null,
         val maxTokens: Int? = null,
         val reasoning: Boolean? = null,
         val acceptsImages: Boolean? = null,
+        val output: List<String>? = null,
         val thinkingLevelMap: Map<String, String?>? = null,
         val thinkingLevels: List<String>? = null,
         val thinkingDegraded: List<String>? = null,
         val thinkingUnmapped: List<String>? = null,
         val cost: ProbedModelCost? = null,
         val inputLimits: JsonObject? = null,
+        val compat: JsonObject? = null,
         val metadataSource: String? = null,
         val matchedCatalogId: String? = null,
     )
@@ -182,19 +186,24 @@ class HostAdvanced(private val commands: HostCommands) {
             }
         }
         val inputLimits = (row["inputLimits"] as? JsonObject)?.takeIf { it.isNotEmpty() }
+        val compat = (row["compat"] as? JsonObject)?.takeIf { it.isNotEmpty() }
         return ProbedModel(
             id = id,
+            type = str(row["type"])?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "chat",
             name = str(row["name"])?.trim()?.takeIf { it.isNotEmpty() },
+            api = str(row["api"])?.trim()?.takeIf { it.isNotEmpty() },
             contextWindow = int(row["contextWindow"]),
             maxTokens = int(row["maxTokens"]),
             reasoning = (row["reasoning"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
             acceptsImages = (row["acceptsImages"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
+            output = strings(row["output"]).takeIf { it.isNotEmpty() },
             thinkingLevelMap = thinkingLevelMap,
             thinkingLevels = strings(row["thinkingLevels"]).takeIf { it.isNotEmpty() },
             thinkingDegraded = strings(row["thinkingDegraded"]).takeIf { it.isNotEmpty() },
             thinkingUnmapped = strings(row["thinkingUnmapped"]).takeIf { it.isNotEmpty() },
             cost = cost,
             inputLimits = inputLimits,
+            compat = compat,
             metadataSource = str(row["metadataSource"])?.trim()?.takeIf { it.isNotEmpty() },
             matchedCatalogId = str(row["matchedCatalogId"])?.trim()?.takeIf { it.isNotEmpty() },
         )
@@ -205,14 +214,17 @@ class HostAdvanced(private val commands: HostCommands) {
         ids: List<String>,
         providerId: String? = null,
         api: String? = null,
+        type: String = "chat",
     ): List<ProbedModel> {
         val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleanIds.isEmpty()) return emptyList()
+        val cleanType = type.trim().lowercase().takeIf { it == "image" || it == "classifier" } ?: "chat"
         val args = JsonObject(
             buildMap {
                 put("ids", JsonArray(cleanIds.map(::JsonPrimitive)))
                 providerId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("providerId", JsonPrimitive(it)) }
                 api?.trim()?.takeIf { it.isNotEmpty() }?.let { put("api", JsonPrimitive(it)) }
+                if (cleanType != "chat") put("type", JsonPrimitive(cleanType))
             },
         )
         val d = commands.call("models.config.matchCatalog", args).data

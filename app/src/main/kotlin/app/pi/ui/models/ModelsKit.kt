@@ -341,22 +341,32 @@ internal fun ModelRow(
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val titleColor = when {
+                    onClick != null -> MaterialTheme.colorScheme.onSurface
+                    model.type != "chat" && model.available -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Text(
                     model.title,
                     style = PiTheme.text.prose.copy(fontWeight = if (current || selected) FontWeight.SemiBold else FontWeight.Normal),
-                    color = if (onClick == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (current) TagPill(tr("当前", "Active"), tone = palette.accent)
             }
+            val priceTag = when {
+                model.type == "image" && model.imageOutputCost != null && model.imageOutputCost.isFinite() && model.imageOutputCost > 0.0 ->
+                    tr("出图 \$${trimmed(model.imageOutputCost)} /M", "Img \$${trimmed(model.imageOutputCost)} /M")
+                else -> priceLabel(model.inputCost, model.outputCost)?.let { "$it /M" }
+            }
             val metaItems = listOfNotNull(
                 showProvider?.takeIf { it.isNotBlank() },
                 model.label?.takeIf { it.isNotBlank() },
             ) +
                 capabilityTags(model) +
-                listOfNotNull(priceLabel(model.inputCost, model.outputCost)?.let { "$it /M" })
+                listOfNotNull(priceTag)
             if (metaItems.isNotEmpty()) {
                 PiMetaLine(items = metaItems, maxLines = 2)
             }

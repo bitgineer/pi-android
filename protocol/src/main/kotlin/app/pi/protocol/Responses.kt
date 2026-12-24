@@ -253,6 +253,14 @@ object PiResponses {
         val label: String? = null,
         /** Pi 1.9.0 同类模型排序权重：数值越小排越前，未设置时为 0。 */
         val rank: Int = 0,
+        /** 官方模型类型（`"chat"` | `"image"` | `"classifier"`，默认 `"chat"`）。 */
+        val type: String = "chat",
+        /** 生图模型输出模态（如 `["image"]` 或 `["image", "text"]`）。 */
+        val output: List<String> = emptyList(),
+        /** 图片输出单价（美元 / 百万 token）。 */
+        val imageOutputCost: Double? = null,
+        /** 目录模式下该模型对应供应商是否已配置凭据。 */
+        val available: Boolean = true,
     )
 
     /**
@@ -668,6 +676,12 @@ object PiResponses {
                 ?: emptyList(),
             label = obj.str("label")?.takeIf { it.isNotBlank() },
             rank = obj.int("rank") ?: 0,
+            type = obj.str("type")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "chat",
+            output = (obj["output"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.takeIf(String::isNotEmpty) }
+                ?: emptyList(),
+            imageOutputCost = cost?.dbl("imageOutput"),
+            available = obj.bool("available") ?: true,
         )
     }
 

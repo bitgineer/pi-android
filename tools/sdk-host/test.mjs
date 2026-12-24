@@ -861,6 +861,104 @@ try {
     await h.call("models.config.removeProvider", { id: "hot-sync-test" });
   }
 
+  // ---- 6d-multitype. Pi 1.11.0 官方三类物理模型（chat / image / classifier）端到端对齐 ----
+  {
+    const badType = await h.call("model.list", { type: "embedding" });
+    expect("model.list 非法 type → bad_args", badType.error?.code === "bad_args", JSON.stringify(badType.error));
+
+    const multiSet = await h.call("models.config.setProvider", {
+      id: "multi-type-e2e",
+      provider: {
+        baseUrl: "http://127.0.0.1:9/v1",
+        api: "openai-completions",
+        apiKey: "fake-multi-key",
+        models: [
+          { id: "shared-id", name: "Shared Chat", contextWindow: 128000, maxTokens: 4096 },
+          {
+            id: "shared-id",
+            type: "image",
+            name: "Shared Image",
+            api: "openrouter-chat-images",
+            input: ["text", "image"],
+            output: ["image", "text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, imageOutput: 30 },
+          },
+          {
+            id: "sys-one-e2e",
+            type: "classifier",
+            name: "System One E2E",
+            api: "typesafe-system-one",
+            contextWindow: 32768,
+            input: ["text", "image"],
+            compat: { imageInput: "assets", sendImageOptInHeader: true },
+          },
+        ],
+      },
+    });
+    expect("models.config.setProvider 支持 chat + image + classifier 同供应商混编与跨类型同 ID", multiSet.ok, JSON.stringify(multiSet.error));
+
+    const chatOnly = await h.call("model.list", { all: true, provider: "multi-type-e2e" });
+    const imgAll = await h.call("model.list", { all: true, provider: "multi-type-e2e", type: "image" });
+    const imgAvail = await h.call("model.list", { provider: "multi-type-e2e", type: "image" });
+    const clfAll = await h.call("model.list", { all: true, provider: "multi-type-e2e", type: "classifier" });
+    const clfAvail = await h.call("model.list", { provider: "multi-type-e2e", type: "classifier" });
+
+    expect(
+      "model.list 默认只返回 chat 模型（image/classifier 绝不泄露进 /model）",
+      chatOnly.ok &&
+        chatOnly.data.models.length === 1 &&
+        chatOnly.data.models[0].id === "shared-id" &&
+        chatOnly.data.models[0].name === "Shared Chat",
+      JSON.stringify(chatOnly.data ?? chatOnly.error),
+    );
+    expect(
+      "model.list type:image 走官方 getModelsOfType / getAvailableOfType 返回生图模型",
+      imgAll.ok &&
+        imgAll.data.models.length === 1 &&
+        imgAll.data.models[0].type === "image" &&
+        imgAll.data.models[0].api === "openrouter-chat-images" &&
+        Array.isArray(imgAll.data.models[0].output) &&
+        imgAll.data.models[0].output.includes("text") &&
+        imgAvail.ok &&
+        imgAvail.data.models.length === 1 &&
+        imgAvail.data.models[0].id === "shared-id",
+      JSON.stringify({ imgAll: imgAll.data ?? imgAll.error, imgAvail: imgAvail.data ?? imgAvail.error }),
+    );
+    expect(
+      "model.list type:classifier 走官方 getModelsOfType / getAvailableOfType 返回决策模型",
+      clfAll.ok &&
+        clfAll.data.models.length === 1 &&
+        clfAll.data.models[0].type === "classifier" &&
+        clfAll.data.models[0].api === "typesafe-system-one" &&
+        clfAll.data.models[0].contextWindow === 32768 &&
+        clfAvail.ok &&
+        clfAvail.data.models.length === 1 &&
+        clfAvail.data.models[0].id === "sys-one-e2e",
+      JSON.stringify({ clfAll: clfAll.data ?? clfAll.error, clfAvail: clfAvail.data ?? clfAvail.error }),
+    );
+
+    const imgCatalogMatch = await h.call("models.config.matchCatalog", { ids: ["shared-id"], type: "image" });
+    const clfCatalogMatch = await h.call("models.config.matchCatalog", { ids: ["sys-one-e2e"], type: "classifier" });
+    expect(
+      "models.config.matchCatalog 按 type 隔离匹配（image/classifier 绝不带出 reasoning 或 maxTokens）",
+      imgCatalogMatch.ok &&
+        imgCatalogMatch.data.matches.length === 1 &&
+        imgCatalogMatch.data.matches[0].type === "image" &&
+        imgCatalogMatch.data.matches[0].api === "openrouter-chat-images" &&
+        imgCatalogMatch.data.matches[0].reasoning === null &&
+        imgCatalogMatch.data.matches[0].maxTokens === null &&
+        clfCatalogMatch.ok &&
+        clfCatalogMatch.data.matches.length === 1 &&
+        clfCatalogMatch.data.matches[0].type === "classifier" &&
+        clfCatalogMatch.data.matches[0].api === "typesafe-system-one" &&
+        clfCatalogMatch.data.matches[0].reasoning === null &&
+        clfCatalogMatch.data.matches[0].maxTokens === null,
+      JSON.stringify({ img: imgCatalogMatch.data ?? imgCatalogMatch.error, clf: clfCatalogMatch.data ?? clfCatalogMatch.error }),
+    );
+
+    await h.call("models.config.removeProvider", { id: "multi-type-e2e" });
+  }
+
   // ---- 6d. 已加载资源与项目信任（对照 SDK：resource-loader / trust-manager / project-trust） ----
   mkdirSync(join(h.agentDir, "skills", "user-skill"), { recursive: true });
   writeFileSync(join(h.agentDir, "skills", "user-skill", "SKILL.md"), "---\nname: user-skill\ndescription: 用户级技能\n---\n正文\n");

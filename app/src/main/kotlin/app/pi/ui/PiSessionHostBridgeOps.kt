@@ -666,6 +666,8 @@ internal fun PiSessionViewModel.modelsHostImpl(): app.pi.ui.models.ModelsHost? {
         models = { api.getAvailableModels().also { m -> _state.update { s -> s.copy(models = m) } } },
         catalog = { provider -> api.getModelCatalog(provider) },
         catalogAll = { api.getModelCatalog(null) },
+        imageModels = { all, provider -> api.getModelsOfType("image", all, provider) },
+        classifierModels = { all, provider -> api.getModelsOfType("classifier", all, provider) },
         selectModel = { provider, id, persist ->
             val applied = api.setModel(provider, id, persist)
             _state.update { s -> s.copy(meta = s.meta.copy(model = applied)) }
