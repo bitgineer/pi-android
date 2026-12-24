@@ -41,7 +41,6 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Size as Media3Size
-import android.graphics.Gainmap
 import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
@@ -817,57 +816,21 @@ internal object StudioStillAndPdfRenderer {
             val globalOverlays = globalEffects.filter { it.isOverlay() }
             val extractorEffects = buildList<Effect> {
                 if (clipPre.isNotEmpty()) {
-                    addAll(
-                        StudioMedia3Effects.buildVideoEffects(
-                            context = context,
-                            specs = clipPre,
-                            baseDir = baseDir,
-                            referenceWidth = evenW,
-                            referenceHeight = evenH,
-                            activeAtMs = clipActiveAtMs,
-                        ),
-                    )
+                    addAll(StudioMedia3Effects.buildVideoEffects(context, clipPre, baseDir, activeAtMs = clipActiveAtMs))
                 }
                 if (globalPre.isNotEmpty()) {
-                    addAll(
-                        StudioMedia3Effects.buildVideoEffects(
-                            context = context,
-                            specs = globalPre,
-                            baseDir = baseDir,
-                            referenceWidth = evenW,
-                            referenceHeight = evenH,
-                            activeAtMs = globalActiveAtMs,
-                        ),
-                    )
+                    addAll(StudioMedia3Effects.buildVideoEffects(context, globalPre, baseDir, activeAtMs = globalActiveAtMs))
                 }
                 add(Presentation.createForWidthAndHeight(evenW, evenH, Presentation.LAYOUT_SCALE_TO_FIT))
                 if (clipOverlays.isNotEmpty()) {
-                    addAll(
-                        StudioMedia3Effects.buildVideoEffects(
-                            context = context,
-                            specs = clipOverlays,
-                            baseDir = baseDir,
-                            referenceWidth = evenW,
-                            referenceHeight = evenH,
-                            activeAtMs = clipActiveAtMs,
-                        ),
-                    )
+                    addAll(StudioMedia3Effects.buildVideoEffects(context, clipOverlays, baseDir, activeAtMs = clipActiveAtMs))
                 }
                 if (globalOverlays.isNotEmpty()) {
-                    addAll(
-                        StudioMedia3Effects.buildVideoEffects(
-                            context = context,
-                            specs = globalOverlays,
-                            baseDir = baseDir,
-                            referenceWidth = evenW,
-                            referenceHeight = evenH,
-                            activeAtMs = globalActiveAtMs,
-                        ),
-                    )
+                    addAll(StudioMedia3Effects.buildVideoEffects(context, globalOverlays, baseDir, activeAtMs = globalActiveAtMs))
                 }
             }
-            // Primary: official Media3 FrameExtractor serialized via MediaExecutionScheduler.withFrameExtractorLock
-            // so concurrent stills/renders never race on MediaCodec/EGL surfaces.
+            // Official Media3 FrameExtractor: FrameExtractorInternal allocates a fresh caller-owned Bitmap
+            // (including native Gainmap when enableUltraHdr=true) and never recycles it on close().
             val media3Bmp = runCatching {
                 app.pi.bridge.media.MediaExecutionScheduler.withFrameExtractorLock {
                     val builder = FrameExtractor.Builder(context.applicationContext, MediaItem.fromUri(uri))
@@ -877,39 +840,7 @@ internal object StudioStillAndPdfRenderer {
                         builder.setEnableUltraHdr(true)
                     }
                     builder.build().use { extractor ->
-                        val frame = extractor.getFrame(tsMs).get(12L, TimeUnit.SECONDS)
-                        val src = frame.bitmap
-                        if (!src.isRecycled) {
-                            val copied = src.copy(Bitmap.Config.ARGB_8888, false)
-                            if (copied != null && enableUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                src.gainmap?.let { gm ->
-                                    val gmBmp = gm.gainmapContents.copy(
-                                        gm.gainmapContents.config ?: Bitmap.Config.ARGB_8888,
-                                        false,
-                                    )
-                                    if (gmBmp != null) {
-                                        val cloned = Gainmap(gmBmp).apply {
-                                            val rMin = gm.ratioMin
-                                            val rMax = gm.ratioMax
-                                            val gam = gm.gamma
-                                            val eSdr = gm.epsilonSdr
-                                            val eHdr = gm.epsilonHdr
-                                            setRatioMin(rMin[0], rMin[1], rMin[2])
-                                            setRatioMax(rMax[0], rMax[1], rMax[2])
-                                            setGamma(gam[0], gam[1], gam[2])
-                                            setEpsilonSdr(eSdr[0], eSdr[1], eSdr[2])
-                                            setEpsilonHdr(eHdr[0], eHdr[1], eHdr[2])
-                                            setMinDisplayRatioForHdrTransition(gm.minDisplayRatioForHdrTransition)
-                                            setDisplayRatioForFullHdr(gm.displayRatioForFullHdr)
-                                        }
-                                        copied.gainmap = cloned
-                                    }
-                                }
-                            }
-                            copied
-                        } else {
-                            null
-                        }
+                        extractor.getFrame(tsMs).get(12L, TimeUnit.SECONDS).bitmap.takeIf { !it.isRecycled }
                     }
                 }
             }.getOrNull()
@@ -1004,7 +935,7 @@ internal object StudioStillAndPdfRenderer {
                                 val frame = extractor.getFrame(ts.coerceAtLeast(0L)).get(10L, TimeUnit.SECONDS)
                                 val bmp = frame.bitmap
                                 if (!bmp.isRecycled) {
-                                    out[ts] = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    out[ts] = bmp
                                 }
                             }
                         }

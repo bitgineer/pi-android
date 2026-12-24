@@ -393,13 +393,40 @@ object PiStudioEngine {
                 StudioTimelineIr.LintIssue(
                     severity = "warning",
                     rule = "hdr-keep-with-sdr-effect",
-                    message = "已指定 hdrMode='keep'，但时间线包含仅支持 SDR 的特效（如 bitmap/dynamic text/filter/blur_bg/lut），Media3 将自动降级为 OpenGL HDR->SDR 色调映射。",
-                    fix = "如需保留 10-bit HDR 输出，请移除 SDR 特效或改用静态纯文本 text 叠加。",
+                    message = "已指定 hdrMode='keep'，但时间线包含仅支持 SDR 的特效（brightness/contrast/hsl/lut/image/inverted），Media3 将自动降级为 OpenGL HDR->SDR 色调映射。",
+                    fix = "如需保留 10-bit HDR 输出，请移除上述 SDR 特效。",
                 ),
             )
         }
+        fun checkBlurBgScale(scope: String, effects: List<StudioMedia3Effects.VideoEffectSpec>, w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            for ((j, ef) in effects.withIndex()) {
+                if (ef.type == "blur_bg") {
+                    val texW = (w / ef.scaleX).roundToInt()
+                    val texH = (h / ef.scaleY).roundToInt()
+                    if (texW > 4096 || texH > 4096) {
+                        allIssues.add(
+                            StudioTimelineIr.LintIssue(
+                                severity = "warning",
+                                rule = "blur-bg-large-texture",
+                                message = "$scope[$j](blur_bg) 的中间纹理尺寸为 ${texW}×${texH}（超过 4096px），在部分移动 GPU 上可能触发显存不足。",
+                                fix = "建议调大 scaleX/scaleY 或先降低输入分辨率。",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        checkBlurBgScale("effects", ir.videoEffects, ir.width, ir.height)
         for ((i, c) in ir.videoClips.withIndex()) {
             val probe = plan.clipProbes.getOrNull(i)
+            val clipW = if (probe != null && probe.valid && probe.width > 0) {
+                if (probe.rotation % 180 != 0) probe.height else probe.width
+            } else ir.width
+            val clipH = if (probe != null && probe.valid && probe.height > 0) {
+                if (probe.rotation % 180 != 0) probe.width else probe.height
+            } else ir.height
+            checkBlurBgScale("clips[$i].effects", c.videoEffects, clipW, clipH)
             val ch = probe?.channelCount ?: 0
             if (ch > 0) {
                 for ((j, aef) in c.audioEffects.withIndex()) {
@@ -412,6 +439,26 @@ object PiStudioEngine {
                             ),
                         )
                     }
+                    if (aef.type == "channel_mix") {
+                        if ((aef.mode == "mono" || aef.mode == "stereo") && ch > 6) {
+                            allIssues.add(
+                                StudioTimelineIr.LintIssue(
+                                    severity = "error",
+                                    rule = "channel-mix-unsupported-channels",
+                                    message = "clips[$i].audioEffects[$j](channel_mix:${aef.mode}) 源声道数为 $ch；Media3 内置恒功率矩阵仅支持 1..6 声道。",
+                                    fix = "7/8 声道请使用 mode='matrix' 显式提供 inputChannels×outputChannels 矩阵。",
+                                ),
+                            )
+                        } else if (aef.mode == "matrix" && aef.inputChannels != ch) {
+                            allIssues.add(
+                                StudioTimelineIr.LintIssue(
+                                    severity = "error",
+                                    rule = "channel-mix-input-mismatch",
+                                    message = "clips[$i].audioEffects[$j](channel_mix:matrix) 声明 inputChannels=${aef.inputChannels}，但源音频实际为 $ch 声道。",
+                                ),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -420,12 +467,24 @@ object PiStudioEngine {
                 val u = StudioSmartPlanner.resolveMediaUri(context, compiled.baseDir, ir.resumeFromPath)
                 u.path?.takeIf { u.scheme == "file" }?.let { File(it) }
             }.getOrNull()
+            val outRaw = spec.optString("outputPath", "").ifBlank { spec.optString("output", "") }.trim()
+            val outFileCheck = outRaw.takeIf { it.isNotEmpty() }?.let {
+                runCatching { MediaPathResolver.resolveOutputFile(context, it, "out.mp4") }.getOrNull()
+            }
             if (resumeFile == null || !resumeFile.isFile || resumeFile.length() <= 0L) {
                 allIssues.add(
                     StudioTimelineIr.LintIssue(
                         severity = "warning",
                         rule = "resume-source-missing",
                         message = "resumeFromPath 指向的文件不存在或为空（${ir.resumeFromPath}），将自动回退为全量导出。",
+                    ),
+                )
+            } else if (outFileCheck != null && resumeFile.canonicalPath == outFileCheck.canonicalPath) {
+                allIssues.add(
+                    StudioTimelineIr.LintIssue(
+                        severity = "warning",
+                        rule = "resume-same-output-path",
+                        message = "Media3 Transformer.resume 要求 outputPath 与 resumeFromPath 不同，相同路径将回退为全量导出。",
                     ),
                 )
             } else if (outContainer != PiMuxerFactory.OutputContainer.MP4) {

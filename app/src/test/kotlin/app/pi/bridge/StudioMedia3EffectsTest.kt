@@ -68,9 +68,9 @@ class StudioMedia3EffectsTest {
         assertEquals(2500L, brightness.endMs)
         assertTrue(brightness.requiresSdrToneMap())
 
-        // blur_bg scale MUST clamp to [0.33, 1.0] to prevent SharpSeparableConvolutionShaderProgram 1/scale GPU OOM
+        // blur_bg preserves user scaleX/scaleY within valid (0.05..1.0) bounds without silently altering framing
         val blurBg = specs.first { it.type == "blur_bg" }
-        assertEquals(0.33f, blurBg.scaleX, 1e-4f)
+        assertEquals(0.05f, blurBg.scaleX, 1e-4f)
         assertEquals(1.0f, blurBg.scaleY, 1e-4f)
 
         // RgbFilter(grayscale) supports native HDR (Rec.2020 matrix), while filter(inverted) requires SDR tone-map
@@ -114,13 +114,12 @@ class StudioMedia3EffectsTest {
     // ----------------------------------------- 2. Audio Processors ----
 
     @Test
-    fun `buildAudioProcessors instantiates all 5 official processors, 1-6ch pan, and scaled gain_curve fades`() {
+    fun `buildAudioProcessors instantiates all 5 official Media3 audio processors directly`() {
         val arr = JSONArray()
             .put(JSONObject().put("type", "skip_silence").put("minSilenceMs", 180).put("silenceThreshold", 900))
             .put(JSONObject().put("type", "pitch").put("pitch", 1.25).put("outputSampleRateHz", 48000))
             .put(JSONObject().put("type", "channel_mix").put("mode", "mono"))
             .put(JSONObject().put("type", "channel_mix").put("mode", "stereo"))
-            .put(JSONObject().put("type", "channel_mix").put("mode", "pan").put("pan", -0.6))
             .put(
                 JSONObject()
                     .put("type", "channel_mix")
@@ -146,36 +145,14 @@ class StudioMedia3EffectsTest {
         assertTrue("Expected zero lint issues, got: $issues", issues.isEmpty())
 
         val processors = StudioMedia3Effects.buildAudioProcessors(specs)
-        assertEquals(8, processors.size)
+        assertEquals(7, processors.size)
         assertTrue(processors[0] is SilenceSkippingAudioProcessor)
         assertTrue(processors[1] is SonicAudioProcessor)
         assertTrue(processors[2] is ChannelMixingAudioProcessor)
         assertTrue(processors[3] is ChannelMixingAudioProcessor)
         assertTrue(processors[4] is ChannelMixingAudioProcessor)
-        assertTrue(processors[5] is ChannelMixingAudioProcessor)
-        assertTrue(processors[6] is ChannelMappingAudioProcessor)
-        assertTrue(processors[7] is GainProcessor)
-
-        // Verify pan matrices cover ALL 1..8 input channels (including 7.0 / 7.1) cleanly with constant-power gains
-        val centerMats = StudioMedia3Effects.buildPanMatrices(0f)
-        assertEquals(8, centerMats.size)
-        assertEquals((1..8).toList(), centerMats.map { it.inputChannelCount })
-        assertTrue(centerMats.all { it.outputChannelCount == 2 })
-        assertTrue(centerMats[1].isIdentity) // 2ch center pan is exact identity
-        val hardLeft = StudioMedia3Effects.buildPanMatrices(-1f)
-        assertEquals(1f, hardLeft[1].getMixingCoefficient(0, 0), 1e-4f)
-        assertEquals(0f, hardLeft[1].getMixingCoefficient(1, 1), 1e-4f)
-
-        // Verify gain_curve with baseGain=0.5 scales official FADE_IN_LINEAR smoothly toward 0.5 (never pops up to 1.0!)
-        val scaledFade = StudioMedia3Effects.scaleFadeProvider(0.5f, androidx.media3.common.audio.DefaultGainProvider.FADE_IN_LINEAR)
-        assertEquals(0.0f, scaledFade.getGainFactorAt(0L, 1000L), 1e-4f)
-        assertEquals(0.25f, scaledFade.getGainFactorAt(500L, 1000L), 1e-4f)
-        assertEquals(0.50f, scaledFade.getGainFactorAt(1000L, 1000L), 1e-4f)
-        // Base gain == 1.0 returns the official FadeProvider constant directly without wrapper overhead
-        assertTrue(
-            StudioMedia3Effects.scaleFadeProvider(1.0f, androidx.media3.common.audio.DefaultGainProvider.FADE_OUT_EQUAL_POWER)
-                === androidx.media3.common.audio.DefaultGainProvider.FADE_OUT_EQUAL_POWER,
-        )
+        assertTrue(processors[5] is ChannelMappingAudioProcessor)
+        assertTrue(processors[6] is GainProcessor)
     }
 
     @Test
@@ -236,7 +213,7 @@ class StudioMedia3EffectsTest {
     // ----------------------------------------- 4. Adobe .cube 3D LUT Parser ----
 
     @Test
-    fun `parseAdobeCubeLut handles tabs, exact cube r g b axis order, and 65-to-33 GPU texture subsampling`() {
+    fun `parseAdobeCubeLut handles tabs, exact cube r g b axis order, and preserves full 65x65x65 cube`() {
         val cube2 = """
             # Tab-separated header
             TITLE "Unit Test"
@@ -257,7 +234,7 @@ class StudioMedia3EffectsTest {
         assertEquals(0xFF0000FF.toInt(), c2[0][0][1])
         assertEquals(0xFFFFFFFF.toInt(), c2[1][1][1])
 
-        // 65-point DaVinci cube MUST downsample cleanly to 33^3 so N^2=1089 <= 4096 GPU limit
+        // 65-point cube passes exact 65^3 precision directly to Media3 SingleColorLut.createFromCube
         val sb = StringBuilder("LUT_3D_SIZE 65\n")
         for (b in 0 until 65) {
             for (g in 0 until 65) {
@@ -266,11 +243,11 @@ class StudioMedia3EffectsTest {
                 }
             }
         }
-        val c33 = StudioMedia3Effects.parseAdobeCubeLut(sb.toString())
-        assertEquals(33, c33.size)
-        assertEquals(0xFF000000.toInt(), c33[0][0][0])
-        assertEquals(0xFFFF0000.toInt(), c33[32][0][0])
-        assertEquals(0xFFFFFFFF.toInt(), c33[32][32][32])
+        val c65 = StudioMedia3Effects.parseAdobeCubeLut(sb.toString())
+        assertEquals(65, c65.size)
+        assertEquals(0xFF000000.toInt(), c65[0][0][0])
+        assertEquals(0xFFFF0000.toInt(), c65[64][0][0])
+        assertEquals(0xFFFFFFFF.toInt(), c65[64][64][64])
     }
 
     @Test
@@ -447,21 +424,21 @@ class StudioMedia3EffectsTest {
     }
 
     @Test
-    fun `dynamic CanvasOverlay text, HDR static text, 4K blur_bg clamping, simple FrameDrop, and isActiveAt work accurately`() {
-        // Static text supports HDR; dynamic CanvasOverlay text requires SDR tone-map
-        val staticText = StudioMedia3Effects.VideoEffectSpec(type = "text", text = "TITLE")
-        val dynamicText = StudioMedia3Effects.VideoEffectSpec(type = "text", text = "T+{timecode} ({seconds})")
-        assertFalse(staticText.isDynamicText())
-        assertFalse(staticText.requiresSdrToneMap())
-        assertTrue(dynamicText.isDynamicText())
-        assertTrue(dynamicText.requiresSdrToneMap())
-        assertEquals("T+00:01:02.500 (62.5s)", StudioMedia3Effects.formatDynamicText("T+{timecode} ({seconds})", 62_500L))
-        assertEquals("00:05.0", StudioMedia3Effects.formatDynamicText("{time}", 5_000L))
+    fun `HDR static text, simple FrameDrop, channel_mix mode validation, and inclusive isActiveAt work accurately`() {
+        // Static TextOverlay natively supports HDR; SDR BitmapOverlay requires SDR tone-map
+        assertFalse(StudioMedia3Effects.VideoEffectSpec(type = "text", text = "TITLE").requiresSdrToneMap())
+        assertTrue(StudioMedia3Effects.VideoEffectSpec(type = "image", path = "/workspace/a.png").requiresSdrToneMap())
 
-        // 4K blur_bg caps intermediate texture dim <= 4096 so scaleX=0.33 on 3840px raises to ~0.9375
-        val (safeX, safeY) = StudioMedia3Effects.computeSafeBlurBgScale(0.33f, 0.33f, 3840, 2160)
-        assertTrue("3840 / safeX must be <= 4096, got ${3840f / safeX}", 3840f / safeX <= 4096.5f)
-        assertTrue("2160 / safeY must be <= 4096, got ${2160f / safeY}", 2160f / safeY <= 4096.5f)
+        // channel_mix rejects non-Media3 custom modes like pan
+        val badMixIssues = mutableListOf<StudioTimelineIr.LintIssue>()
+        assertTrue(
+            StudioMedia3Effects.parseAudioEffects(
+                JSONArray().put(JSONObject().put("type", "channel_mix").put("mode", "pan")),
+                "audioEffects",
+                badMixIssues,
+            ).isEmpty(),
+        )
+        assertEquals(listOf("invalid-channel-mix-mode"), badMixIssues.map { it.rule })
 
         // FrameDropEffect simple integer divisor detection
         assertTrue(StudioMedia3Effects.shouldUseSimpleFrameDrop(60f, 30f))
@@ -470,17 +447,7 @@ class StudioMedia3EffectsTest {
         assertFalse(StudioMedia3Effects.shouldUseSimpleFrameDrop(30f, 60f))
         assertFalse(StudioMedia3Effects.shouldUseSimpleFrameDrop(0f, 30f))
 
-        // 7ch & 8ch constant-power downmix matrices stay positive & bounded
-        val mat8to2 = StudioMedia3Effects.constantPowerMatrix(8, 2)
-        assertEquals(8, mat8to2.inputChannelCount)
-        assertEquals(2, mat8to2.outputChannelCount)
-        assertTrue(mat8to2.getMixingCoefficient(0, 0) > 0f)
-        assertEquals(0f, mat8to2.getMixingCoefficient(0, 1), 1e-6f)
-        val mat7to1 = StudioMedia3Effects.constantPowerMatrix(7, 1)
-        assertEquals(7, mat7to1.inputChannelCount)
-        assertEquals(1, mat7to1.outputChannelCount)
-
-        // Timed effect window evaluation for FrameExtractor still rendering
+        // Timed effect inclusive window evaluation matching Media3 TimestampWrapperShaderProgram
         val timed = StudioMedia3Effects.VideoEffectSpec(type = "contrast", value = 0.3f, startMs = 1000L, endMs = 3000L)
         assertFalse(timed.isActiveAt(999L))
         assertTrue(timed.isActiveAt(1000L))
