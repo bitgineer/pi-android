@@ -252,19 +252,109 @@ class DualSystemHardeningTest {
             assertEquals(1024L + 512L, before.userDataBytes)
             assertEquals(2048L + 1024L, before.compileCacheBytes)
             assertEquals(3072L, before.pkgCacheBytes)
-            assertEquals(2048L + 1024L + 3072L, before.cleanableCacheBytes)
+            // Default cleanable bytes exclude warm V8/jiti compile caches so cleanup never regresses startup speed.
+            assertEquals(3072L, before.cleanableCacheBytes)
+            assertEquals(
+                before.totalBytes,
+                before.ubuntuSystemBytes + before.termuxSystemBytes + before.userDataBytes +
+                    before.compileCacheBytes + before.cleanableCacheBytes,
+            )
             assertEquals(4096L + 1024L + 2048L, before.ubuntuTotalBytes)
             assertEquals(8192L + 512L + 1024L + 3072L, before.termuxTotalBytes)
 
-            // Safe cache cleanup clears BOTH Ubuntu & Termux caches while preserving user data & binaries
+            // Default safe cache cleanup clears pkg/scratch caches while PRESERVING warm V8 compile caches, user data & binaries.
             val cleaned = facts.clearSafeCaches(appCacheDir = cacheDir, stat = fakeStat)
-            assertEquals(2048L + 1024L + 3072L, cleaned.freedBytes)
-            assertFalse(ubuntuCacheFile.exists())
+            assertEquals(3072L, cleaned.freedBytes)
             assertFalse(termuxDeb.exists())
+            assertTrue("default cleanup must preserve Ubuntu V8 compile cache", ubuntuCacheFile.isFile)
+            assertTrue("default cleanup must preserve Termux V8 compile cache", termuxCompile.isFile)
+            assertTrue(File(paths.rootfs, "root/.pi/agent/settings.json").isFile)
+            assertTrue(File(paths.termux.agentDir, "auth.json").isFile)
+            assertTrue(File(paths.termux.bin, "node").isFile)
+
+            // Opt-in includeCompileCaches=true clears compile caches cleanly while still protecting user data & binaries.
+            val deepCleaned = facts.clearSafeCaches(
+                appCacheDir = cacheDir,
+                includeCompileCaches = true,
+                stat = fakeStat,
+            )
+            assertEquals(2048L + 1024L, deepCleaned.freedBytes)
+            assertFalse(ubuntuCacheFile.exists())
             assertFalse(termuxCompile.exists())
             assertTrue(File(paths.rootfs, "root/.pi/agent/settings.json").isFile)
             assertTrue(File(paths.termux.agentDir, "auth.json").isFile)
             assertTrue(File(paths.termux.bin, "node").isFile)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `RuntimeFacts reads node VERSION file with header fallback`() {
+        val root = Files.createTempDirectory("pi-runtime-facts-test").toFile()
+        try {
+            val filesDir = File(root, "files").apply { mkdirs() }
+            val nativeLib = File(root, "lib").apply { mkdirs() }
+            val paths = PiPaths(filesDir = filesDir, nativeLibDir = nativeLib)
+            val facts = RuntimeFacts(paths)
+
+            // Once /opt/node/VERSION is present (trimmed node.tgz without include/), nodeVersion reads it directly.
+            val versionFile = File(paths.rootfs, "opt/node/VERSION").apply {
+                parentFile!!.mkdirs()
+                writeText("v24.22.1\n")
+            }
+            val snapFromVersion = facts.readFast(GuestSystem.Ubuntu)
+            assertEquals("v24.22.1", snapFromVersion.nodeVersion)
+
+            // Fallback to include/node/node_version.h still works on legacy unpacked rootfs without VERSION.
+            versionFile.delete()
+            File(paths.rootfs, "opt/node/include/node/node_version.h").apply {
+                parentFile!!.mkdirs()
+                writeText(
+                    """
+                    #define NODE_MAJOR_VERSION 24
+                    #define NODE_MINOR_VERSION 12
+                    #define NODE_PATCH_VERSION 0
+                    """.trimIndent(),
+                )
+            }
+            assertEquals("v24.12.0", facts.readFast(GuestSystem.Ubuntu).nodeVersion)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Ubuntu and Termux tuning wires NODE_COMPILE_CACHE and container-standard dpkg and apt configs`() {
+        val root = Files.createTempDirectory("pi-tuning-test").toFile()
+        try {
+            val filesDir = File(root, "files").apply { mkdirs() }
+            val nativeLib = File(root, "lib").apply { mkdirs() }
+            val paths = PiPaths(filesDir = filesDir, nativeLibDir = nativeLib)
+
+            // Ubuntu GuestRecipe enables V8 compile cache matching RuntimeFacts.COMPILE_CACHE_REL
+            val env = GuestRecipe.environment(paths)
+            assertEquals("/tmp/pi-node-compile-cache", env["NODE_COMPILE_CACHE"])
+
+            // Ubuntu guest config targets include idempotent dpkg & apt flash tuning files
+            val targets = paths.guestConfigTargets()
+            assertTrue(
+                "missing dpkg flash config target: $targets",
+                targets.any { it.relative == "etc/dpkg/dpkg.cfg.d/01-pi-android" && !it.directory },
+            )
+            assertTrue(
+                "missing apt tuning target: $targets",
+                targets.any { it.relative == "etc/apt/apt.conf.d/99-pi-android" && !it.directory },
+            )
+
+            // Termux writeAptConf writes GzipIndexes, --force-unsafe-io, and dpkg.cfg.d/01-pi-android
+            app.pi.runtime.termux.TermuxRelocation.writeAptConf(paths.termux)
+            val aptConf = paths.termux.aptConfFile.readText()
+            assertTrue("missing Acquire::GzipIndexes in Termux apt.conf", aptConf.contains("""Acquire::GzipIndexes "true";"""))
+            assertTrue("missing --force-unsafe-io in Termux apt.conf", aptConf.contains("--force-unsafe-io"))
+            val termuxDpkgCfg = File(paths.termux.prefix, "etc/dpkg/dpkg.cfg.d/01-pi-android")
+            assertTrue("missing Termux dpkg.cfg.d/01-pi-android", termuxDpkgCfg.isFile)
+            assertTrue(termuxDpkgCfg.readText().contains("force-unsafe-io"))
         } finally {
             root.deleteRecursively()
         }

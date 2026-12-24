@@ -11,7 +11,6 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.security.MessageDigest
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -129,30 +128,46 @@ class DeviceBridgeHttpServer(
 ) {
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
-    private val controlPool = Executors.newFixedThreadPool(4) { runnable ->
-        Thread(runnable, "pi-device-bridge-ctrl").apply { isDaemon = true }
-    }
-    private val lightPool = Executors.newFixedThreadPool(4) { runnable ->
-        Thread(
-            {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
-                runnable.run()
-            },
-            "pi-device-bridge-light",
-        ).apply { isDaemon = true }
-    }
-    private val pool = Executors.newFixedThreadPool(6) { runnable ->
-        Thread(
-            {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE) }
-                runnable.run()
-            },
-            "pi-device-bridge",
-        ).apply { isDaemon = true }
-    }
+    private val controlPool = newIdleReclaimingPool(
+        maxThreads = 4,
+        name = "pi-device-bridge-ctrl",
+        priority = null,
+    )
+    private val lightPool = newIdleReclaimingPool(
+        maxThreads = 4,
+        name = "pi-device-bridge-light",
+        priority = android.os.Process.THREAD_PRIORITY_DEFAULT,
+    )
+    private val pool = newIdleReclaimingPool(
+        maxThreads = 6,
+        name = "pi-device-bridge",
+        priority = android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE,
+    )
     private val requestCounter = AtomicInteger(0)
     private val activeKeepAlive = AtomicInteger(0)
     private var acceptThread: Thread? = null
+
+    private fun newIdleReclaimingPool(
+        maxThreads: Int,
+        name: String,
+        priority: Int?,
+    ): java.util.concurrent.ExecutorService = java.util.concurrent.ThreadPoolExecutor(
+        maxThreads,
+        maxThreads,
+        60L,
+        java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(
+            {
+                if (priority != null) {
+                    runCatching { android.os.Process.setThreadPriority(priority) }
+                }
+                runnable.run()
+            },
+            name,
+        ).apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
 
     fun start() {
         if (running.getAndSet(true)) return

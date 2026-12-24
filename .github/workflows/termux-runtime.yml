@@ -291,11 +291,37 @@ jobs:
               for ob, _ in pair_bytes:
                   assert ob not in raw, f"Unrelocated {ob!r} found in {rel}"
 
-          # 6. Write explicit apt.conf
+          # 5b. Trim pure documentation / man pages (never touch usr/include, corepack, binaries, or libs).
+          doc_bytes_saved = 0
+          for rel_doc in (
+              "share/doc",
+              "share/man",
+              "share/info",
+              "lib/node_modules/npm/docs",
+              "lib/node_modules/npm/man",
+          ):
+              doc_path = os.path.join(USR, rel_doc)
+              if os.path.isdir(doc_path) and not os.path.islink(doc_path):
+                  for r, _, fs in os.walk(doc_path):
+                      for fn in fs:
+                          fp = os.path.join(r, fn)
+                          if not os.path.islink(fp):
+                              doc_bytes_saved += os.path.getsize(fp)
+                  shutil.rmtree(doc_path)
+          print(f"Trimmed {doc_bytes_saved / (1024*1024):.1f} MiB of pure docs/man from Termux USR")
+
+          # 6. Write explicit apt.conf and flash-friendly dpkg config (force-unsafe-io).
           apt_dir = os.path.join(USR, "etc/apt")
+          dpkg_cfg_dir = os.path.join(USR, "etc/dpkg/dpkg.cfg.d")
           os.makedirs(apt_dir, exist_ok=True)
+          os.makedirs(dpkg_cfg_dir, exist_ok=True)
           prefix = "/data/data/app.pi/files/tmx/usr"
           cache_root = "/data/data/app.pi/cache/tmx"
+          with open(os.path.join(dpkg_cfg_dir, "01-pi-android"), "w", encoding="utf-8") as df:
+              df.write(
+                  "# Container-standard dpkg setting for flash storage (no per-file fsync).\n"
+                  "force-unsafe-io\n"
+              )
           with open(os.path.join(apt_dir, "apt.conf"), "w", encoding="utf-8") as cf:
               cf.write(
                   f'Dir "{prefix}/";\n'
@@ -314,6 +340,8 @@ jobs:
                   'Acquire::http::Timeout "25";\n'
                   'Acquire::https::Timeout "25";\n'
                   'Acquire::Languages "none";\n'
+                  'Acquire::GzipIndexes "true";\n'
+                  'DPkg::Options { "--force-confdef"; "--force-confold"; "--force-unsafe-io"; };\n'
               )
 
           # 7. Package termux-pi-aarch64.tar.gz + .sha256

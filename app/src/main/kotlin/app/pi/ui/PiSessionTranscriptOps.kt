@@ -195,17 +195,21 @@ internal fun PiSessionViewModel.syncTranscript(engine: PiEngineSession, pub: PiE
     val transcript = when {
         // `projectRow` is the identity unless `interrupted`, and adopting the
         // engine's snapshot as-is is safe because `rows` is documented
-        // immutable and nothing below mutates a list in place (`applyChanged`
-        // copies). It saves one N-element copy per replay, session switch, fork,
-        // clone or revision gap — the adopt path is the common one.
+        // immutable and nothing below mutates a list in place. When `!interrupted`,
+        // even incremental delta publications can adopt `pub.rows` directly in O(1)
+        // without copying the whole list a second time on every 33ms streaming frame.
         adopt -> if (interrupted) pub.rows.map { row -> projectRow(row, true) } else pub.rows
 
-        pub.changedIndices.isNotEmpty() -> applyChanged(
-            current = previous.transcript,
-            rows = pub.rows,
-            changedIndices = pub.changedIndices,
-            interrupted = interrupted,
-        )
+        pub.changedIndices.isNotEmpty() -> if (!interrupted) {
+            pub.rows
+        } else {
+            applyChanged(
+                current = previous.transcript,
+                rows = pub.rows,
+                changedIndices = pub.changedIndices,
+                interrupted = true,
+            )
+        }
 
         else -> previous.transcript
     }

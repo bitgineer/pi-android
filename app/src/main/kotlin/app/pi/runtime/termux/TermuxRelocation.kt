@@ -504,11 +504,18 @@ object TermuxRelocation {
             Acquire::http::Timeout "25";
             Acquire::https::Timeout "25";
             Acquire::Languages "none";
-            DPkg::Options { "--force-confdef"; "--force-confold"; };
+            Acquire::GzipIndexes "true";
+            DPkg::Options { "--force-confdef"; "--force-confold"; "--force-unsafe-io"; };
         """.trimIndent() + "\n"
         app.pi.runtime.AtomicFiles.writeTextIfChanged(
             target = paths.aptConfFile,
             text = content,
+            worldReadable = true,
+        )
+        val dpkgCfgDir = File(paths.prefix, "etc/dpkg/dpkg.cfg.d").also { it.mkdirs() }
+        app.pi.runtime.AtomicFiles.writeTextIfChanged(
+            target = File(dpkgCfgDir, "01-pi-android"),
+            text = "# Container-standard dpkg setting for flash storage (no per-file fsync).\nforce-unsafe-io\n",
             worldReadable = true,
         )
     }

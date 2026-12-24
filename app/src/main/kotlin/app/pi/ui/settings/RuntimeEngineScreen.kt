@@ -1563,11 +1563,13 @@ private fun DualSystemStorageCard(
     val ubuntuSys = breakdown?.ubuntuSystemBytes ?: 0L
     val termuxSys = breakdown?.termuxSystemBytes ?: 0L
     val userData = breakdown?.userDataBytes ?: 0L
+    val compileCache = breakdown?.compileCacheBytes ?: 0L
     val cleanable = breakdown?.cleanableCacheBytes ?: 0L
 
     val ubuntuColor = palette.accent
     val termuxColor = palette.success
     val userColor = palette.muted
+    val compileColor = palette.accent.copy(alpha = 0.45f)
     val cacheColor = palette.warning
 
     ModelsCard {
@@ -1626,6 +1628,7 @@ private fun DualSystemStorageCard(
                         ubuntuSys to ubuntuColor,
                         termuxSys to termuxColor,
                         userData to userColor,
+                        compileCache to compileColor,
                         cleanable to cacheColor,
                     ).filter { it.first > 0L }
                     segs.forEach { (bytes, color) ->
@@ -1657,6 +1660,13 @@ private fun DualSystemStorageCard(
                     label = tr("受保护用户数据（会话 / 设置 / 项目）", "Protected User Data (Sessions / Projects)"),
                     size = breakdown?.let { RuntimeFacts.formatBytes(it.userDataBytes) } ?: "—",
                 )
+                if (compileCache > 0L) {
+                    StorageLegendRow(
+                        color = compileColor,
+                        label = tr("V8 编译加速缓存（已保留）", "V8 Compile Cache (Preserved)"),
+                        size = RuntimeFacts.formatBytes(compileCache),
+                    )
+                }
                 StorageLegendRow(
                     color = cacheColor,
                     label = tr("可安全清理缓存", "Cleanable Caches"),
@@ -1677,16 +1687,18 @@ private fun DualSystemStorageCard(
                     onClick = onRescan,
                     modifier = Modifier.weight(1f),
                 )
+                val cleanEnabled = !clearing && !scanning && cleanable > 0L
                 val cleanLabel = when {
                     clearing -> tr("清理中…", "Clearing…")
                     cleanable >= 1024L -> tr("清理缓存 (${RuntimeFacts.formatBytes(cleanable)})", "Clear (${RuntimeFacts.formatBytes(cleanable)})")
+                    breakdown != null && cleanable == 0L -> tr("无需清理", "Nothing to clear")
                     else -> tr("清理缓存", "Clear Caches")
                 }
                 if (cleanable >= 1024L * 1024L) {
                     PiPrimaryButton(
                         label = cleanLabel,
                         leadingIcon = PiIcons.Cleaning,
-                        enabled = !clearing,
+                        enabled = cleanEnabled,
                         onClick = onClearCaches,
                         modifier = Modifier.weight(1.25f),
                     )
@@ -1694,7 +1706,7 @@ private fun DualSystemStorageCard(
                     PiSecondaryButton(
                         label = cleanLabel,
                         leadingIcon = PiIcons.Cleaning,
-                        enabled = !clearing,
+                        enabled = cleanEnabled,
                         onClick = onClearCaches,
                         modifier = Modifier.weight(1.25f),
                     )
@@ -2262,9 +2274,6 @@ private fun formatStartupMs(ms: Long): String = when {
 private fun buildCacheSubtitle(breakdown: RuntimeFacts.StorageBreakdown?): String? {
     if (breakdown == null || breakdown.cleanableCacheBytes <= 0L) return null
     val parts = buildList {
-        if (breakdown.compileCacheBytes > 0L) {
-            add(tr("编译 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}", "V8 ${RuntimeFacts.formatBytes(breakdown.compileCacheBytes)}"))
-        }
         if (breakdown.pkgCacheBytes > 0L) {
             add(tr("包缓存 ${RuntimeFacts.formatBytes(breakdown.pkgCacheBytes)}", "pkgs ${RuntimeFacts.formatBytes(breakdown.pkgCacheBytes)}"))
         }

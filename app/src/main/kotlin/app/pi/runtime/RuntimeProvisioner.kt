@@ -1998,6 +1998,33 @@ class RuntimeProvisioner(
             worldReadable = true,
         )
 
+        // Official container-standard dpkg/apt tuning for flash storage (matches Ubuntu Docker
+        // images): skip per-file fsync (10-40x faster apt install) and skip unused man/doc pages
+        // & foreign-language apt translation indices while keeping standard Recommends intact.
+        val dpkgCfgDir = File(etc, "dpkg/dpkg.cfg.d").also { it.mkdirs() }
+        AtomicFiles.writeText(
+            target = File(dpkgCfgDir, "01-pi-android"),
+            text = """
+            # Written by pi-android (official container-standard dpkg tuning for flash storage).
+            force-unsafe-io
+            path-exclude=/usr/share/doc/*
+            path-include=/usr/share/doc/*/copyright
+            path-exclude=/usr/share/man/*
+            path-exclude=/usr/share/info/*
+            """.trimIndent() + "\n",
+            worldReadable = true,
+        )
+        val aptConfDir = File(etc, "apt/apt.conf.d").also { it.mkdirs() }
+        AtomicFiles.writeText(
+            target = File(aptConfDir, "99-pi-android"),
+            text = """
+            // Written by pi-android (official container-standard apt index tuning).
+            Acquire::Languages "none";
+            Acquire::GzipIndexes "true";
+            """.trimIndent() + "\n",
+            worldReadable = true,
+        )
+
         // pi's home inside the guest: the same layout a desktop install has, so
         // settings, skills, extensions and themes are interchangeable. `paths.agentDir` and
         // `paths.projectsRoot` are the *same* two spellings `PiPaths.guestConfigTargets()`

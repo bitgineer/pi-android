@@ -201,6 +201,8 @@ class PiPaths(
     fun guestConfigTargets(): List<GuestConfigTarget> = listOf(
         GuestConfigTarget("etc/resolv.conf", directory = false),
         GuestConfigTarget("etc/hosts", directory = false),
+        GuestConfigTarget("etc/dpkg/dpkg.cfg.d/01-pi-android", directory = false),
+        GuestConfigTarget("etc/apt/apt.conf.d/99-pi-android", directory = false),
         GuestConfigTarget(DurableLayout.AGENT_IN_ROOTFS, directory = true),
         GuestConfigTarget(DurableLayout.PROJECTS_IN_ROOTFS, directory = true),
     )
