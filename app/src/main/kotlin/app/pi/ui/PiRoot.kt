@@ -1,6 +1,7 @@
 package app.pi.ui
 
 import app.pi.ui.components.piTrackRecess
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.piThumbShadow
 import app.pi.ui.components.piSurfaceSpecularRim
 import androidx.compose.ui.unit.Constraints
@@ -12,11 +13,7 @@ import androidx.activity.compose.ReportDrawnWhen
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -216,16 +213,16 @@ fun PiEngineStatusDot(statusLabel: String, modifier: Modifier = Modifier) {
     val tone = engineStateTone(statusLabel)
     val dotColor = stateToneColor(tone, palette)
     val isActiveWork = tone == StateTone.Warning
-    val dotAlpha: androidx.compose.runtime.State<Float>? = if (isActiveWork) {
-        rememberInfiniteTransition(label = "engine-dot").animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
-            label = "engine-dot-alpha",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition(tween(750), Reverse)):
+    // same gate/range/duration and default tween easing, still read only in graphicsLayer
+    // below, redraws ~30x/s not ~120x/s.
+    val dotAlpha: androidx.compose.runtime.State<Float>? = rememberThrottledPulseState(
+        active = isActiveWork,
+        initialValue = 0.35f,
+        targetValue = 1f,
+        durationMillis = 750,
+        reverse = true,
+    )
     val engineDesc = tr("引擎：$statusLabel", "Engine: $statusLabel")
     Box(
         modifier = modifier

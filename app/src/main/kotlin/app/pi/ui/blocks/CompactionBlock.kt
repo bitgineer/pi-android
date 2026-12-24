@@ -1,9 +1,5 @@
 package app.pi.ui.blocks
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +35,7 @@ import app.pi.i18n.tr
 import app.pi.protocol.CompactionMarker
 import app.pi.ui.components.PiBilledCostLine
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiTactile
 import app.pi.ui.components.piSurface
@@ -82,19 +79,16 @@ fun CompactionBlock(
         else -> item.reason?.let { tr("原因：$it", "Reason: $it") } ?: ""
     }
 
-    val pulse: State<Float>? = if (isRunning && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "compaction-pulse").animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(850, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "compaction-pulse-alpha",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // still read only in graphicsLayer below, redraws ~30x/s not ~120x/s.
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = isRunning && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0.35f,
+        targetValue = 1f,
+        durationMillis = 850,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
 
     val bodyBg = remember(palette, accentColor, item.status) {
         when (item.status) {

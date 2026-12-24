@@ -1,9 +1,5 @@
 package app.pi.ui.blocks
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +60,7 @@ import app.pi.ui.chat.activity.formatActivityHeadline
 import app.pi.ui.chat.activity.stepNodeColor
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiTactile
 import app.pi.ui.render.PiMarkdownVirtualChunk
@@ -248,19 +245,16 @@ internal fun ThinkingVirtualHeaderSlice(
         duration != null -> tr("已思考 $duration", "Thought for $duration")
         else -> tr("已思考", "Thought")
     }
-    val pulse: State<Float>? = if (slice.streaming && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "think-vhdr-pulse").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(THINK_PULSE_MS, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "think-vhdr-pulse-phase",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // still read only in graphicsLayer below, redraws ~30x/s not ~120x/s.
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = slice.streaming && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0f,
+        targetValue = 1f,
+        durationMillis = THINK_PULSE_MS,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
 
     val meta = slice.inActivityGroup
     if (meta != null) {
@@ -652,19 +646,14 @@ internal fun ActivityGroupVirtualHeaderSlice(
     val (containerBg, borderColor, borderWidth) = activityCardPalette(summary.isRunning, summary.activeStepKind)
     val dividerColor = remember(palette) { palette.borderMuted.copy(alpha = 0.34f) }
 
-    val pulse: State<Float>? = if (summary.isRunning && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "activity-vhdr-pulse").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(860, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "activity-vhdr-pulse-phase",
-        )
-    } else {
-        null
-    }
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = summary.isRunning && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0f,
+        targetValue = 1f,
+        durationMillis = 860,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
 
     val hasError = summary.failedCount > 0
     val isMultiBreakdown = !summary.isRunning && (
@@ -797,19 +786,14 @@ internal fun ActivityGroupVirtualStepSlice(
     val topPad = if (meta.hasAbove) 5.dp else 9.dp
     val bottomPad = if (meta.isLastInCard) 9.dp else 0.dp
 
-    val pulse: State<Float>? = if (isLiveNode && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "activity-vstep-pulse").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(860, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "activity-vstep-pulse-phase",
-        )
-    } else {
-        null
-    }
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = isLiveNode && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0f,
+        targetValue = 1f,
+        durationMillis = 860,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
 
     BlockColumn(modifier) {
         Box(

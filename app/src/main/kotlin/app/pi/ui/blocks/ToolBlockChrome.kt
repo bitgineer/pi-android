@@ -1,10 +1,6 @@
 package app.pi.ui.blocks
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,6 +37,7 @@ import app.pi.protocol.PiImage
 import app.pi.protocol.ToolCall
 import app.pi.protocol.ToolStatus
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiIcons
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiPalette
@@ -351,19 +348,16 @@ internal fun ToolHeader(
     val subjectText = remember(subject, palette) { subject.toAnnotatedString(palette) }
     val titleColor = if (state == ToolState.Failed) palette.error else palette.toolTitle
     // State 留到 graphicsLayer 里读，避免运行中每帧重组整条工具卡标题。
-    val runningPulse: androidx.compose.runtime.State<Float>? = if (state == ToolState.Running && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "tool-run").animateFloat(
-            initialValue = 0.25f,
-            targetValue = 0.95f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(TOOL_RUN_PULSE_MS, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "tool-run-alpha",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // still read only in graphicsLayer below, redraws ~30x/s not ~120x/s.
+    val runningPulse: androidx.compose.runtime.State<Float>? = rememberThrottledPulseState(
+        active = state == ToolState.Running && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0.25f,
+        targetValue = 0.95f,
+        durationMillis = TOOL_RUN_PULSE_MS,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
     val chevronAngle = animateFloatAsState(if (expanded) 90f else 0f, PiMotion.tweenQuick(), label = "tool-chevron")
 
     Row(

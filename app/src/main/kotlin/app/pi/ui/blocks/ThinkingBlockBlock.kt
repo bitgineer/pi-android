@@ -1,10 +1,6 @@
 package app.pi.ui.blocks
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import app.pi.i18n.tr
 import app.pi.protocol.ThinkingBlock
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiIcons
 import app.pi.ui.components.PiTactile
 import app.pi.ui.components.PiType
@@ -105,19 +102,16 @@ fun ThinkingBlockBlock(
         }
     }
 
-    val pulse: State<Float>? = if (!inActivitySpine && item.streaming && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "think-pulse").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(THINK_PULSE_MS, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "think-pulse-phase",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // still read only in graphicsLayer (ThinkingPulseDot), redraws ~30x/s not ~120x/s.
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = !inActivitySpine && item.streaming && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0f,
+        targetValue = 1f,
+        durationMillis = THINK_PULSE_MS,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
     val turn by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = PiMotion.tweenQuick(),

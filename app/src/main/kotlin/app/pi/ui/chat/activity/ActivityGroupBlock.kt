@@ -1,10 +1,6 @@
 package app.pi.ui.chat.activity
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +65,7 @@ import app.pi.ui.blocks.CompactActivityImageStrip
 import app.pi.ui.blocks.formatDuration
 import app.pi.ui.blocks.toolBlocked
 import app.pi.ui.components.PiDepth
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
 import app.pi.ui.components.PiIconSize
@@ -117,19 +114,16 @@ fun ActivityGroupBlock(
     var localExpanded by rememberSaveable(group.key, defaultExpanded) { mutableStateOf(defaultExpanded) }
     val expanded = if (onToggleOverride != null) defaultExpanded else localExpanded
 
-    val pulse: State<Float>? = if (summary.isRunning && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        rememberInfiniteTransition(label = "activity-pulse").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(860, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "activity-pulse-phase",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // still read only in graphicsLayer at the dot sites, redraws ~30x/s not ~120x/s.
+    val pulse: State<Float>? = rememberThrottledPulseState(
+        active = summary.isRunning && android.animation.ValueAnimator.areAnimatorsEnabled(),
+        initialValue = 0f,
+        targetValue = 1f,
+        durationMillis = 860,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
     val chevronAngle by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = PiMotion.tweenQuick(),
