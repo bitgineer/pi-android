@@ -733,7 +733,6 @@ fun PiSpinner(
         modifier = modifier
             .size(size)
             .semantics {
-                role = Role.ProgressBar
                 progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
             },
     ) {
