@@ -8,12 +8,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -103,6 +99,7 @@ import app.pi.i18n.tr
 import app.pi.protocol.PiResponses
 import app.pi.ui.chat.thinkingLabelOf
 import app.pi.ui.components.PiContextRing
+import app.pi.ui.components.rememberThrottledPulseState
 import app.pi.ui.components.PiDepth
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcon
@@ -238,19 +235,16 @@ internal fun Composer(
 
     val animationsEnabled = ValueAnimator.areAnimatorsEnabled()
     // 仅在流式输出且未聚焦时启动呼吸动画，且只传 State 到绘制阶段读取：空闲零开销、流式零重组。
-    val pulseState: androidx.compose.runtime.State<Float>? = if (streaming && !focused && animationsEnabled) {
-        rememberInfiniteTransition(label = "composerPulse").animateFloat(
-            initialValue = 1f,
-            targetValue = COMPOSER_PULSE_MIN,
-            animationSpec = infiniteRepeatable(
-                animation = tween(COMPOSER_PULSE_MS, easing = PiMotion.emphasized),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "composerPulseAlpha",
-        )
-    } else {
-        null
-    }
+    // 30 Hz-quantised pulse (was vsync-rate infiniteTransition): same gate/range/duration,
+    // state still read only in draw phase below, but redraws now happen ~30x/s not ~120x/s.
+    val pulseState: androidx.compose.runtime.State<Float>? = rememberThrottledPulseState(
+        active = streaming && !focused && animationsEnabled,
+        initialValue = 1f,
+        targetValue = COMPOSER_PULSE_MIN,
+        durationMillis = COMPOSER_PULSE_MS,
+        easing = PiMotion.emphasized,
+        reverse = true,
+    )
     val idleAlpha = when {
         isBash -> 0.85f
         streaming -> if (hasThinkingTint) 0.84f else 0.78f

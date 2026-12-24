@@ -9,12 +9,8 @@ import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -67,7 +63,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -701,6 +701,16 @@ fun ConfigurePiDialogWindow(isDark: Boolean, blurBehind: Boolean = false) {
  * Custom Canvas-drawn studio spinner: hairline tonal track ring + smooth round-capped arc.
  * Reads animation phase strictly inside draw scope for zero recomposition overhead and respects
  * Android system animator-duration scale.
+ *
+ * Phase is driven by [rememberThrottledPulseState] (quantised 33 ms buckets, ~30 fps)
+ * instead of a vsync-rate `rememberInfiniteTransition`: the previous 860 ms sweep was
+ * written every vsync (120 Hz here), redrawing this leaf at full panel rate for the whole
+ * time any spinner was on screen while a turn/tool was active. The read below stays in
+ * the Canvas draw lambda (sole reader), so parents/transcript never recompose per frame;
+ * with the 33 ms throttle they no longer redraw per vsync either. Gating is unchanged:
+ * present only where callers compose it (streaming/running/loading states), static arc
+ * when system animators are disabled, loop cancelled on dispose; with no vsync
+ * (background/screen-off) the frame-bound ticker suspends, preserving 0-CPU idle.
  */
 @Composable
 fun PiSpinner(
@@ -710,21 +720,23 @@ fun PiSpinner(
     color: Color = PiTheme.palette.accent,
 ) {
     val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
-    val angleState = if (animEnabled) {
-        rememberInfiniteTransition(label = "pi-spinner").animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 860, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "pi-spinner-angle",
-        )
-    } else {
-        null
-    }
+    val angleState = rememberThrottledPulseState(
+        active = animEnabled,
+        initialValue = 0f,
+        targetValue = 360f,
+        durationMillis = 860,
+        easing = LinearEasing,
+        reverse = false,
+    )
     val trackColor = color.copy(alpha = 0.16f)
-    Canvas(modifier = modifier.size(size)) {
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .semantics {
+                role = Role.ProgressBar
+                progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+            },
+    ) {
         val strokePx = strokeWidth.toPx()
         val inset = strokePx / 2f
         val arcSize = Size(

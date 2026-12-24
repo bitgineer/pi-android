@@ -1,0 +1,132 @@
+# Build a side-by-side DEBUG APK (targetSdk 36) for the spinner-30fps fix.
+# Drafted by agent 5 against pi-android @ v0.6.0 (22f3e39e) — real config verified
+# in the clone: AGP 9.5.3, Gradle 9.6.0, Kotlin 2.4.21, compileSdk release(37)
+# minor 1, minSdk 26, Java 17 source level, NO product flavors.
+# Structure mirrors the upstream-proven .github/workflows/release.yml
+# (tawcroot native lib + runtime payload fetch are REQUIRED: neither
+# app/src/main/jniLibs/arm64-v8a/ nor app/src/main/assets/runtime/ exists in git).
+#
+# ASSUMPTION / ORCHESTRATOR CHECK: upstream applicationId = "app.pi" with no
+# suffix/flavor. For a side-by-side install the patch commit MUST set
+# applicationIdSuffix = ".dev" (or applicationId = "app.pi.dev") on the debug
+# build type. This workflow does not change it. Do not install the artifact
+# over stock app.pi if the suffix is absent (debug signature differs from the
+# sideload release key, so `pm install -r` would fail signature check anyway).
+# To be committed as .github/workflows/build-dev-apk.yml in the fork/branch repo.
+name: Build dev APK (debug, targetSdk 36)
+
+on:
+  push:
+    branches:
+      - 'fix/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-dev-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tawcroot:
+    name: Build libtawcroot.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+        continue-on-error: true
+      - name: Ensure an NDK is available
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "::error::no Android SDK at $SDK"
+            exit 1
+          fi
+          if ! ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            sdkm="$(command -v sdkmanager || find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)"
+            [ -n "$sdkm" ] || { echo "::error::no sdkmanager under $SDK"; exit 1; }
+            yes 2>/dev/null | "$sdkm" --licenses >/dev/null 2>&1 || true
+            yes 2>/dev/null | "$sdkm" --install "ndk;27.2.12479018" >/dev/null 2>&1 || true
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          ls -d "$SDK"/ndk/* || { echo "::error::still no NDK under $SDK/ndk"; exit 1; }
+      - name: Build libtawcroot.so from the pinned tag
+        run: bash tools/build-tawcroot.sh "$RUNNER_TEMP/tawcroot-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libtawcroot
+          path: ${{ runner.temp }}/tawcroot-out/libtawcroot.so
+          retention-days: 1
+
+  apk-debug:
+    name: Debug APK (targetSdk 36)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: tawcroot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libtawcroot
+          path: app/src/main/jniLibs/arm64-v8a
+      # Upstream release.yml uses temurin 21 (AGP 9.5.3/Gradle 9.6.0); app
+      # compileOptions are Java 17. Use 21 to match the proven upstream CI.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: android-actions/setup-android@v3
+        continue-on-error: true
+      - name: Ensure Android SDK (platform 37.1) + accept licenses
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "::error::no Android SDK found at $SDK on this runner"
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "PATH=$SDK/cmdline-tools/latest/bin:$SDK/platform-tools:$PATH"
+          } >> "$GITHUB_ENV"
+          yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          # compileSdk = release(37) { minorApiLevel = 1 } in app/build.gradle.kts.
+          # Non-fatal: upstream release.yml relies on AGP SDK auto-download.
+          yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.1" 2>/dev/null \
+            || echo "::warning::sdkmanager platforms;android-37.1 failed; relying on AGP auto-download (as upstream release.yml does)"
+          ls -d "$SDK"/platforms/* 2>/dev/null || echo "::warning::no platforms dir yet; AGP auto-download expected at build time"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Cache upstream runtime artifacts
+        uses: actions/cache@v4
+        with:
+          path: build/downloads
+          key: pi-runtime-downloads-${{ hashFiles('runtime.lock.json') }}
+          restore-keys: pi-runtime-downloads-
+      - name: Assemble runtime (proot, Ubuntu, Node, rg/fd, pi)
+        run: |
+          sudo apt-get install -y -qq dpkg-dev xz-utils
+          node tools/fetch-runtime.mjs
+      - name: Assemble arm64 debug APK (targetSdk 36)
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleDebug -Ppi.targetSdk=36 --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.parallel=true \
+            -Dorg.gradle.workers.max=4 \
+            -Pkotlin.daemon.jvmargs=-Xmx2g \
+            -Pkotlin.incremental=true \
+            --console=plain 2>&1 | tee /tmp/assemble-debug.log
+      - name: List produced APK
+        run: ls -lh app/build/outputs/apk/debug/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-dev-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
