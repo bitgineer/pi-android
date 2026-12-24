@@ -71,4 +71,15 @@ class StudioNativeRendererTest {
         assertEquals(0L, spec.layers[0].animAlpha[0].timeMs)
         assertEquals(500L, spec.layers[0].animAlpha[1].timeMs)
     }
+
+    @Test
+    fun buildBenchmarkScene_producesExpected300Frame1080pScene() {
+        val bench = StudioNativeRenderer.buildBenchmarkScene()
+        assertEquals(1920, bench.width)
+        assertEquals(1080, bench.height)
+        assertEquals(30, bench.fps)
+        assertEquals(300, bench.totalFrames)
+        assertEquals(2, bench.layers.size)
+        assertTrue(bench.enableOperatingRate)
+    }
 }

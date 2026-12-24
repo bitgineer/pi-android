@@ -652,6 +652,12 @@ object PiStudioEngine {
     ): JSONObject {
         val appContext = context.applicationContext
         val capturedCwd = MediaPathResolver.currentRequestCwd()
+        val wantsNative = spec.has("nativeScene") ||
+            spec.optBoolean("nativeBench", false) ||
+            spec.optString("engine", "").trim().equals("native", ignoreCase = true)
+        if (wantsNative) {
+            return startNativeRender(appContext, spec, previewMode, capturedCwd)
+        }
         val compiled = compileAndPlan(appContext, spec, previewMode = previewMode)
         val ir = compiled.ir
         val plan = compiled.plan
@@ -806,6 +812,72 @@ object PiStudioEngine {
             .put("tier", plan.tier.id)
             .put("outputPath", MediaPathResolver.toGuestPath(appContext, outFile))
             .put("plan", plan.toJson())
+    }
+
+    private fun startNativeRender(
+        appContext: Context,
+        spec: JSONObject,
+        previewMode: Boolean,
+        capturedCwd: String?,
+    ): JSONObject {
+        if (!StudioNativeRenderer.isSupported()) {
+            throw DeviceActionException(
+                DeviceDenial(DeviceDenial.UNSUPPORTED, "Native HardwareRenderer 需要 Android 10 (API 29) 及以上。", stage = "render"),
+            )
+        }
+        val sceneSpec = if (spec.optBoolean("nativeBench", false)) {
+            StudioNativeRenderer.buildBenchmarkScene(
+                width = spec.optInt("width", if (previewMode) 1280 else 1920),
+                height = spec.optInt("height", if (previewMode) 720 else 1080),
+                fps = spec.optInt("fps", 30),
+                durationMs = spec.optLong("durationMs", 10_000L),
+                enableOperatingRate = spec.optBoolean("enableOperatingRate", true),
+            )
+        } else {
+            StudioNativeRenderer.parseSceneJson(spec.optJSONObject("nativeScene") ?: spec)
+        }
+        val rawOutPath = spec.optString("outputPath", "").ifBlank {
+            spec.optJSONObject("output")?.optString("path", "").orEmpty()
+        }.ifBlank { spec.optString("output", "") }.trim()
+        val outFile = MediaPathResolver.resolveOutputFile(
+            context = appContext,
+            raw = rawOutPath.ifBlank { null },
+            defaultName = "studio_native_${System.currentTimeMillis()}.mp4",
+        )
+        outFile.parentFile?.mkdirs()
+
+        val job = MediaJobManager.create("studio_native_render")
+        val waitSync = spec.optBoolean("sync", false)
+        val task = Runnable {
+            try {
+                MediaPathResolver.withRequestCwd(appContext, capturedCwd) {
+                    job.updateProgress(10, "native_hardware_renderer")
+                    val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        StudioNativeRenderer.renderToMp4(sceneSpec, outFile)
+                    } else {
+                        throw IllegalStateException("Android 10+ required")
+                    }
+                    val guestOut = MediaPathResolver.toGuestPath(appContext, outFile)
+                    val json = res.toJson()
+                        .put("path", guestOut)
+                        .put("outputPath", guestOut)
+                        .put("hostPath", outFile.absolutePath)
+                    job.complete(json)
+                }
+            } catch (t: Throwable) {
+                job.fail(t.message ?: t.javaClass.simpleName)
+            }
+        }
+        if (waitSync) {
+            task.run()
+            return job.toJson()
+        }
+        renderExecutor.submit(task)
+        return JSONObject()
+            .put("jobId", job.id)
+            .put("status", "running")
+            .put("tier", "tier1_5_native_hardware_renderer")
+            .put("outputPath", MediaPathResolver.toGuestPath(appContext, outFile))
     }
 
     private fun executeSinglePassRender(

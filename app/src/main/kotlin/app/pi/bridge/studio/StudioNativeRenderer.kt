@@ -294,6 +294,78 @@ object StudioNativeRenderer {
 
     private fun alignEven(v: Int): Int = if ((v and 1) != 0) v + 1 else v
 
+    /** Built-in 1080p/30fps 10s (300 frames) title + card motion benchmark for silicon ceiling verification. */
+    fun buildBenchmarkScene(
+        width: Int = 1920,
+        height: Int = 1080,
+        fps: Int = 30,
+        durationMs: Long = 10_000L,
+        enableOperatingRate: Boolean = true,
+    ): NativeSceneSpec {
+        val w = alignEven(width.coerceIn(128, 4096))
+        val h = alignEven(height.coerceIn(128, 4096))
+        val cardW = (w * 0.72f)
+        val cardH = (h * 0.34f)
+        val cardX = (w - cardW) * 0.5f
+        val cardY = (h - cardH) * 0.5f
+        return NativeSceneSpec(
+            width = w,
+            height = h,
+            fps = fps.coerceIn(1, 240),
+            durationMs = durationMs.coerceIn(100L, 120_000L),
+            bitrateBps = 4_000_000,
+            backgroundColor = Color.rgb(14, 17, 23),
+            enableOperatingRate = enableOperatingRate,
+            layers = listOf(
+                LayerSpec(
+                    id = "bg_card",
+                    kind = "rect",
+                    width = cardW,
+                    height = cardH,
+                    x = cardX,
+                    y = cardY,
+                    fillColor = Color.rgb(30, 41, 59),
+                    gradientEndColor = Color.rgb(51, 65, 85),
+                    cornerRadius = 32f,
+                    animScaleX = listOf(
+                        Keyframe(0L, 0.88f, Easing.EASE_OUT_CUBIC),
+                        Keyframe(1200L, 1.0f, Easing.LINEAR),
+                        Keyframe(durationMs, 1.04f, Easing.LINEAR),
+                    ),
+                    animScaleY = listOf(
+                        Keyframe(0L, 0.88f, Easing.EASE_OUT_CUBIC),
+                        Keyframe(1200L, 1.0f, Easing.LINEAR),
+                        Keyframe(durationMs, 1.04f, Easing.LINEAR),
+                    ),
+                    animAlpha = listOf(
+                        Keyframe(0L, 0f, Easing.EASE_OUT_CUBIC),
+                        Keyframe(500L, 1f, Easing.LINEAR),
+                    ),
+                ),
+                LayerSpec(
+                    id = "title_text",
+                    kind = "text",
+                    width = cardW * 0.9f,
+                    height = cardH * 0.7f,
+                    x = cardX + cardW * 0.05f,
+                    y = cardY + cardH * 0.15f,
+                    fillColor = Color.WHITE,
+                    text = "Pi Studio Native HardwareRenderer",
+                    textSizePx = max(36f, h * 0.06f),
+                    bold = true,
+                    animY = listOf(
+                        Keyframe(0L, cardY + cardH * 0.25f, Easing.EASE_OUT_QUART),
+                        Keyframe(900L, cardY + cardH * 0.15f, Easing.LINEAR),
+                    ),
+                    animAlpha = listOf(
+                        Keyframe(0L, 0f, Easing.EASE_OUT_CUBIC),
+                        Keyframe(700L, 1f, Easing.LINEAR),
+                    ),
+                ),
+            ),
+        )
+    }
+
     /**
      * Renders [spec] straight into [outFile] using zero-VSync [HardwareRenderer] + [RenderNode]
      * piped into [MediaCodec.createInputSurface] with asynchronous muxing.
