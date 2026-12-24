@@ -141,11 +141,11 @@ enum class BrowserDisplayMode(val id: String) {
 
 /**
  * Presentation mode of the built-in browser overlay.
- * Switching between [Floating], [MiniDock], and [FullScreen] preserves live WebView state with zero reload.
+ * Switching between [Floating] and [FullScreen] preserves live WebView state with zero reload;
+ * when [Hidden] with active sessions, the unified magnetic edge bubble is displayed.
  */
 enum class BrowserOverlayMode {
     Hidden,
-    MiniDock,
     Floating,
     FullScreen,
 }
@@ -267,7 +267,7 @@ internal fun shouldUseOffscreenFullViewportCapture(
 ): Boolean {
     if (!isHeaded || !hasVirtualDisplay) return false
     if (userTakeover || hasPendingUserRequest) return false
-    if (overlayMode == BrowserOverlayMode.Floating || overlayMode == BrowserOverlayMode.MiniDock) return true
+    if (overlayMode == BrowserOverlayMode.Floating) return true
     return currentViewWidth != targetWidth || currentViewHeight != targetHeight
 }
 

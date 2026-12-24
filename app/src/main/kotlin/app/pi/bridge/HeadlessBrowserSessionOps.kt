@@ -1212,6 +1212,10 @@ internal fun HeadlessBrowserEngine.createSession(
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.DOWNLOAD_FAVICONS_ENABLED)) {
                         runCatching { WebSettingsCompat.setDownloadFaviconsEnabled(this, true) }
                     }
+                    @Suppress("DEPRECATION")
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                        runCatching { WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet()) }
+                    }
                     val stockUa = userAgentString
                     val resolvedUa = resolveUserAgent(userAgent, stockUa)
                     if (resolvedUa != null) userAgentString = resolvedUa

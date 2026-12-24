@@ -39,8 +39,8 @@ import java.util.concurrent.atomic.AtomicLong
  *    `Profile.addCustomHeader`, `Profile.preconnect`, BFCache, Favicons, and binary `ArrayBuffer`
  *    WebMessage streaming for `blob:`/`fetch()` downloads.
  *  - Single `WebView` with [android.content.MutableContextWrapper] reparents seamlessly between
- *    offscreen `Presentation`/`VirtualDisplay` and the foreground Compose overlay (`MiniDock` /
- *    `Floating` / `FullScreen`) with zero reload and full IME/dialog/fullscreen-video/touch support.
+ *    offscreen `Presentation`/`VirtualDisplay` and the foreground Compose overlay (`Floating` /
+ *    `FullScreen`) with zero reload and full IME/dialog/fullscreen-video/touch support.
  *  - Resource-lean background protection: max 6 tabs, 1 shared ImageReader thread, on-demand frame
  *    copies, automatic 10s idle freeze (`webView.onPause()` + `Presentation.hide()`), immediate
  *    freeze on `agent_end`, active 3-minute idle reaper, and clean teardown on chat session switch.
@@ -415,7 +415,7 @@ object HeadlessBrowserEngine {
         chatForeground = inChat
         if (!changed) return
         if (!inChat) {
-            if (overlayMode == BrowserOverlayMode.Floating || overlayMode == BrowserOverlayMode.MiniDock) {
+            if (overlayMode == BrowserOverlayMode.Floating) {
                 restoreModeOnChatReturn = overlayMode
                 overlayMode = BrowserOverlayMode.Hidden
                 publishUiState()
@@ -544,7 +544,7 @@ object HeadlessBrowserEngine {
 
     fun startNewBlankTab() {
         blankTabActive = true
-        if (overlayMode == BrowserOverlayMode.Hidden || overlayMode == BrowserOverlayMode.MiniDock) {
+        if (overlayMode == BrowserOverlayMode.Hidden) {
             overlayMode = BrowserOverlayMode.Floating
         }
         publishUiState()
@@ -614,7 +614,7 @@ object HeadlessBrowserEngine {
             lastActiveSessionId = created.id
             activeOverlaySessionId = created.id
             blankTabActive = false
-            if (overlayMode == BrowserOverlayMode.Hidden || overlayMode == BrowserOverlayMode.MiniDock) {
+            if (overlayMode == BrowserOverlayMode.Hidden) {
                 overlayMode = BrowserOverlayMode.Floating
             }
             scheduleIdleReaper()

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -70,7 +71,6 @@ import app.pi.bridge.BrowserUserRequest
 import app.pi.bridge.HeadlessBrowserEngine
 import app.pi.bridge.extractBrowserDisplayHost
 import app.pi.i18n.tr
-import app.pi.ui.components.PiDepth
 import app.pi.ui.components.PiHairline
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
@@ -85,7 +85,7 @@ import kotlin.math.roundToInt
 /**
  * Draggable, resizable Floating Browser Window (PiP).
  * Keeps surrounding Chat fully touch-through, supports live AI visual cursor/timeline,
- * Touch-to-Takeover, one-tap Edge-Dock (`MiniDock`), and zero-reload expansion to Full-Screen.
+ * Touch-to-Takeover, one-tap collapse to the edge bubble, and zero-reload expansion to Full-Screen.
  */
 @Composable
 internal fun FloatingBrowserWindow(
@@ -121,7 +121,6 @@ internal fun FloatingBrowserWindow(
     onOpenDevTools: () -> Unit,
     onOpenSearchEngine: () -> Unit,
     onAskPi: ((url: String, title: String) -> Unit)?,
-    onDockMini: () -> Unit,
     onExpandFullScreen: () -> Unit,
     onMinimize: () -> Unit,
     webViewSlot: @Composable () -> Unit,
@@ -305,18 +304,13 @@ internal fun FloatingBrowserWindow(
                         onClick = { onTimelineExpandedChange(!timelineExpanded) },
                     )
                     FloatingHeaderIconButton(
-                        icon = PiIcons.Compress,
-                        contentDescription = tr("贴边收起为悬浮球", "Dock to edge bubble"),
-                        onClick = onDockMini,
-                    )
-                    FloatingHeaderIconButton(
                         icon = PiIcons.Fullscreen,
                         contentDescription = tr("全屏展开", "Expand full screen"),
                         onClick = onExpandFullScreen,
                     )
                     FloatingHeaderIconButton(
                         icon = PiIcons.Remove,
-                        contentDescription = tr("最小化", "Minimize"),
+                        contentDescription = tr("收起为悬浮球", "Collapse to edge bubble"),
                         onClick = onMinimize,
                     )
                 }
@@ -566,7 +560,6 @@ internal fun FloatingBrowserWindow(
                                 onMenuExpandedChange(false)
                                 onOpenSearchEngine()
                             },
-                            onDockMini = null,
                             onOpenExternal = {
                                 onMenuExpandedChange(false)
                                 activeTab?.url?.let { openInExternalBrowser(context, it) }
@@ -625,14 +618,20 @@ internal fun FloatingBrowserWindow(
 }
 
 /**
- * Edge-docked magnetic monitor bubble (`BrowserOverlayMode.MiniDock`).
+ * Unified edge-docked magnetic monitor bubble shown whenever browser tabs are active and minimized
+ * (or when AI requests human login/CAPTCHA assistance).
  * Snaps cleanly to the nearest left or right screen edge on release, displays real tab favicon +
- * pulsing AI activity ring + tab badge, and pops straight back into Floating mode on tap.
+ * pulsing AI activity ring + tab badge + 1-tap close badge, and pops straight back into Floating mode on tap.
  */
 @Composable
 internal fun BrowserMiniDockBubble(
     uiState: BrowserUiState,
+    dockRight: Boolean,
+    onDockRightChange: (Boolean) -> Unit,
+    yFraction: Float,
+    onYFractionChange: (Float) -> Unit,
     onExpand: () -> Unit,
+    onCloseAll: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -664,44 +663,51 @@ internal fun BrowserMiniDockBubble(
         val navBottom = with(density) { WindowInsets.navigationBars.getBottom(density).toDp().value }
 
         val bubbleSize = 52f
-        val edgeMargin = 10f
-        val minY = statusTop + 68f
-        val maxY = (screenH - navBottom - bubbleSize - 96f).coerceAtLeast(minY)
-        val rightX = (screenW - bubbleSize - edgeMargin).coerceAtLeast(edgeMargin)
+        val containerPad = 5f
+        val totalSize = bubbleSize + containerPad * 2f
+        val edgeMargin = 8f
+        val minY = statusTop + 64f
+        val maxY = (screenH - navBottom - totalSize - 92f).coerceAtLeast(minY)
+        val rightX = (screenW - totalSize - edgeMargin).coerceAtLeast(edgeMargin)
 
-        var dockRight by remember { mutableStateOf(true) }
         var dragging by remember { mutableStateOf(false) }
-        var dragX by remember { mutableFloatStateOf(rightX) }
-        var dragY by remember { mutableFloatStateOf((screenH * 0.36f).coerceIn(minY, maxY)) }
+        var dragX by remember { mutableFloatStateOf(if (dockRight) rightX else edgeMargin) }
+        var dragY by remember { mutableFloatStateOf((screenH * yFraction).coerceIn(minY, maxY)) }
 
         val targetX = if (dragging) dragX else if (dockRight) rightX else edgeMargin
         val animX by animateFloatAsState(
             targetValue = targetX.coerceIn(edgeMargin, rightX),
-            animationSpec = PiMotion.standard(),
+            animationSpec = if (dragging) snap() else PiMotion.standard(),
             label = "minidock-x",
         )
-        val clampedY = dragY.coerceIn(minY, maxY)
+        val clampedY = (if (dragging) dragY else (screenH * yFraction)).coerceIn(minY, maxY)
+        val currentDockRight by rememberUpdatedState(dockRight)
+        val currentYFraction by rememberUpdatedState(yFraction)
+        val currentOnDockRightChange by rememberUpdatedState(onDockRightChange)
+        val currentOnYFractionChange by rememberUpdatedState(onYFractionChange)
         val currentRightX by rememberUpdatedState(rightX)
         val currentScreenW by rememberUpdatedState(screenW)
+        val currentScreenH by rememberUpdatedState(screenH)
         val currentMinY by rememberUpdatedState(minY)
         val currentMaxY by rememberUpdatedState(maxY)
 
         val ringColor = when {
             needsAssist -> palette.warning
             isBusy -> palette.accent
+            active?.frozen == true -> palette.dim
             else -> palette.success
         }
 
-        Column(
+        Box(
             modifier = Modifier
                 .offset {
                     IntOffset(
                         x = with(density) { animX.dp.roundToPx() },
                         y = with(density) { clampedY.dp.roundToPx() },
                     )
-                },
-            horizontalAlignment = if (dockRight) Alignment.End else Alignment.Start,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                }
+                .size(totalSize.dp),
+            contentAlignment = Alignment.Center,
         ) {
             Box(
                 modifier = Modifier
@@ -710,11 +716,15 @@ internal fun BrowserMiniDockBubble(
                         detectDragGestures(
                             onDragStart = {
                                 dragging = true
-                                dragX = if (dockRight) currentRightX else edgeMargin
+                                dragX = if (currentDockRight) currentRightX else edgeMargin
+                                dragY = (currentScreenH * currentYFraction).coerceIn(currentMinY, currentMaxY)
                             },
                             onDragEnd = {
                                 dragging = false
-                                dockRight = (dragX + bubbleSize / 2f) >= (currentScreenW / 2f)
+                                currentOnDockRightChange((dragX + totalSize / 2f) >= (currentScreenW / 2f))
+                                if (currentScreenH > 0f) {
+                                    currentOnYFractionChange((dragY / currentScreenH).coerceIn(0.08f, 0.88f))
+                                }
                             },
                             onDragCancel = {
                                 dragging = false
@@ -738,7 +748,7 @@ internal fun BrowserMiniDockBubble(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (faviconBitmap != null) {
+                if (faviconBitmap != null && !needsAssist) {
                     Image(
                         bitmap = faviconBitmap,
                         contentDescription = tr("展开内置浏览器", "Expand built-in browser"),
@@ -755,10 +765,10 @@ internal fun BrowserMiniDockBubble(
                     )
                 }
 
-                // Live status dot at top-right of bubble
+                // Live status dot on opposite corner of close badge
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
+                        .align(if (dockRight) Alignment.TopEnd else Alignment.TopStart)
                         .padding(6.dp)
                         .size(9.dp)
                         .alpha(pulseAlpha)
@@ -766,45 +776,84 @@ internal fun BrowserMiniDockBubble(
                         .background(ringColor)
                         .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape),
                 )
+            }
 
-                // Tab count mini pill at bottom-end
-                if (uiState.sessions.size > 1) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(3.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .padding(horizontal = 4.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = uiState.sessions.size.toString(),
-                            style = PiType.label.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                            color = palette.text,
-                        )
-                    }
+            // Tab count mini pill at outer bottom-end corner so CircleShape never clips it
+            if (uiState.sessions.size > 1) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                        .border(0.8.dp, palette.border.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = uiState.sessions.size.toString(),
+                        style = PiType.label.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                        color = palette.text,
+                    )
                 }
             }
 
-            // Compact live action ticker below bubble while AI is actively working
-            val ticker = uiState.agentActionLabel ?: if (needsAssist) tr("需要协助", "Needs you") else null
-            if (!ticker.isNullOrBlank()) {
+            // 1-tap Close-All mini badge on outer top corner (hidden when AI needs human input)
+            if (!needsAssist) {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = 128.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f))
-                        .border(0.5.dp, ringColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                        .align(if (dockRight) Alignment.TopStart else Alignment.TopEnd)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                        .border(0.8.dp, palette.border.copy(alpha = 0.55f), CircleShape)
+                        .piClickable(
+                            pressedScale = PiMotion.pressScaleStrong,
+                            haptic = PiHaptic.Tick,
+                            onClick = onCloseAll,
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = ticker,
-                        style = PiType.label.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
-                        color = palette.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Icon(
+                        imageVector = PiIcons.Close,
+                        contentDescription = tr("关闭所有标签", "Close all tabs"),
+                        modifier = Modifier.size(11.dp),
+                        tint = palette.muted,
                     )
                 }
+            }
+        }
+
+        // Compact live action ticker aligned cleanly to the docked screen edge so it never clips off-screen
+        val ticker = uiState.agentActionLabel ?: if (needsAssist) tr("需要协助 · 点此打开", "Needs you · Tap") else null
+        if (!ticker.isNullOrBlank() && !dragging) {
+            Box(
+                modifier = Modifier
+                    .align(if (dockRight) Alignment.TopEnd else Alignment.TopStart)
+                    .padding(horizontal = edgeMargin.dp)
+                    .offset {
+                        IntOffset(
+                            x = 0,
+                            y = with(density) { (clampedY + totalSize + 4f).dp.roundToPx() },
+                        )
+                    }
+                    .widthIn(max = 148.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f))
+                    .border(0.5.dp, ringColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                    .piClickable(
+                        pressedScale = PiMotion.pressScaleSubtle,
+                        haptic = PiHaptic.Tick,
+                        onClick = onExpand,
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = ticker,
+                    style = PiType.label.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

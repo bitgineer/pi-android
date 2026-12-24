@@ -131,7 +131,6 @@ internal fun FullScreenBrowserOverlay(
     onCopiedNotice: () -> Unit,
     onSubmitUrl: (String) -> Unit,
     onShrinkToFloating: () -> Unit,
-    onDockMini: () -> Unit,
     onMinimize: () -> Unit,
     webViewSlot: @Composable () -> Unit,
 ) {
@@ -357,10 +356,6 @@ internal fun FullScreenBrowserOverlay(
                         onPickSearchEngine = {
                             onMenuExpandedChange(false)
                             onOpenSearchEngine()
-                        },
-                        onDockMini = {
-                            onMenuExpandedChange(false)
-                            onDockMini()
                         },
                         onOpenExternal = {
                             onMenuExpandedChange(false)
@@ -764,7 +759,6 @@ internal fun BrowserOverflowMenu(
     onCopyUrl: () -> Unit,
     onShareUrl: () -> Unit,
     onPickSearchEngine: () -> Unit,
-    onDockMini: (() -> Unit)?,
     onOpenExternal: () -> Unit,
     onCloseTab: () -> Unit,
     onClearBrowsingData: () -> Unit,
@@ -878,13 +872,6 @@ internal fun BrowserOverflowMenu(
             leadingIcon = { Icon(PiIcons.Language, contentDescription = null, modifier = Modifier.size(18.dp)) },
             onClick = onPickSearchEngine,
         )
-        if (onDockMini != null) {
-            DropdownMenuItem(
-                text = { Text(tr("贴边收起为悬浮球", "Dock to edge bubble"), style = PiType.body) },
-                leadingIcon = { Icon(PiIcons.Compress, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                onClick = onDockMini,
-            )
-        }
         if (activeTab != null) {
             DropdownMenuItem(
                 text = { Text(tr("关闭当前标签", "Close current tab"), style = PiType.body) },

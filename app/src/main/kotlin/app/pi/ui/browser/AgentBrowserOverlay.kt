@@ -6,31 +6,18 @@ import android.content.ContextWrapper
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -45,18 +32,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.pi.bridge.BrowserDisplayMode
@@ -65,18 +47,12 @@ import app.pi.bridge.BrowserSearchEngine
 import app.pi.bridge.BrowserUiState
 import app.pi.bridge.DeviceCapabilityStore
 import app.pi.bridge.HeadlessBrowserEngine
-import app.pi.bridge.extractBrowserDisplayHost
 import app.pi.i18n.tr
-import app.pi.ui.components.PiDepth
 import app.pi.ui.components.PiHaptic
 import app.pi.ui.components.PiIcons
-import app.pi.ui.components.PiType
-import app.pi.ui.components.piCeramicSurface
 import app.pi.ui.components.piClickable
-import app.pi.ui.components.piFloatingCapsuleShadow
 import app.pi.ui.theme.PiMotion
 import app.pi.ui.theme.PiPredictiveBackHandler
-import app.pi.ui.theme.PiTheme
 import app.pi.ui.theme.piPredictiveBackTransform
 import app.pi.ui.theme.rememberPiPredictiveBackState
 import kotlinx.coroutines.delay
@@ -84,10 +60,10 @@ import kotlinx.coroutines.delay
 /**
  * Decoupled root-level host for Pi's built-in dual-mode Agent Browser:
  *  - Syncs persisted display mode, Touch-to-Takeover, and default search engine on start.
- *  - Shows a minimal floating ceramic pill on Chat when background tabs are alive (or anywhere
- *    when AI requests user login/CAPTCHA assistance).
- *  - Switches cleanly across `MiniDock` (edge-docked monitor bubble), `Floating` (draggable/resizable
- *    PiP), and `FullScreen` via a single `movableContentOf` WebView slot with zero page reload.
+ *  - Shows a single magnetic edge-docked bubble when background/minimized tabs are alive on Chat
+ *    (or anywhere when AI requests user login/CAPTCHA assistance).
+ *  - Switches cleanly between `Floating` (draggable/resizable PiP) and `FullScreen` via a single
+ *    `movableContentOf` WebView slot with zero page reload.
  *  - Hosts native zero-DOM AI cursor/highlight overlay, live timeline, Find-in-Page, Downloads
  *    Manager, DevTools Lite, Search Engine picker, and HTML5 full-screen video overlay.
  */
@@ -116,43 +92,32 @@ fun AgentBrowserHost(
         HeadlessBrowserEngine.setChatForeground(isChatForeground)
     }
 
-    val showFloatingPill = uiState.overlayMode == BrowserOverlayMode.Hidden && (
+    var bubbleDockRight by remember { mutableStateOf(true) }
+    var bubbleYFraction by remember { mutableFloatStateOf(0.36f) }
+
+    val showEdgeBubble = uiState.overlayMode == BrowserOverlayMode.Hidden && (
         uiState.pendingUserRequest != null || (isChatForeground && uiState.hasActiveSessions)
         )
-    val showMiniDock = uiState.overlayMode == BrowserOverlayMode.MiniDock
     val showWindow = uiState.overlayMode == BrowserOverlayMode.Floating ||
         uiState.overlayMode == BrowserOverlayMode.FullScreen
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Minimized ceramic pill on Chat when background sessions are alive or assist is pending
+        // Unified magnetic edge-docked bubble for minimized/background sessions & pending assist
         AnimatedVisibility(
-            visible = showFloatingPill,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 56.dp, start = 16.dp, end = 16.dp),
-            enter = slideInVertically(PiMotion.gentle()) { -it / 2 } + fadeIn(PiMotion.tweenQuick()),
-            exit = slideOutVertically(PiMotion.quick()) { -it / 2 } + fadeOut(PiMotion.tweenFast()),
-            label = "browser-floating-pill",
-        ) {
-            BrowserFloatingPill(
-                uiState = uiState,
-                onExpand = { HeadlessBrowserEngine.openOverlay() },
-                onCloseAll = { HeadlessBrowserEngine.closeAllSessions() },
-            )
-        }
-
-        // Edge-docked magnetic monitor bubble
-        AnimatedVisibility(
-            visible = showMiniDock,
+            visible = showEdgeBubble,
             modifier = Modifier.fillMaxSize(),
-            enter = fadeIn(PiMotion.tweenQuick()) + scaleIn(initialScale = 0.85f, animationSpec = PiMotion.gentle()),
-            exit = fadeOut(PiMotion.tweenFast()) + scaleOut(targetScale = 0.85f, animationSpec = PiMotion.quick()),
-            label = "browser-mini-dock",
+            enter = fadeIn(PiMotion.tweenQuick()),
+            exit = fadeOut(PiMotion.tweenFast()),
+            label = "browser-edge-bubble",
         ) {
             BrowserMiniDockBubble(
                 uiState = uiState,
-                onExpand = { HeadlessBrowserEngine.setOverlayMode(BrowserOverlayMode.Floating) },
+                dockRight = bubbleDockRight,
+                onDockRightChange = { bubbleDockRight = it },
+                yFraction = bubbleYFraction,
+                onYFractionChange = { bubbleYFraction = it },
+                onExpand = { HeadlessBrowserEngine.openOverlay() },
+                onCloseAll = { HeadlessBrowserEngine.closeAllSessions() },
             )
         }
 
@@ -179,123 +144,6 @@ fun AgentBrowserHost(
         // HTML5 full-screen <video> custom view host
         if (uiState.hasFullScreenVideo) {
             FullScreenVideoOverlay()
-        }
-    }
-}
-
-@Composable
-private fun BrowserFloatingPill(
-    uiState: BrowserUiState,
-    onExpand: () -> Unit,
-    onCloseAll: () -> Unit,
-) {
-    val palette = PiTheme.palette
-    val isDark = PiTheme.isDark
-    val active = uiState.activeTab
-    val needsAssist = uiState.pendingUserRequest != null
-    val host = remember(active?.url, active?.title) {
-        extractBrowserDisplayHost(active?.url).ifEmpty {
-            active?.title?.take(22).orEmpty()
-        }
-    }
-    val faviconBitmap = remember(active?.id, active?.faviconVersion) {
-        active?.id?.let { HeadlessBrowserEngine.faviconFor(it)?.asImageBitmap() }
-    }
-    val isBusy = needsAssist || uiState.agentActionLabel != null || active?.loading == true
-    val pulseTransition = rememberInfiniteTransition(label = "browser-pill-pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = if (isBusy) 0.38f else 1f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 760),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "browser-pill-dot",
-    )
-    val dotColor = when {
-        needsAssist -> palette.warning
-        isBusy -> palette.accent
-        active?.frozen == true -> palette.dim
-        else -> palette.success
-    }
-    val label = when {
-        needsAssist -> tr("需要你在浏览器协助 · 点此打开", "Browser needs your input · Tap to open")
-        uiState.agentActionLabel != null -> uiState.agentActionLabel
-        host.isNotEmpty() -> host
-        else -> tr("内置浏览器", "Built-in Browser")
-    }
-    val shape = RoundedCornerShape(999.dp)
-
-    Box(
-        modifier = Modifier
-            .piFloatingCapsuleShadow(shape = shape, isDark = isDark, intensity = 0.72f)
-            .piCeramicSurface(
-                shape = shape,
-                borderColor = if (needsAssist) palette.warning.copy(alpha = 0.7f) else null,
-            )
-            .piClickable(
-                pressedScale = PiMotion.pressScaleSubtle,
-                haptic = PiHaptic.Tick,
-                onClick = onExpand,
-            )
-            .padding(start = 11.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            if (faviconBitmap != null && !needsAssist) {
-                Image(
-                    bitmap = faviconBitmap,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(14.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .alpha(pulseAlpha)
-                        .clip(CircleShape)
-                        .background(dotColor),
-                )
-            }
-            Text(
-                text = label,
-                style = PiType.label.copy(fontWeight = FontWeight.Medium),
-                color = palette.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 212.dp),
-            )
-            if (uiState.sessions.size > 1) {
-                Text(
-                    text = "${uiState.sessions.size}",
-                    style = PiType.label.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                    color = palette.accent,
-                )
-            }
-            if (!needsAssist) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .piClickable(
-                            pressedScale = PiMotion.pressScaleStrong,
-                            haptic = PiHaptic.Tick,
-                            onClick = onCloseAll,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = PiIcons.Close,
-                        contentDescription = tr("关闭所有标签", "Close all tabs"),
-                        modifier = Modifier.size(12.dp),
-                        tint = palette.muted,
-                    )
-                }
-            }
         }
     }
 }
@@ -335,7 +183,7 @@ private fun ActiveBrowserOverlay(
     var findActiveOrdinal by remember { mutableIntStateOf(0) }
     var findTotalMatches by remember { mutableIntStateOf(0) }
 
-    // Persist floating window geometry across Floating <-> MiniDock <-> FullScreen toggles
+    // Persist floating window geometry across Floating <-> FullScreen toggles
     var floatingInitialized by remember { mutableStateOf(false) }
     var floatingWidthDp by remember { mutableFloatStateOf(332f) }
     var floatingHeightDp by remember { mutableFloatStateOf(430f) }
@@ -404,13 +252,6 @@ private fun ActiveBrowserOverlay(
         HeadlessBrowserEngine.hideOverlay()
     }
 
-    val dockToMini = {
-        if (findOpen) closeFind()
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        HeadlessBrowserEngine.setOverlayMode(BrowserOverlayMode.MiniDock)
-    }
-
     val submitUrl = { raw: String ->
         val trimmed = raw.trim()
         if (trimmed.isNotEmpty()) {
@@ -422,7 +263,7 @@ private fun ActiveBrowserOverlay(
 
     val wrappedAskPi: ((String, String) -> Unit)? = if (onAskPi != null) {
         { url, title ->
-            dockToMini()
+            minimizeOverlay()
             onAskPi(url, title)
         }
     } else {
@@ -535,7 +376,6 @@ private fun ActiveBrowserOverlay(
                     keyboardController?.hide()
                     HeadlessBrowserEngine.setOverlayMode(BrowserOverlayMode.Floating)
                 },
-                onDockMini = dockToMini,
                 onMinimize = minimizeOverlay,
                 webViewSlot = webViewSlot,
             )
@@ -596,7 +436,6 @@ private fun ActiveBrowserOverlay(
             onOpenDevTools = { devToolsSheetOpen = true },
             onOpenSearchEngine = { searchEngineSheetOpen = true },
             onAskPi = wrappedAskPi,
-            onDockMini = dockToMini,
             onExpandFullScreen = {
                 focusManager.clearFocus(force = true)
                 keyboardController?.hide()
@@ -606,7 +445,7 @@ private fun ActiveBrowserOverlay(
             webViewSlot = webViewSlot,
         )
 
-        BrowserOverlayMode.MiniDock, BrowserOverlayMode.Hidden -> Unit
+        BrowserOverlayMode.Hidden -> Unit
     }
 
     // Bottom sheets hosted via PiSheet

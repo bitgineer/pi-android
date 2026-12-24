@@ -449,23 +449,6 @@ class BrowserUiModelsTest {
         assertEquals("136", extractChromeMajorVersion(null))
         assertEquals("136.0.0.0", extractChromeFullVersion("Mozilla/5.0"))
     }
-
-    @Test
-    fun shouldUseOffscreenFullViewportCapture_includesMiniDockMode() {
-        assertTrue(
-            shouldUseOffscreenFullViewportCapture(
-                isHeaded = true,
-                hasVirtualDisplay = true,
-                userTakeover = false,
-                hasPendingUserRequest = false,
-                overlayMode = BrowserOverlayMode.MiniDock,
-                currentViewWidth = 420,
-                currentViewHeight = 520,
-                targetWidth = 1280,
-                targetHeight = 800,
-            ),
-        )
-    }
 }
 
 
