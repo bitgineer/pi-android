@@ -687,7 +687,7 @@ object StudioMedia3Effects {
                     "channel_map" -> if (spec.channels.isNotEmpty()) {
                         add(ChannelMappingAudioProcessor().apply { setChannelMap(ImmutableIntArray.copyOf(spec.channels)) })
                     }
-                    "gain_curve" -> add(buildGainCurveProcessor(spec))
+                    "gain_curve" -> addAll(buildGainCurveProcessors(spec))
                 }
             }
         }
@@ -706,19 +706,33 @@ object StudioMedia3Effects {
         return mixer
     }
 
-    private fun buildGainCurveProcessor(spec: AudioEffectSpec): GainProcessor {
-        val builder = DefaultGainProvider.Builder(spec.gain.coerceIn(0f, 1f))
-        for (fade in spec.fades) {
-            val durUs = fade.durationMs * 1000L
-            if (durUs <= 1L) continue
+    /**
+     * Media3's official DefaultGainProvider.FADE_* constants ramp across [0, 1].
+     * When baseGain is in (0, 1) with fades, chain a unity-gain fade processor followed by a
+     * constant baseGain processor so fade endpoints match baseGain with zero volume jump and
+     * zero custom FadeProvider math.
+     */
+    private fun buildGainCurveProcessors(spec: AudioEffectSpec): List<GainProcessor> {
+        val baseGain = spec.gain.coerceIn(0f, 1f)
+        val validFades = spec.fades.filter { it.durationMs * 1000L > 1L }
+        if (validFades.isEmpty() || baseGain == 0f) {
+            return listOf(GainProcessor(DefaultGainProvider.Builder(baseGain).build()))
+        }
+        val fadeBuilder = DefaultGainProvider.Builder(1f)
+        for (fade in validFades) {
             val provider = when (fade.mode) {
                 "in_linear" -> DefaultGainProvider.FADE_IN_LINEAR
                 "out_linear" -> DefaultGainProvider.FADE_OUT_LINEAR
                 "out_equal_power" -> DefaultGainProvider.FADE_OUT_EQUAL_POWER
                 else -> DefaultGainProvider.FADE_IN_EQUAL_POWER
             }
-            builder.addFadeAt(fade.startMs * 1000L, durUs, provider)
+            fadeBuilder.addFadeAt(fade.startMs.coerceAtLeast(0L) * 1000L, fade.durationMs * 1000L, provider)
         }
-        return GainProcessor(builder.build())
+        val fadeProcessor = GainProcessor(fadeBuilder.build())
+        return if (baseGain < 1f) {
+            listOf(fadeProcessor, GainProcessor(DefaultGainProvider.Builder(baseGain).build()))
+        } else {
+            listOf(fadeProcessor)
+        }
     }
 }

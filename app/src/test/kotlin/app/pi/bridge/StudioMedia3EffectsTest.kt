@@ -145,7 +145,7 @@ class StudioMedia3EffectsTest {
         assertTrue("Expected zero lint issues, got: $issues", issues.isEmpty())
 
         val processors = StudioMedia3Effects.buildAudioProcessors(specs)
-        assertEquals(7, processors.size)
+        assertEquals(8, processors.size)
         assertTrue(processors[0] is SilenceSkippingAudioProcessor)
         assertTrue(processors[1] is SonicAudioProcessor)
         assertTrue(processors[2] is ChannelMixingAudioProcessor)
@@ -153,6 +153,36 @@ class StudioMedia3EffectsTest {
         assertTrue(processors[4] is ChannelMixingAudioProcessor)
         assertTrue(processors[5] is ChannelMappingAudioProcessor)
         assertTrue(processors[6] is GainProcessor)
+        assertTrue(processors[7] is GainProcessor)
+    }
+
+    @Test
+    fun `gain_curve chains two official GainProcessors only when baseGain is between 0 and 1 with fades`() {
+        val fade = listOf(StudioMedia3Effects.FadeSpanSpec(startMs = 0L, durationMs = 1000L, mode = "in_linear"))
+        val unityWithFade = StudioMedia3Effects.buildAudioProcessors(
+            listOf(StudioMedia3Effects.AudioEffectSpec(type = "gain_curve", gain = 1.0f, fades = fade)),
+        )
+        assertEquals(1, unityWithFade.size)
+        assertTrue(unityWithFade[0] is GainProcessor)
+
+        val attenuatedNoFade = StudioMedia3Effects.buildAudioProcessors(
+            listOf(StudioMedia3Effects.AudioEffectSpec(type = "gain_curve", gain = 0.5f, fades = emptyList())),
+        )
+        assertEquals(1, attenuatedNoFade.size)
+        assertTrue(attenuatedNoFade[0] is GainProcessor)
+
+        val mutedWithFade = StudioMedia3Effects.buildAudioProcessors(
+            listOf(StudioMedia3Effects.AudioEffectSpec(type = "gain_curve", gain = 0.0f, fades = fade)),
+        )
+        assertEquals(1, mutedWithFade.size)
+        assertTrue(mutedWithFade[0] is GainProcessor)
+
+        val attenuatedWithFade = StudioMedia3Effects.buildAudioProcessors(
+            listOf(StudioMedia3Effects.AudioEffectSpec(type = "gain_curve", gain = 0.5f, fades = fade)),
+        )
+        assertEquals(2, attenuatedWithFade.size)
+        assertTrue(attenuatedWithFade[0] is GainProcessor)
+        assertTrue(attenuatedWithFade[1] is GainProcessor)
     }
 
     @Test
