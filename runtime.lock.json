@@ -1,13 +1,13 @@
 {
 	"artifacts": {
 		"proot": {
-			"url": "https://packages.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.102_aarch64.deb",
-			"sha256": "10a394b585c2fc2b2c8502544f4e5f1be581dc8bfff79e8ba62f16207423e030",
+			"url": "https://packages.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.105_aarch64.deb",
+			"sha256": "da329490a50b9708d3be17357013cb3cd1c20b84c1849b51d437cb19ea2b1439",
 			"why": "user-space syscall translator; no root needed"
 		},
 		"libtalloc": {
-			"url": "https://packages.termux.dev/apt/termux-main/pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb",
-			"sha256": "556591f43bb773ad8777e1a29522640866a55f95dab71914418b94a8c58ad5a7",
+			"url": "https://packages.termux.dev/apt/termux-main/pool/main/libt/libtalloc/libtalloc_2.6.0_aarch64.deb",
+			"sha256": "9e1a28ccd53d96cf3f45ee51275f006f642cada4ee551dc38a1a96d4978d753d",
 			"why": "proot's only non-Bionic dependency"
 		},
 		"libandroidShmem": {
@@ -36,18 +36,18 @@
 			"why": "pi's `find` tool spawns fd"
 		},
 		"git": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/git/git_2.43.0-1ubuntu7.3_arm64.deb",
-			"sha256": "db7f9a9a06a5dd6d6d5bd4bc3b14a2a0f0aaf0cc48f6e096e7ba3f4db63503ee",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/git/git_2.43.0-1ubuntu7.5_arm64.deb",
+			"sha256": "10e1c3b8ae696529518a1b7e01b80caa1ee833d30845b684a1ef1b959bcd3a6c",
 			"why": "git for pi's `git:` package source and the model's own status/diff/log/commit; noble-updates 2.43.0, the same series as the pinned ubuntu-base 24.04.3"
 		},
 		"caCertificates": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/ca-certificates/ca-certificates_20260601~24.04.1_all.deb",
-			"sha256": "6bac2a01979e210d9eac1d4d56747ec709ea60654744d66705dc3c36e7629e50",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb",
+			"sha256": "6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364",
 			"why": "the pinned ubuntu-base ships no /etc/ssl and no CA bundle at all, so git's HTTPS transport has nothing to validate against; this deb is where the 121 Mozilla roots in the payload's /etc/ssl/certs/ca-certificates.crt come from"
 		},
 		"libcurlGnutls": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/curl/libcurl3t64-gnutls_8.5.0-2ubuntu10.13_arm64.deb",
-			"sha256": "124fd75efab0338c58c329e8ec21d35ae461b8bf763a950ab1d0d5511f6f964f",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/curl/libcurl3t64-gnutls_8.5.0-2ubuntu10.17_arm64.deb",
+			"sha256": "8ff848ec7aa1e6168c08cd7cf7797a08dc231d678a70e8af315a8855dc312831",
 			"why": "libcurl-gnutls.so.4 — the HTTP(S) transport behind git-remote-http; the -gnutls flavour because the base already ships libgnutls.so.30 and not the OpenSSL-linked curl"
 		},
 		"libbrotli1": {
@@ -56,13 +56,13 @@
 			"why": "libcurl's DT_NEEDED (libbrotlidec.so.1 + libbrotlicommon.so.1); not in the base"
 		},
 		"libnghttp2": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/n/nghttp2/libnghttp2-14_1.59.0-1ubuntu0.4_arm64.deb",
-			"sha256": "ec812e0b82dfb315b140020f4c8434191a89cf42c49dbb82605d0892b6783b59",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/n/nghttp2/libnghttp2-14_1.59.0-1ubuntu0.5_arm64.deb",
+			"sha256": "53358ea3e806c43b858c47b035137755cececb050cf059a6fa60b8ff438aa5fe",
 			"why": "libcurl's DT_NEEDED (libnghttp2.so.14) — the HTTP/2 framing GitHub actually answers with; not in the base"
 		},
 		"libexpat1": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.4_arm64.deb",
-			"sha256": "284f48567ba2abe026e12ae351f5f4c3a489ce723f725eacfa51bf715aa94609",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.9_arm64.deb",
+			"sha256": "347e373112ef9d55394e8cc260a2a0c10e869d85e213373e86e652e37f3fb39d",
 			"why": "libcurl's DT_NEEDED (libexpat.so.1); not in the base"
 		},
 		"libpsl5t64": {
@@ -76,33 +76,33 @@
 			"why": "libcurl's DT_NEEDED (librtmp.so.1)"
 		},
 		"libssh4": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libs/libssh/libssh-4_0.10.6-2ubuntu0.5_arm64.deb",
-			"sha256": "f1b8da917a3d65ca77918027206b55b69d62795df2676c39828d4439bc97e68f",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libs/libssh/libssh-4_0.10.6-2ubuntu0.6_arm64.deb",
+			"sha256": "bacd0de7be7b3ae2a623be826b3b1cfd31bff603d2cc9fd09ae11af1b1694205",
 			"why": "libcurl's DT_NEEDED (libssh.so.4). It gives libcurl an `sftp://` scheme, NOT git an ssh transport: `ssh://` and `git@host:` still need an ssh client, which is not shipped (docs/known-gaps.md K2)"
 		},
 		"libsasl2": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3.1_arm64.deb",
-			"sha256": "05da24adf2b95285ce7eaf9a2ea902fbf4f756a796c8adbfd221d746035df44b",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3.2_arm64.deb",
+			"sha256": "47366c8736850a4d661da6eba2d99cb0bcb88d379739cbfd1730190f1d16ccd8",
 			"why": "libcurl's DT_NEEDED (libsasl2.so.2); its libsasl2-modules-db sibling is deliberately not shipped because no SASL mechanism is reachable over HTTPS"
 		},
 		"libkrb5": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.8_arm64.deb",
-			"sha256": "ef9bcb4f46d80022072741af30df1b6b08a80a8c3c3bbb06e0e710f99e4dab44",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.13_arm64.deb",
+			"sha256": "936be6eb226f6380ecc7d54de6cfa9a3e756dc2bbcdc43ffb1d6d0af8d3175fc",
 			"why": "libcurl's DT_NEEDED (libkrb5.so.3)"
 		},
 		"libgssapiKrb5": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.8_arm64.deb",
-			"sha256": "3f2aea0bbe7aa2dfc9a525c5bde7bcb6d035cd99975b80a24a09eadcfe5d7503",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.13_arm64.deb",
+			"sha256": "dee5e85f0ed8341c4aa0b7980016a3af08752cd079e60bffe5d2d6a4a964a307",
 			"why": "libcurl's DT_NEEDED (libgssapi_krb5.so.2); loaded at startup because a DT_NEEDED library is, whether or not its symbols are ever called"
 		},
 		"libk5crypto3": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.8_arm64.deb",
-			"sha256": "989dd6b8e5707c73a8982f8e97080fc7a0f359a912d7a1d7e4a8b9185442a696",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.13_arm64.deb",
+			"sha256": "330072885ec9a57393e8c3781aa711644a4ece67b6732d896dca04a316f321ef",
 			"why": "libkrb5's DT_NEEDED (libk5crypto.so.3)"
 		},
 		"libkrb5support0": {
-			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.8_arm64.deb",
-			"sha256": "ee2327c5501eec9d31f696cdd7a332509f90f130cde6180a5b99337deb7c39fe",
+			"url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.13_arm64.deb",
+			"sha256": "f05d96b2d66962493b1e8acb21936f7662831c39e829323303eb4670ebb6ce06",
 			"why": "libkrb5's DT_NEEDED (libkrb5support.so.0)"
 		},
 		"libkeyutils1": {

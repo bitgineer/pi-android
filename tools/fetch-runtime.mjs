@@ -124,7 +124,7 @@ const TERMUX = "https://packages.termux.dev/apt/termux-main";
  * literal repeated in the second one is exactly how a licence notice ends up describing
  * a release the app no longer ships. `pinned_constant()` in that script reads this name.
  */
-const PROOT_VERSION = "5.1.107.102";
+const PROOT_VERSION = "5.1.107.105";
 
 /**
  * The name suffix every payload archive in `assets/runtime/` is written with.
@@ -494,15 +494,16 @@ const ARTIFACTS = {
     // again. Termux purges superseded builds from the mirror, so this pin rots on its own —
     // which is exactly what happened between 0.87.1 and 0.99.2 (`.92` began answering 404
     // while `.95` was the served build), and again on 2026-11-01, when `.95` went 404 and
-    // `.102` appeared. That rebuild moved **together with** `libtalloc` 2.4.3 → 2.5.0 (the
-    // 2.5.0 deb was published the same day), so the two pins are bumped as a pair: keeping
-    // `.95` against a 2.5.0 talloc would ship a proot built against a package that is no
-    // longer on the mirror. There is no changelog in the deb to read, so the rule is: pin
-    // the version the mirror currently serves, and re-verify the extracted paths still
-    // match `JNI_PAYLOAD` when it moves (they did for `.102`: `usr/bin/proot` and
-    // `usr/libexec/proot/loader`, the former still carrying `/system/bin/linker64` as
-    // `PT_INTERP`; `libtalloc`'s soname chain is still `libtalloc.so → .2 → 2.5.0`, which
-    // is what the app's `libtalloc.so.2` alias depends on).
+    // `.102` appeared, and `.105` later replaced it the same way. That rebuild moved
+    // **together with** `libtalloc` (`2.4.3 → 2.5.0 → 2.6.0`), so the two pins are bumped
+    // as a pair: keeping an older proot against a newer talloc would ship a proot built
+    // against a package that is no longer on the mirror. There is no changelog in the deb
+    // to read, so the rule is: pin the version the mirror currently serves, and re-verify
+    // the extracted paths still match `JNI_PAYLOAD` when it moves (they did for `.105`:
+    // `usr/bin/proot` and `usr/libexec/proot/loader`, the former still carrying
+    // `/system/bin/linker64` as `PT_INTERP`; `libtalloc`'s soname chain is still
+    // `libtalloc.so → .2 → 2.6.0`, which is what the app's `libtalloc.so.2` alias depends
+    // on — note the exact payload filename in `JNI_PAYLOAD` moves with it).
     //
     // The digest lives in `runtime.lock.json` and is recorded on first fetch; a moved URL
     // with a stale digest is a hard stop, and `--resolve-only` re-records it after the
@@ -512,7 +513,7 @@ const ARTIFACTS = {
     why: "user-space syscall translator; no root needed",
   },
   libtalloc: {
-    url: `${TERMUX}/pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb`,
+    url: `${TERMUX}/pool/main/libt/libtalloc/libtalloc_2.6.0_aarch64.deb`,
     kind: "deb",
     why: "proot's only non-Bionic dependency",
   },
@@ -547,17 +548,17 @@ const ARTIFACTS = {
   // ubuntu-base does not ship. Versions are noble-updates, the same series as the
   // pinned ubuntu-base 24.04.3.
   git: {
-    url: `${UBUNTU_PORTS}/pool/main/g/git/git_2.43.0-1ubuntu7.3_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/g/git/git_2.43.0-1ubuntu7.5_arm64.deb`,
     kind: "deb",
     why: "git: pi's `git:` package source, and the model's own status/diff/log/commit",
   },
   caCertificates: {
-    url: `${UBUNTU_PORTS}/pool/main/c/ca-certificates/ca-certificates_20260601~24.04.1_all.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb`,
     kind: "deb",
     why: "the only source of a CA bundle: the base ships no /etc/ssl at all, and git's HTTPS transport has nothing to validate a server certificate against without one",
   },
   libcurlGnutls: {
-    url: `${UBUNTU_PORTS}/pool/main/c/curl/libcurl3t64-gnutls_8.5.0-2ubuntu10.13_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/c/curl/libcurl3t64-gnutls_8.5.0-2ubuntu10.17_arm64.deb`,
     kind: "deb",
     why: "libcurl-gnutls.so.4 — the HTTPS transport behind git-remote-http",
   },
@@ -567,12 +568,12 @@ const ARTIFACTS = {
     why: "libcurl closure: libbrotlidec.so.1 + libbrotlicommon.so.1",
   },
   libnghttp2: {
-    url: `${UBUNTU_PORTS}/pool/main/n/nghttp2/libnghttp2-14_1.59.0-1ubuntu0.4_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/n/nghttp2/libnghttp2-14_1.59.0-1ubuntu0.5_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libnghttp2.so.14, the HTTP/2 framing GitHub answers with",
   },
   libexpat1: {
-    url: `${UBUNTU_PORTS}/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.4_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.9_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libexpat.so.1",
   },
@@ -587,32 +588,32 @@ const ARTIFACTS = {
     why: "libcurl closure: librtmp.so.1, loaded even though nothing uses RTMP",
   },
   libssh4: {
-    url: `${UBUNTU_PORTS}/pool/main/libs/libssh/libssh-4_0.10.6-2ubuntu0.5_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/libs/libssh/libssh-4_0.10.6-2ubuntu0.6_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libssh.so.4. Gives libcurl an sftp:// scheme, NOT git an ssh transport — `ssh://`/`git@host:` still need an ssh client, which is not shipped",
   },
   libsasl2: {
-    url: `${UBUNTU_PORTS}/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3.1_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3.2_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libsasl2.so.2; its libsasl2-modules-db sibling is left out because no SASL mechanism is reachable over HTTPS",
   },
   libkrb5: {
-    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.8_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.13_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libkrb5.so.3",
   },
   libgssapiKrb5: {
-    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.8_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.13_arm64.deb`,
     kind: "deb",
     why: "libcurl closure: libgssapi_krb5.so.2",
   },
   libk5crypto3: {
-    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.8_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.13_arm64.deb`,
     kind: "deb",
     why: "libkrb5 closure: libk5crypto.so.3",
   },
   libkrb5support0: {
-    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.8_arm64.deb`,
+    url: `${UBUNTU_PORTS}/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.13_arm64.deb`,
     kind: "deb",
     why: "libkrb5 closure: libkrb5support.so.0",
   },
@@ -742,7 +743,7 @@ const GIT_USR_BIN = [
 const JNI_PAYLOAD = [
   { from: "usr/bin/proot", to: "libproot.so", interpreter: "/system/bin/linker64" },
   { from: "usr/libexec/proot/loader", to: "libprootloader.so", interpreter: null },
-  { from: "usr/lib/libtalloc.so.2.5.0", to: "libtalloc.so", interpreter: null },
+  { from: "usr/lib/libtalloc.so.2.6.0", to: "libtalloc.so", interpreter: null },
   { from: "usr/lib/libandroid-shmem.so", to: "libandroid-shmem.so", interpreter: null },
 ];
 
@@ -1221,7 +1222,7 @@ function main() {
     // real deb and listing it:
     //   ./data/data/com.termux/files/usr/bin/proot
     //   ./data/data/com.termux/files/usr/libexec/proot/loader
-    //   ./data/data/com.termux/files/usr/lib/libtalloc.so.2.5.0
+    //   ./data/data/com.termux/files/usr/lib/libtalloc.so.2.6.0
     //   ./data/data/com.termux/files/usr/lib/libandroid-shmem.so
     const candidates = ["proot", "libtalloc", "libandroidShmem"].map((name) =>
       join(prootStage, name, "data", "data", "com.termux", "files", item.from),
