@@ -916,12 +916,9 @@ internal object StudioMedia3Pipeline {
                 val hasAudio = hasOutputAudio(ir, plan)
                 val needAudioEncoderSettings = !plan.passthrough.canTransmuxAudio || forceAudioReencode
                 if (!isPassthrough || needAudioEncoderSettings) {
-                    val useCodecDbLiteBitrate = !isPassthrough &&
-                        !container.isAudioOnly &&
-                        bitrateOverrideBps == null &&
-                        ir.bitrate <= 0 &&
-                        ir.targetSizeMb == null &&
-                        ir.quality.equals("balanced", ignoreCase = true)
+                    // Keep StudioSmartPlanner.resolveTargetBitrate() authoritative for balanced quality
+                    // (Media3 CodecDbLiteBitrate doubled default Tier-2 bitrates in benchmarks without PSNR gain).
+                    val useCodecDbLiteBitrate = false
                     val encBuilder = DefaultEncoderFactory.Builder(context)
                         .setEnableFallback(true)
                         .setEnableFormatFallback(true)

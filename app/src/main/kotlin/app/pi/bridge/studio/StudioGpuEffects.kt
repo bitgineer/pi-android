@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
@@ -126,6 +127,24 @@ void main() {
 }
 """
 
+    private const val OES_OPAQUE_FRAG_SHADER = """
+#version 100
+#extension GL_OES_EGL_image_external : require
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform samplerExternalOES uOverlaySampler;
+uniform mat4 uOverlayMatrix;
+varying vec2 vTexSamplingCoord;
+
+void main() {
+    vec2 ovUv = (uOverlayMatrix * vec4(vTexSamplingCoord, 0.0, 1.0)).xy;
+    gl_FragColor = vec4(texture2D(uOverlaySampler, clamp(ovUv, 0.0, 1.0)).rgb, 1.0);
+}
+"""
+
     private const val OES_PROBE_FRAG_SHADER = """
 #version 100
 #extension GL_OES_EGL_image_external : require
@@ -197,15 +216,29 @@ void main() {
         w: Int,
         h: Int,
         surface: Surface,
-    ): VirtualDisplay? = dm.createVirtualDisplay(
-        name,
-        w,
-        h,
-        DisplayMetrics.DENSITY_MEDIUM,
-        surface,
-        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
-    )
+    ): VirtualDisplay? {
+        val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val configured = runCatching {
+                val cfg = VirtualDisplayConfig.Builder(name, w, h, DisplayMetrics.DENSITY_MEDIUM)
+                    .setSurface(surface)
+                    .setFlags(flags)
+                    .setRequestedRefreshRate(120f)
+                    .build()
+                dm.createVirtualDisplay(cfg)
+            }.getOrNull()
+            if (configured != null) return configured
+        }
+        return dm.createVirtualDisplay(
+            name,
+            w,
+            h,
+            DisplayMetrics.DENSITY_MEDIUM,
+            surface,
+            flags,
+        )
+    }
 
     internal fun configurePresentationWindow(
         window: android.view.Window?,
@@ -320,7 +353,8 @@ void main() {
         override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
             val appContext = context.applicationContext
             val capturedCwd = requestCwd ?: MediaPathResolver.currentRequestCwd()
-            return object : BaseGlShaderProgram(useHdr, 2) {
+            val textureCapacity = if (max(authoredWidth, authoredHeight) > 2048) 2 else 3
+            return object : BaseGlShaderProgram(useHdr, textureCapacity) {
                 private val mainHandler = Handler(Looper.getMainLooper())
                 private val callbackToken = Any()
                 private val released = AtomicBoolean(false)
@@ -328,7 +362,11 @@ void main() {
                 // on Looper-less GL threads or competing with UI/WebView work on the main Looper.
                 private val oesCallbackThread = HandlerThread("PiStudioOesCallback").apply { start() }
                 private val oesCallbackHandler = Handler(oesCallbackThread.looper)
-                private val program = GlProgram(VERTEX_SHADER, OES_COMPOSITE_FRAG_SHADER).apply {
+                private val useOpaqueFastShader = !transparentBackground && !staticSinglePaint
+                private val program = GlProgram(
+                    VERTEX_SHADER,
+                    if (useOpaqueFastShader) OES_OPAQUE_FRAG_SHADER else OES_COMPOSITE_FRAG_SHADER,
+                ).apply {
                     setBufferAttribute(
                         "aFramePosition",
                         GlUtil.getNormalizedCoordinateBounds(),
@@ -936,9 +974,12 @@ void main() {
                     val jsLatch = CountDownLatch(1)
                     val unchangedRef = AtomicBoolean(false)
                     val frameError = AtomicReference<Throwable?>(null)
-                    if (!useBitmapAlphaOverlay && frameAvailable.getAndSet(false)) {
-                        // Drain any stale OES frame on the GL thread BEFORE issuing next seek
-                        runCatching { surfaceTexture.updateTexImage() }
+                    if (!useBitmapAlphaOverlay) {
+                        val hadStale = synchronized(frameLock) { frameAvailable.getAndSet(false) }
+                        if (hadStale) {
+                            // Drain any stale OES frame on the GL thread BEFORE issuing next seek
+                            runCatching { surfaceTexture.updateTexImage() }
+                        }
                     }
                     postMainDelayed(0L) {
                         if (renderProcessDead.get() || released.get()) {
@@ -989,17 +1030,21 @@ void main() {
                                     hasRenderedOverlayFrame = true
                                     jsLatch.countDown()
                                 } else {
-                                    // Hardware VirtualDisplay: wait for Chromium compositor activation
-                                    // (`DidActivate()`), then clear any pre-commit OES flag and trigger
-                                    // `wv.invalidate()` so SurfaceTexture delivers the newly activated frame.
+                                    // Hardware VirtualDisplay: trigger invalidate() BEFORE registering
+                                    // VisualStateCallback so offscreen Presentation commits promptly, and
+                                    // NEVER wipe frameAvailable inside onCommitted() (prevents double-render
+                                    // and race-induced 200-300ms stalls).
                                     val committed = AtomicBoolean(false)
                                     fun onCommitted() {
                                         if (committed.compareAndSet(false, true)) {
-                                            frameAvailable.set(false)
-                                            runCatching { wv.invalidate() }
+                                            val alreadyReady = synchronized(frameLock) { frameAvailable.get() }
+                                            if (!alreadyReady) {
+                                                runCatching { wv.invalidate() }
+                                            }
                                             jsLatch.countDown()
                                         }
                                     }
+                                    runCatching { wv.invalidate() }
                                     postMainDelayed(150L) { onCommitted() }
                                     try {
                                         wv.postVisualStateCallback(
@@ -1066,7 +1111,7 @@ void main() {
                             if (!frameAvailable.get()) {
                                 // Wakes immediately (2-15ms) via SurfaceTexture.onFrameAvailable;
                                 // give cold-start frame 0 extra room for Skia filter/blend shader compile.
-                                frameLock.wait(if (!hasRenderedOverlayFrame) 1500 else 300)
+                                frameLock.wait(if (!hasRenderedOverlayFrame) 1500 else 200)
                             }
                         }
                         frameAvailable.set(false)
@@ -1104,12 +1149,17 @@ void main() {
 
                     try {
                         program.use()
-                        program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-                        program.setSamplerTexIdUniform("uOverlaySampler", oesTexId, 1)
-                        program.setSamplerTexIdUniform("uOverlay2dSampler", overlay2dTexId, 2)
-                        program.setFloatsUniform("uOverlayMatrix", stMatrix)
-                        program.setFloatUniform("uOverlayAlpha", alpha)
-                        program.setFloatUniform("uUse2dOverlay", if (useBitmapAlphaOverlay) 1f else 0f)
+                        if (useOpaqueFastShader && !useBitmapAlphaOverlay) {
+                            program.setSamplerTexIdUniform("uOverlaySampler", oesTexId, 0)
+                            program.setFloatsUniform("uOverlayMatrix", stMatrix)
+                        } else {
+                            program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+                            program.setSamplerTexIdUniform("uOverlaySampler", oesTexId, 1)
+                            program.setSamplerTexIdUniform("uOverlay2dSampler", overlay2dTexId, 2)
+                            program.setFloatsUniform("uOverlayMatrix", stMatrix)
+                            program.setFloatUniform("uOverlayAlpha", alpha)
+                            program.setFloatUniform("uUse2dOverlay", if (useBitmapAlphaOverlay) 1f else 0f)
+                        }
                         program.bindAttributesAndUniforms()
                         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                         GlUtil.checkGlError()
@@ -1299,6 +1349,10 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
   var __piDomRev = 0;
   var __piDomObserver = null;
   var __piSilencingMedia = false;
+  var __piTimedClipsCache = null;
+  var __piTimedClipsTotalDur = null;
+  var __piImperativeDirty = true;
+  var __piHasImperativeEls = false;
   window.__piStudioTimeMs = 0;
   window.__piStudioAssetsReady = false;
   window.__piStudioSeekPending = 0;
@@ -1368,6 +1422,7 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     window.__hyperframes = hfApi;
   })();
   var __piDecodedImgs = (typeof WeakSet === 'function') ? new WeakSet() : null;
+  var __piFailedImgs = (typeof WeakSet === 'function') ? new WeakSet() : null;
   var __piNudgeTick = 0;
   function __piBounded(p, ms){
     return Promise.race([
@@ -1376,11 +1431,31 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     ]);
   }
   function __piDecodeImg(im, ms, force){
-    if (!im || (!force && __piDecodedImgs && __piDecodedImgs.has(im))) return null;
+    if (!im) return null;
+    var rawSrc = im.currentSrc || (im.getAttribute ? im.getAttribute('src') : '') || '';
+    if (!rawSrc) return null;
+    if (!force && __piDecodedImgs && __piDecodedImgs.has(im)) return null;
+    if (!force && __piFailedImgs && __piFailedImgs.has(im)) return null;
+    if (!force && im.complete) {
+      if (im.naturalWidth > 0) {
+        if (__piDecodedImgs) __piDecodedImgs.add(im);
+      } else {
+        if (__piFailedImgs) __piFailedImgs.add(im);
+      }
+      return null;
+    }
     try { if (im.loading === 'lazy') im.loading = 'eager'; } catch(_){}
     if (typeof im.decode !== 'function') return null;
     var p = __piBounded(im.decode(), ms || 6000);
-    if (__piDecodedImgs) p.then(function(){ try { if (im.complete && im.naturalWidth > 0) __piDecodedImgs.add(im); } catch(_){} });
+    p.then(function(){
+      try {
+        if (im.complete && im.naturalWidth > 0) {
+          if (__piDecodedImgs) __piDecodedImgs.add(im);
+        } else if (im.complete && im.naturalWidth === 0) {
+          if (__piFailedImgs) __piFailedImgs.add(im);
+        }
+      } catch(_){}
+    });
     return p;
   }
   window.__piStudioNudgeCompositor = function(){
@@ -1454,43 +1529,61 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
     var v = parseFloat(s);
     return isNaN(v) ? null : v;
   }
+  function rebuildTimedClipsCache(){
+    var entries = [];
+    var totalDur = null;
+    try {
+      var nodes = document.querySelectorAll('.clip[data-start], [data-clip-id][data-start], [data-scene-id][data-start], [data-start][data-duration]');
+      if (nodes && nodes.length > 0) {
+        var root = document.querySelector('[data-composition-id]');
+        totalDur = root ? parseSec(root.getAttribute('data-duration')) : null;
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (el === root || el.hasAttribute('data-composition-id')) continue;
+          var startSec = parseSec(el.getAttribute('data-start'));
+          if (startSec === null) startSec = 0;
+          var durSec = parseSec(el.getAttribute('data-duration'));
+          var endSec = parseSec(el.getAttribute('data-end'));
+          if (endSec === null && durSec !== null) endSec = startSec + durSec;
+          entries.push({ el: el, startSec: startSec, endSec: endSec });
+        }
+      }
+    } catch(e){}
+    __piTimedClipsCache = entries;
+    __piTimedClipsTotalDur = totalDur;
+  }
   function syncTimedClips(sec){
     var sig = '';
     try {
-      var nodes = document.querySelectorAll('.clip[data-start], [data-clip-id][data-start], [data-scene-id][data-start], [data-start][data-duration]');
-      if (!nodes || nodes.length === 0) return '';
-      var root = document.querySelector('[data-composition-id]');
-      var totalDur = root ? parseSec(root.getAttribute('data-duration')) : null;
+      if (__piTimedClipsCache === null) rebuildTimedClipsCache();
+      var entries = __piTimedClipsCache;
+      if (!entries || entries.length === 0) return '';
+      var totalDur = __piTimedClipsTotalDur;
       var activeCount = 0;
-      var entries = [];
-      for (var i = 0; i < nodes.length; i++) {
-        var el = nodes[i];
-        if (el === root || el.hasAttribute('data-composition-id')) continue;
-        var startSec = parseSec(el.getAttribute('data-start'));
-        if (startSec === null) startSec = 0;
-        var durSec = parseSec(el.getAttribute('data-duration'));
-        var endSec = parseSec(el.getAttribute('data-end'));
-        if (endSec === null && durSec !== null) endSec = startSec + durSec;
-        var active = (sec >= startSec - 0.0005) && (endSec === null || sec < endSec - 0.0005);
+      var activeFlags = new Array(entries.length);
+      for (var i = 0; i < entries.length; i++) {
+        var e = entries[i];
+        var active = (sec >= e.startSec - 0.0005) && (e.endSec === null || sec < e.endSec - 0.0005);
         if (active) activeCount++;
-        entries.push({ el: el, startSec: startSec, endSec: endSec, active: active });
+        activeFlags[i] = active;
       }
-      if (activeCount === 0 && entries.length > 0 && totalDur !== null && sec >= totalDur - 0.05) {
+      if (activeCount === 0 && totalDur !== null && sec >= totalDur - 0.05) {
         for (var j = 0; j < entries.length; j++) {
-          var e = entries[j];
-          if (e.endSec !== null && Math.abs(e.endSec - totalDur) < 0.05) {
-            e.active = true;
+          var ej = entries[j];
+          if (ej.endSec !== null && Math.abs(ej.endSec - totalDur) < 0.05) {
+            activeFlags[j] = true;
           }
         }
       }
       for (var k = 0; k < entries.length; k++) {
-        var item = entries[k];
-        sig += item.active ? '1' : '0';
-        var isHidden = item.el.classList.contains('pi-hf-clip-hidden');
-        if (item.active && isHidden) {
-          item.el.classList.remove('pi-hf-clip-hidden');
-        } else if (!item.active && !isHidden) {
-          item.el.classList.add('pi-hf-clip-hidden');
+        var isAct = activeFlags[k];
+        var el = entries[k].el;
+        sig += isAct ? '1' : '0';
+        var isHidden = el.classList.contains('pi-hf-clip-hidden');
+        if (isAct && isHidden) {
+          el.classList.remove('pi-hf-clip-hidden');
+        } else if (!isAct && !isHidden) {
+          el.classList.add('pi-hf-clip-hidden');
         }
       }
     } catch(e){}
@@ -1506,6 +1599,10 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       if (rec.type === 'attributes') {
         var curVal = (rec.target && rec.target.getAttribute) ? rec.target.getAttribute(rec.attributeName) : null;
         if (curVal === rec.oldValue) continue;
+        var an = rec.attributeName;
+        if (an === 'data-start' || an === 'data-duration' || an === 'data-end' || an === 'data-clip-id' || an === 'data-scene-id' || an === 'data-composition-id') {
+          __piTimedClipsCache = null;
+        }
         effectiveChanges++;
       } else if (rec.type === 'characterData') {
         if (rec.target && rec.target.nodeValue === rec.oldValue) continue;
@@ -1514,6 +1611,8 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
         var added = rec.addedNodes;
         var removed = rec.removedNodes;
         if ((!added || added.length === 0) && (!removed || removed.length === 0)) continue;
+        __piTimedClipsCache = null;
+        __piImperativeDirty = true;
         effectiveChanges++;
         if (added && added.length > 0 && !hasNewMedia) {
           for (var j = 0; j < added.length; j++) {
@@ -1579,21 +1678,25 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       return '0:' + __piRenderH;
     }
   }
-  function computeVisualFrameSig(clipSig){
+  function computeVisualFrameSig(clipSig, cachedAnims){
     try {
+      if (__piDomObserver) {
+        drainDomMutations(__piDomObserver.takeRecords());
+      }
+      if (__piImperativeDirty) {
+        __piHasImperativeEls = Boolean(document.querySelector('canvas, animate, animateTransform, animateMotion'));
+        __piImperativeDirty = false;
+      }
       // Never skip when imperative pixel buffers, SMIL/Lottie/Anime, or registered frame sources are present
-      if (document.querySelector('canvas, animate, animateTransform, animateMotion')) return null;
+      if (__piHasImperativeEls) return null;
       if (Array.isArray(window.__hfLottie) && window.__hfLottie.length > 0) return null;
       if (window.lottie && typeof window.lottie.getRegisteredAnimations === 'function' && window.lottie.getRegisteredAnimations().length > 0) return null;
       if (Array.isArray(window.__hfAnime) && window.__hfAnime.length > 0) return null;
       if (window.anime && Array.isArray(window.anime.running) && window.anime.running.length > 0) return null;
       if (window.__hfHasFrameSources && window.__hfHasFrameSources()) return null;
-      if (__piDomObserver) {
-        drainDomMutations(__piDomObserver.takeRecords());
-      }
       var parts = [clipSig, String(__piDomRev)];
-      if (document.getAnimations) {
-        var anims = document.getAnimations();
+      var anims = cachedAnims !== undefined ? cachedAnims : (document.getAnimations ? document.getAnimations() : null);
+      if (anims) {
         for (var i = 0; i < anims.length; i++) {
           var a = anims[i];
           var ct = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
@@ -1636,10 +1739,12 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
         window.gsap.globalTimeline.time(sec, false);
       }
     } catch(e){}
+    var __piAnims = null;
     try {
       if (document.getAnimations) {
-        var anims = document.getAnimations();
-        for (var i = 0; i < anims.length; i++) {
+        __piAnims = document.getAnimations();
+        for (var i = 0; i < __piAnims.length; i++) {
+          var anims = __piAnims;
           try {
             var a = anims[i];
             var localMs = ms;
@@ -1747,14 +1852,13 @@ ${willChangeRule}${transparentOverlayRules}.pi-hf-clip-hidden{display:none!impor
       return '2';
     }
     window.__piStudioSeekPending = 0;
-    var visualSig = computeVisualFrameSig(clipSig);
+    var visualSig = computeVisualFrameSig(clipSig, __piAnims);
     if (!forceRepaint && __piPaintedOnce && visualSig !== null && visualSig === __piLastVisualSig) {
       return '3';
     }
     __piPaintedOnce = true;
     __piLastClipSig = clipSig;
     __piLastVisualSig = visualSig;
-    try { if (document.body) void document.body.offsetHeight; } catch(e){}
     if (__piReportDirtyBand) {
       return '1:' + computeVisibleVerticalBand();
     }
