@@ -150,6 +150,27 @@ internal fun HeadlessBrowserEngine.applyClientHints(
  * Persists session custom HTTP headers natively via `androidx.webkit:1.18.0` [Profile.addCustomHeader]
  * so auth/API headers survive 302 redirects and XHR/subresource requests rather than only the initial `loadUrl`.
  */
+internal fun HeadlessBrowserEngine.clearProfileCustomHeadersOnMain(session: BrowserSession) {
+    val toRemove = synchronized(session.appliedCustomHeaders) {
+        if (session.appliedCustomHeaders.isEmpty()) return
+        val copy = session.appliedCustomHeaders.toList()
+        session.appliedCustomHeaders.clear()
+        copy
+    }
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.CUSTOM_REQUEST_HEADERS)) return
+    val profile = session.profile ?: return
+    for ((k, v) in toRemove) {
+        val stillUsedByOther = !session.isolatedProfile && sessions.values.any { other ->
+            other !== session && !other.destroyed && !other.renderProcessGone &&
+                other.profileName == session.profileName &&
+                synchronized(other.appliedCustomHeaders) { (k to v) in other.appliedCustomHeaders }
+        }
+        if (!stillUsedByOther) {
+            runCatching { profile.clearCustomHeader(k, v) }
+        }
+    }
+}
+
 internal fun HeadlessBrowserEngine.applyProfileCustomHeadersOnMain(
     session: BrowserSession,
     headers: Map<String, String>,
@@ -171,11 +192,32 @@ internal fun HeadlessBrowserEngine.applyProfileCustomHeadersOnMain(
             return
         }
     }
+    val nextPairs = LinkedHashSet<Pair<String, String>>()
     for ((k, v) in headers) {
         if (k.isBlank() || v.isEmpty()) continue
         if (k.equals("User-Agent", ignoreCase = true) || k.equals("Cookie", ignoreCase = true)) continue
+        nextPairs.add(k to v)
+    }
+    // Revoke stale header values previously attached by this session before registering replacements.
+    val stalePairs = synchronized(session.appliedCustomHeaders) {
+        session.appliedCustomHeaders.filter { it !in nextPairs }.also { stale ->
+            session.appliedCustomHeaders.removeAll(stale.toSet())
+        }
+    }
+    for ((k, v) in stalePairs) {
+        val stillUsedByOther = !session.isolatedProfile && sessions.values.any { other ->
+            other !== session && !other.destroyed && !other.renderProcessGone &&
+                other.profileName == session.profileName &&
+                synchronized(other.appliedCustomHeaders) { (k to v) in other.appliedCustomHeaders }
+        }
+        if (!stillUsedByOther) {
+            runCatching { profile.clearCustomHeader(k, v) }
+        }
+    }
+    for ((k, v) in nextPairs) {
         runCatching {
             profile.addCustomHeader(CustomHeader(k, v, originRule))
+            synchronized(session.appliedCustomHeaders) { session.appliedCustomHeaders.add(k to v) }
         }
     }
 }
@@ -257,6 +299,7 @@ internal fun HeadlessBrowserEngine.reinstallRuntimeInitScriptOnMain(session: Bro
         desktop = session.desktopMode,
         eventChannel = if (session.supportsIsolatedWorld) session.customEventChannel else null,
         binary = session.supportsBinaryWebMessage,
+        guardKey = session.runtimeGuardKey,
     )
     session.runtimeInitScriptHandler = runCatching {
         WebViewCompat.addDocumentStartJavaScript(session.webView, runtimeJs, setOf("*"))
@@ -815,6 +858,7 @@ internal fun HeadlessBrowserEngine.createSession(
         val densityDpi = 160
         val msgBridge = MsgBridge(UUID.randomUUID().toString().replace("-", ""))
         val customEventChannel = "pi_ev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val runtimeGuardKey = "__g_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val supportsWebMsg = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         val supportsDocStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         val supportsIsolatedWorld = supportsWebMsg && WebViewFeature.isFeatureSupported(WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD)
@@ -829,6 +873,7 @@ internal fun HeadlessBrowserEngine.createSession(
             desktop = isDesktop,
             eventChannel = if (supportsIsolatedWorld) customEventChannel else null,
             binary = supportsBinaryWebMessage,
+            guardKey = runtimeGuardKey,
         )
         val isolatedInitJs = if (supportsIsolatedWorld) {
             buildBrowserIsolatedWorldInitScript(
@@ -1078,6 +1123,8 @@ internal fun HeadlessBrowserEngine.createSession(
                             override fun onNavigationStarted(navigation: Navigation) {
                                 val s = sessionHolder.get() ?: return
                                 if (!navigation.isSameDocument) {
+                                    s.isolatedReplyProxy.set(null)
+                                    s.pageNavSeq.incrementAndGet()
                                     s.loading = true
                                     s.progress = 10
                                 }
@@ -1287,12 +1334,8 @@ internal fun HeadlessBrowserEngine.createSession(
                             } else {
                                 icon.copy(Bitmap.Config.ARGB_8888, false)
                             }
-                            val old = s.favicon
                             s.favicon = scaled
                             s.faviconVersion.incrementAndGet()
-                            if (old != null && old !== scaled && !old.isRecycled) {
-                                runCatching { old.recycle() }
-                            }
                             publishUiState()
                         }
                     }
@@ -1742,6 +1785,10 @@ internal fun HeadlessBrowserEngine.createSession(
                             s.currentUrl = startedUrl
                             s.recordVisitedOrigin(startedUrl)
                         }
+                        if (s.navigationListener == null) {
+                            s.isolatedReplyProxy.set(null)
+                            s.pageNavSeq.incrementAndGet()
+                        }
                         s.lastError = null
                         s.lastSnapshotTree = null
                         s.snapshotEpoch.incrementAndGet()
@@ -1969,6 +2016,7 @@ internal fun HeadlessBrowserEngine.createSession(
                 supportsIsolatedWorld = createdIsolatedWorld != null,
                 supportsBinaryWebMessage = supportsBinaryWebMessage,
                 customEventChannel = customEventChannel,
+                runtimeGuardKey = runtimeGuardKey,
                 isolatedWorld = createdIsolatedWorld,
                 networkLog = netLog,
                 consoleLog = conLog,
@@ -2199,11 +2247,9 @@ internal fun HeadlessBrowserEngine.teardownSession(s: BrowserSession) {
     }
     s.cancelPendingNavigation()
     s.pendingNetByKey.clear()
-    s.favicon?.let { bmp ->
-        s.favicon = null
-        runCatching { if (!bmp.isRecycled) bmp.recycle() }
-    }
+    s.favicon = null
     val releaseOnMain: () -> Unit = {
+        clearProfileCustomHeadersOnMain(s)
         runCatching { s.webView.stopLoading() }
         runCatching { s.initScriptHandler?.remove() }
         runCatching { s.runtimeInitScriptHandler?.remove() }

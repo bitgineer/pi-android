@@ -330,9 +330,13 @@ class HeadlessBrowserCapabilitiesTest {
         assertTrue(isolatedStealth.contains("http_download_intent"))
         assertTrue(isolatedStealth.contains("data_download"))
         assertTrue(isolatedStealth.contains("HTMLAnchorElement.prototype.click"))
-        // Zero legacy window.__pi* leaks!
+        // Zero legacy window.__pi* leaks and independent guardKey (never derived from eventChannel)!
         assertFalse(isolatedStealth.contains("window.__piRuntimeInstalled"))
         assertFalse(isolatedStealth.contains("window.__piFetchBlobDownload"))
+        assertFalse(isolatedStealth.contains("__g_pi_ev_sec"))
+        assertTrue(isolatedStealth.contains("\"guardKey\""))
+        assertTrue(isolatedStealth.contains("Navigator.prototype"))
+        assertTrue(isolatedStealth.contains("Symbol.iterator"))
 
         val mobileStealth = buildBrowserRuntimeInitScript(
             bridgeName = "__piBridge",
@@ -372,6 +376,8 @@ class HeadlessBrowserCapabilitiesTest {
         assertTrue(script.contains("fillForm"))
         assertTrue(script.contains("smartSettle"))
         assertTrue(script.contains("webMcpTools"))
+        assertTrue(script.contains("execAsyncSlot"))
+        assertTrue(script.contains("pollAsyncSlot"))
         assertTrue(script.contains("PIBC"))
     }
 

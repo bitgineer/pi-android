@@ -241,10 +241,11 @@ class DeviceBridgeHttpServer(
         if (parsed == null || isControlPlanePath(parsed.path)) {
             handle(client, buffered, preParsed = parsed, hasPreParsed = true, allowKeepAlive = false)
         } else {
-            val targetPool = if (isFastPath(parsed.path)) lightPool else pool
+            val fast = isFastPath(parsed.path)
+            val targetPool = if (fast) lightPool else pool
             try {
                 targetPool.execute {
-                    handle(client, buffered, preParsed = parsed, hasPreParsed = true, allowKeepAlive = true)
+                    handle(client, buffered, preParsed = parsed, hasPreParsed = true, allowKeepAlive = true, onLightPool = fast)
                 }
             } catch (_: Exception) {
                 runCatching { client.close() }
@@ -263,8 +264,10 @@ class DeviceBridgeHttpServer(
         preParsed: BridgeHttpRequest? = null,
         hasPreParsed: Boolean = false,
         allowKeepAlive: Boolean = false,
+        onLightPool: Boolean = false,
     ) {
         var keepAliveSlotAcquired = false
+        var handedOff = false
         var firstIteration = true
         var servedCount = 0
         try {
@@ -285,6 +288,26 @@ class DeviceBridgeHttpServer(
                             // Normal idle keep-alive expiration between requests; close quietly.
                             return
                         }
+                    }
+                    if (parsed != null && onLightPool && servedCount > 0 &&
+                        (isControlPlanePath(parsed.path) || !isFastPath(parsed.path))
+                    ) {
+                        // Never let a slow/blocking follow-up keep-alive request (e.g. request_user,
+                        // download, batch, studio, shizuku) monopolize a fast-path lightPool thread.
+                        val nextControl = isControlPlanePath(parsed.path)
+                        val nextPool = if (nextControl) controlPool else pool
+                        nextPool.execute {
+                            handle(
+                                client = client,
+                                bufferedInput = bufferedInput,
+                                preParsed = parsed,
+                                hasPreParsed = true,
+                                allowKeepAlive = !nextControl,
+                                onLightPool = false,
+                            )
+                        }
+                        handedOff = true
+                        return
                     }
                     if (parsed == null) {
                         if (servedCount == 0) {
@@ -400,7 +423,7 @@ class DeviceBridgeHttpServer(
             }
         } finally {
             if (keepAliveSlotAcquired) activeKeepAlive.decrementAndGet()
-            runCatching { client.close() }
+            if (!handedOff) runCatching { client.close() }
         }
     }
 

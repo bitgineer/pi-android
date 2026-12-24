@@ -30,9 +30,14 @@
 
   const postBridge = (obj) => {
     try {
+      const payload = typeof obj === 'string' ? obj : JSON.stringify(Object.assign({ secret: SECRET }, obj));
       const b = window[BRIDGE];
       if (b && typeof b.postMessage === 'function') {
-        b.postMessage(typeof obj === 'string' ? obj : JSON.stringify(Object.assign({ secret: SECRET }, obj)));
+        b.postMessage(payload);
+        return true;
+      }
+      if (EVENT_CH && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent(EVENT_CH, { detail: payload }));
         return true;
       }
     } catch (_) {}
@@ -688,9 +693,23 @@
     let scopedToModal = false;
     let modalLabel = '';
     let root = null;
+    let rootDoc = document;
+    let rootWin = window;
+    let rootOx = 0;
+    let rootOy = 0;
+    let rootFrame = '';
     if (rootSel) {
       const hit = findBySelector(rootSel);
-      root = hit ? hit.el : document.querySelector(rootSel);
+      if (hit && hit.el) {
+        root = hit.el;
+        rootDoc = hit.el.ownerDocument || document;
+        rootWin = rootDoc.defaultView || window;
+        rootOx = hit.ox || 0;
+        rootOy = hit.oy || 0;
+        rootFrame = hit.frame || '';
+      } else {
+        root = document.querySelector(rootSel);
+      }
     } else {
       activeModal = findTopModal(document, window, vw, vh);
       if (activeModal) {
@@ -796,8 +815,16 @@
         const tag = el.tagName || '';
         if (SKIP_WALK_TAGS.has(tag)) continue;
         if (el.hidden || el.hasAttribute('inert')) continue;
-        // Fast-reject display:none subtrees via inline style or checkVisibility (avoids getComputedStyle on 25,000 nodes!).
+        // Fast-reject display:none subtrees (inline style + CSS-class containers via checkVisibility/getComputedStyle).
         if (el.style && el.style.display === 'none') continue;
+        if (el.childElementCount > 4 && typeof el.checkVisibility === 'function') {
+          try {
+            if (!el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: false })) {
+              const cs = ownerWin.getComputedStyle(el);
+              if (cs && cs.display === 'none') continue;
+            }
+          } catch (_) {}
+        }
 
         if (tag === 'SVG' || tag === 'svg') {
           const svgRole = (el.getAttribute('role') || '').toLowerCase();
@@ -940,7 +967,7 @@
       }
     };
 
-    if (root) walk(root, 0, document, window, 0, 0, '', 0, root);
+    if (root) walk(root, 0, rootDoc, rootWin, rootOx, rootOy, rootFrame, 0, root);
 
     const isOccludedInViewport = (el, doc, rawRect) => {
       // Fast-path: if page has NO overlapping fixed/sticky/modal overlays and no activeModal, skip hit-testing!
@@ -1236,7 +1263,20 @@
   };
 
   // ------------------------------------------------ Auto-Wait Click ----
-  const nextFrame = (win) => new Promise((r) => (win && win.requestAnimationFrame ? win.requestAnimationFrame(r) : setTimeout(r, 16)));
+  const nextFrame = (win) => new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(finish, 34);
+    if (win && typeof win.requestAnimationFrame === 'function') {
+      try {
+        win.requestAnimationFrame(() => { clearTimeout(timer); finish(); });
+      } catch (_) {}
+    }
+  });
 
   const opClick = async (opts) => {
     const force = Boolean(opts.force);
@@ -1326,12 +1366,14 @@
 
     const { el, elDoc, elWin, hitX, hitY } = check;
     let rect = check.rect;
+    let moved = false;
     // Brief stability check ONLY if element moved across 1 animation frame (0ms extra if static!).
     if (!force && typeof elWin.requestAnimationFrame === 'function') {
       const r0 = rect;
       await nextFrame(elWin);
       let r1 = el.getBoundingClientRect();
       let stableTries = 0;
+      if (Math.abs(r1.left - r0.left) > 1.5 || Math.abs(r1.top - r0.top) > 1.5) moved = true;
       while (stableTries < 8 && (Math.abs(r1.left - r0.left) > 1.5 || Math.abs(r1.top - r0.top) > 1.5)) {
         const prev = r1;
         await nextFrame(elWin);
@@ -1342,8 +1384,12 @@
       rect = r1;
     }
 
-    const finalHitX = Math.max(rect.left + 1, Math.min(rect.right - 1, hitX));
-    const finalHitY = Math.max(rect.top + 1, Math.min(rect.bottom - 1, hitY));
+    const finalHitX = moved
+      ? (rect.left + rect.width * 0.5)
+      : Math.max(rect.left + 1, Math.min(rect.right - 1, hitX));
+    const finalHitY = moved
+      ? (rect.top + rect.height * 0.5)
+      : Math.max(rect.top + 1, Math.min(rect.bottom - 1, hitY));
     const topCx = resolved.ox + finalHitX;
     const topCy = resolved.oy + finalHitY;
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
@@ -1765,7 +1811,8 @@
       frame: resolved.frame || '',
       valueLength: actualVal.length,
     };
-    if (!isPassword) out.value = actualVal.slice(0, 120);
+    if (isPassword) out.isPassword = true;
+    else out.value = actualVal.slice(0, 120);
     return out;
   };
 
@@ -2611,6 +2658,23 @@
       obs.observe(document.documentElement || document, { subtree: true, childList: true, attributes: true, attributeOldValue: true });
     } catch (_) {}
     let ticks = 0;
+    let stepSeq = 0;
+    const scheduleStep = () => {
+      if (finished) return;
+      const mySeq = ++stepSeq;
+      let fired = false;
+      const run = () => {
+        if (fired || finished || mySeq !== stepSeq) return;
+        fired = true;
+        step();
+      };
+      const t = setTimeout(run, 34);
+      if (typeof requestAnimationFrame === 'function') {
+        try {
+          requestAnimationFrame(() => { clearTimeout(t); run(); });
+        } catch (_) {}
+      }
+    };
     const step = () => {
       if (finished) return;
       ticks++;
@@ -2619,11 +2683,9 @@
         done();
         return;
       }
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(step);
-      else setTimeout(step, 16);
+      scheduleStep();
     };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(step);
-    else setTimeout(step, 16);
+    scheduleStep();
     setTimeout(done, maxMs + 40);
   });
 
@@ -2828,6 +2890,7 @@
     smartSettle: opSmartSettle,
   };
 
+  const asyncSlots = Object.create(null);
   const agent = {
     __v: 3,
     exec(op, args) {
@@ -2850,6 +2913,26 @@
         (err) => postBridge({ token, payload: JSON.stringify({ error: String(err && err.message ? err.message : err) }) }),
       );
       return '__pi_async_pending__';
+    },
+    execAsyncSlot(token, op, args) {
+      const fn = asyncHandlers[op] || syncHandlers[op];
+      if (!fn) {
+        asyncSlots[token] = JSON.stringify({ error: 'Unknown async op: ' + op });
+        return '__pi_slot_started__';
+      }
+      asyncSlots[token] = null;
+      Promise.resolve().then(() => fn(args || {})).then(
+        (res) => { asyncSlots[token] = JSON.stringify(res === undefined ? null : res); },
+        (err) => { asyncSlots[token] = JSON.stringify({ error: String(err && err.message ? err.message : err) }); },
+      );
+      return '__pi_slot_started__';
+    },
+    pollAsyncSlot(token) {
+      if (!(token in asyncSlots)) return '__pi_slot_missing__';
+      const val = asyncSlots[token];
+      if (val === null) return '__pi_slot_pending__';
+      delete asyncSlots[token];
+      return val;
     },
   };
 

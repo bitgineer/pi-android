@@ -351,6 +351,7 @@ private fun computeMyersOps(
 ): List<Pair<Char, Int>>? {
     val n = prevKeys.size
     val m = curKeys.size
+    if (n == 0 && m == 0) return emptyList()
     val maxD = minOf(maxEditDistance, n + m)
     val offset = maxD
     val v = IntArray(2 * maxD + 1)
@@ -361,10 +362,10 @@ private fun computeMyersOps(
         trace.add(v.copyOf())
         var k = -d
         while (k <= d) {
-            var x = if (k == -d || (k != d && v[offset + k - 1] < v[offset + k + 1])) {
-                v[offset + k + 1]
-            } else {
-                v[offset + k - 1] + 1
+            var x = when {
+                d == 0 -> 0
+                k == -d || (k != d && v[offset + k - 1] < v[offset + k + 1]) -> v[offset + k + 1]
+                else -> v[offset + k - 1] + 1
             }
             var y = x - k
             while (x < n && y < m && prevKeys[x] == curKeys[y]) {
@@ -459,7 +460,9 @@ internal fun computeBrowserSnapshotDiff(
     var lastEmittedContext: String? = null
 
     fun ensureContext(parentHeader: String?) {
-        if (parentHeader != null && parentHeader != lastEmittedContext) {
+        if (parentHeader == null) {
+            lastEmittedContext = null
+        } else if (parentHeader != lastEmittedContext) {
             outputLines.add("  $parentHeader")
             lastEmittedContext = parentHeader
         }
@@ -470,7 +473,7 @@ internal fun computeBrowserSnapshotDiff(
             when (kind) {
                 '=' -> {
                     val item = curParsed[idx]
-                    if (isSnapshotGroupHeader(item.raw)) {
+                    if (isSnapshotGroupHeader(item.raw) || item.parentHeader == null) {
                         lastEmittedContext = null
                     }
                 }

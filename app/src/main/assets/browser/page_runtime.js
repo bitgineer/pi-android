@@ -16,7 +16,10 @@
  */
 ((cfg) => {
   'use strict';
-  const guardKey = cfg.eventChannel ? ('__g_' + cfg.eventChannel) : '__piRuntimeInstalled';
+  // Guard key is independent from eventChannel so page scripts inspecting document keys cannot discover EVENT_CH.
+  const guardKey = cfg.guardKey
+    ? String(cfg.guardKey)
+    : (cfg.eventChannel ? ('__g_' + Math.random().toString(36).slice(2) + Date.now().toString(36)) : '__piRuntimeInstalled');
   const guardHost = cfg.eventChannel ? document : window;
   if (guardHost[guardKey]) return;
   try {
@@ -32,6 +35,13 @@
   const BINARY = Boolean(cfg.binary) && !EVENT_CH;
   const STEALTH = Boolean(cfg.stealth);
   const DESKTOP = cfg.desktop !== false;
+
+  // Snapshot native primitives at document_start before page scripts can monkey-patch them.
+  const OrigCustomEvent = typeof CustomEvent === 'function' ? CustomEvent : null;
+  const origDocDispatch = typeof Document !== 'undefined' && Document.prototype && typeof Document.prototype.dispatchEvent === 'function'
+    ? Document.prototype.dispatchEvent
+    : (document && typeof document.dispatchEvent === 'function' ? document.dispatchEvent : null);
+  const origJsonStringify = JSON.stringify;
 
   // Mask patched functions so Function.prototype.toString.call(fn) returns native stub.
   const nativeToStringMap = new WeakMap();
@@ -58,8 +68,10 @@
 
   const post = (obj) => {
     try {
-      const payload = JSON.stringify(Object.assign({ secret: SECRET }, obj));
-      if (EVENT_CH) {
+      const payload = origJsonStringify(Object.assign({ secret: SECRET }, obj));
+      if (EVENT_CH && OrigCustomEvent && origDocDispatch) {
+        origDocDispatch.call(document, new OrigCustomEvent(EVENT_CH, { detail: payload }));
+      } else if (EVENT_CH) {
         document.dispatchEvent(new CustomEvent(EVENT_CH, { detail: payload }));
       } else {
         const b = window[BRIDGE];
@@ -101,9 +113,22 @@
   if (STEALTH) {
     const platformStr = DESKTOP ? 'Linux x86_64' : 'Linux armv8l';
     const maxTouch = DESKTOP ? 0 : 5;
-    try {
-      Object.defineProperty(navigator, 'webdriver', { get: maskNative(() => undefined, 'get webdriver'), configurable: true });
-    } catch (_) {}
+    const navProto = (typeof Navigator !== 'undefined' && Navigator.prototype)
+      ? Navigator.prototype
+      : Object.getPrototypeOf(navigator);
+    const defineNavGetter = (prop, getter) => {
+      const desc = { get: maskNative(getter, 'get ' + prop), configurable: true, enumerable: true };
+      try {
+        if (navProto) {
+          Object.defineProperty(navProto, prop, desc);
+          return;
+        }
+      } catch (_) {}
+      try {
+        Object.defineProperty(navigator, prop, desc);
+      } catch (_) {}
+    };
+    defineNavGetter('webdriver', () => undefined);
     try {
       if (!window.chrome) {
         Object.defineProperty(window, 'chrome', {
@@ -120,23 +145,19 @@
     } catch (_) {}
     try {
       if (!navigator.languages || navigator.languages.length === 0) {
-        Object.defineProperty(navigator, 'languages', { get: maskNative(() => ['zh-CN', 'zh', 'en-US', 'en'], 'get languages'), configurable: true });
+        defineNavGetter('languages', () => ['zh-CN', 'zh', 'en-US', 'en']);
       }
     } catch (_) {}
-    try {
-      Object.defineProperty(navigator, 'platform', { get: maskNative(() => platformStr, 'get platform'), configurable: true });
-    } catch (_) {}
-    try {
-      Object.defineProperty(navigator, 'maxTouchPoints', { get: maskNative(() => maxTouch, 'get maxTouchPoints'), configurable: true });
-    } catch (_) {}
+    defineNavGetter('platform', () => platformStr);
+    defineNavGetter('maxTouchPoints', () => maxTouch);
     try {
       if (!navigator.hardwareConcurrency || navigator.hardwareConcurrency < 2) {
-        Object.defineProperty(navigator, 'hardwareConcurrency', { get: maskNative(() => 8, 'get hardwareConcurrency'), configurable: true });
+        defineNavGetter('hardwareConcurrency', () => 8);
       }
     } catch (_) {}
     try {
       if (!('deviceMemory' in navigator) || !navigator.deviceMemory) {
-        Object.defineProperty(navigator, 'deviceMemory', { get: maskNative(() => 8, 'get deviceMemory'), configurable: true });
+        defineNavGetter('deviceMemory', () => 8);
       }
     } catch (_) {}
     try {
@@ -154,7 +175,17 @@
         Object.defineProperty(fakePlugins, 'length', { value: defs.length });
         Object.defineProperty(fakePlugins, 'item', { value: maskNative((i) => defs[i] || null, 'item') });
         Object.defineProperty(fakePlugins, 'namedItem', { value: maskNative((n) => defs.find((d) => d.name === n) || null, 'namedItem') });
-        Object.defineProperty(navigator, 'plugins', { get: maskNative(() => fakePlugins, 'get plugins'), configurable: true });
+        if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+          Object.defineProperty(fakePlugins, Symbol.iterator, {
+            value: maskNative(function values() {
+              let idx = 0;
+              return {
+                next: () => (idx < defs.length ? { value: defs[idx++], done: false } : { value: undefined, done: true }),
+              };
+            }, 'values'),
+          });
+        }
+        defineNavGetter('plugins', () => fakePlugins);
       }
     } catch (_) {}
     try {

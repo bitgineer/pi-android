@@ -78,6 +78,7 @@ private fun stripVisualTelemetryFields(obj: JSONObject) {
     obj.remove("vpOffsetX")
     obj.remove("vpOffsetY")
     obj.remove("vpScale")
+    obj.remove("isPassword")
 }
 
 private fun buildTargetArgs(
@@ -101,13 +102,16 @@ private fun buildTargetArgs(
  */
 internal fun HeadlessBrowserEngine.awaitPostActionNavigationIfStarted(
     session: BrowserSession,
-    beforeNavGen: Long,
+    beforePageNavSeq: Long,
     initialWaitMs: Long,
     maxWaitMs: Long = 10_000L,
 ): Boolean {
-    val probeWait = initialWaitMs.coerceIn(0L, 60L)
-    if (probeWait > 0L) awaitSessionPause(session, probeWait)
-    val started = session.loading || session.navGeneration.get() > beforeNavGen
+    // Allow at least 35ms for Chromium renderer -> browser IPC to deliver onNavigationStarted.
+    val probeWait = if (initialWaitMs > 0L) initialWaitMs.coerceIn(35L, 80L) else 35L
+    if (!session.loading && session.pageNavSeq.get() == beforePageNavSeq) {
+        awaitSessionPause(session, probeWait)
+    }
+    val started = session.loading || session.pageNavSeq.get() > beforePageNavSeq
     if (!started) {
         val remInitial = (initialWaitMs - probeWait).coerceAtLeast(0L)
         if (remInitial > 0L) awaitSessionPause(session, remInitial)
@@ -606,12 +610,14 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
+        val beforePageNavSeq = session.pageNavSeq.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
         val beforeConsoleErr = countConsoleErrors(session)
         val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
         val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
         fun hasSideEffect(): Boolean =
             session.loading ||
+                session.pageNavSeq.get() > beforePageNavSeq ||
                 session.navGeneration.get() > beforeNavGen ||
                 synchronized(session.dialogLog) { session.dialogLog.size > beforeDialogs } ||
                 synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size > beforeChildren } ||
@@ -738,7 +744,7 @@ internal fun HeadlessBrowserEngine.clickImpl(spec: JSONObject): JSONObject {
 
         val clickedOk = res.optBoolean("clicked", false)
         if (clickedOk) {
-            val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
+            val waitedNav = awaitPostActionNavigationIfStarted(session, beforePageNavSeq, waitMs)
             if (waitedNav) res.put("waitedForNavigation", true)
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
@@ -873,12 +879,14 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
     return withSessionLock(session, actionLabel = "正在输入内容…") {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
-        val beforeNavGen = session.navGeneration.get()
+        val beforePageNavSeq = session.pageNavSeq.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
         val beforeConsoleErr = countConsoleErrors(session)
         val res = callAgentOpAsync(session, "type", typeArgs, timeoutMs = opTimeoutMs)
+        val isPasswordField = res.optBoolean("isPassword", false)
+        val visualLabel = if (isPasswordField) "••••" else text.take(24)
         if (res.optBoolean("needNativeIme", false)) {
-            emitVisualFromAgentResult(session, "type", text.take(24), res)
+            emitVisualFromAgentResult(session, "type", visualLabel, res)
             val vw = res.optDouble("vw", session.width.toDouble()).coerceAtLeast(1.0)
             val vh = res.optDouble("vh", session.height.toDouble()).coerceAtLeast(1.0)
             dispatchNativeWebViewTap(
@@ -899,21 +907,20 @@ internal fun HeadlessBrowserEngine.typeImpl(spec: JSONObject): JSONObject {
                 dispatchNativeWebViewKeyEvent(session, parseBrowserKeyCombo("Enter"))
             }
             val verify = callAgentOp(session, "readEditableValue", targetArgs, timeoutMs = 2_000L)
-            val isPwd = res.optBoolean("isPassword", false)
             res.remove("needNativeIme")
             res.remove("isPassword")
             res.put("typed", true)
                 .put("nativeIme", imeOk)
                 .put("slowly", slowly)
                 .put("valueLength", verify.optInt("valueLength", 0))
-            if (!isPwd) res.put("value", verify.optString("value", ""))
+            if (!isPasswordField) res.put("value", verify.optString("value", ""))
         } else if (res.optBoolean("typed", false)) {
-            emitVisualFromAgentResult(session, "type", text.take(24), res)
+            emitVisualFromAgentResult(session, "type", visualLabel, res)
         }
 
         val typedOk = res.optBoolean("typed", false)
         if (typedOk && submit) {
-            val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
+            val waitedNav = awaitPostActionNavigationIfStarted(session, beforePageNavSeq, waitMs)
             if (waitedNav) res.put("waitedForNavigation", true)
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
@@ -1002,6 +1009,7 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
         val beforeUrl = session.currentUrl
         val beforeTitle = session.title
         val beforeNavGen = session.navGeneration.get()
+        val beforePageNavSeq = session.pageNavSeq.get()
         val beforeDialogs = synchronized(session.dialogLog) { session.dialogLog.size }
         val beforeConsoleErr = countConsoleErrors(session)
         val beforeChildren = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
@@ -1020,7 +1028,7 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
             } else if (dispatchNativeWebViewKeyEvent(session, combo)) {
                 awaitSessionPause(session, 40L)
                 val delivered = callAgentOp(session, "checkNativeHit", timeoutMs = 1_500L).optBoolean("hit", false)
-                if (delivered || session.loading || session.navGeneration.get() > beforeNavGen) {
+                if (delivered || session.loading || session.pageNavSeq.get() > beforePageNavSeq || session.navGeneration.get() > beforeNavGen) {
                     res = JSONObject().apply {
                         put("pressed", true)
                         put("nativeKey", true)
@@ -1055,7 +1063,7 @@ internal fun HeadlessBrowserEngine.pressKeyImpl(spec: JSONObject): JSONObject {
         )
         val pressedOk = finalRes.optBoolean("pressed", false)
         if (pressedOk) {
-            val waitedNav = awaitPostActionNavigationIfStarted(session, beforeNavGen, waitMs)
+            val waitedNav = awaitPostActionNavigationIfStarted(session, beforePageNavSeq, waitMs)
             if (waitedNav) finalRes.put("waitedForNavigation", true)
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)

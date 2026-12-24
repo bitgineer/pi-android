@@ -27,6 +27,7 @@ import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -355,6 +356,7 @@ internal class BrowserSession(
     val supportsIsolatedWorld: Boolean,
     val supportsBinaryWebMessage: Boolean,
     val customEventChannel: String,
+    val runtimeGuardKey: String = "__g_${UUID.randomUUID().toString().replace("-", "").take(16)}",
     val isolatedWorld: JavaScriptExecutionWorld?,
     val isolatedReplyProxy: AtomicReference<JavaScriptReplyProxy?> = AtomicReference(null),
     val isolatedWorldReadyLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
@@ -368,6 +370,7 @@ internal class BrowserSession(
     val openedChildSessionIds: ArrayDeque<String> = ArrayDeque(16),
     val visitedOrigins: LinkedHashSet<String> = LinkedHashSet(),
     val extraHeaders: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+    val appliedCustomHeaders: MutableSet<Pair<String, String>> = LinkedHashSet(),
     val activeBlobStreams: ConcurrentHashMap<String, ActiveBlobStream> = ConcurrentHashMap(),
     val recentActionFingerprints: ArrayDeque<String> = ArrayDeque(8),
     val networkReqSeq: AtomicLong = AtomicLong(0L),
@@ -375,6 +378,7 @@ internal class BrowserSession(
     val opLock: ReentrantLock = ReentrantLock(),
     val readerLock: Any = Any(),
     val navGeneration: AtomicLong = AtomicLong(0L),
+    val pageNavSeq: AtomicLong = AtomicLong(0L),
     val activeNav: AtomicReference<NavWaiter?> = AtomicReference(null),
     val pendingDownloadLatch: AtomicReference<CountDownLatch?> = AtomicReference(null),
     val pendingDownloadTarget: AtomicReference<PendingDownloadTarget?> = AtomicReference(null),
@@ -459,6 +463,17 @@ internal class BrowserSession(
     }
 
     fun cookieManager(): CookieManager = profile?.cookieManager ?: CookieManager.getInstance()
+
+    /**
+     * Chromium's `addWebMessageListener(..., setOf("*"))` only injects the JS bridge object on
+     * standard `http://`/`https://` origins (opaque origins such as `data:` and `about:blank`
+     * never receive the listener). Checking this prevents 6s–20s async timeouts on inline HTML.
+     */
+    fun supportsWebMessageForCurrentOrigin(): Boolean {
+        if (!supportsWebMessageListener) return false
+        val u = currentUrl
+        return u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+    }
 
     fun recordActionFingerprint(fp: String): Int = synchronized(recentActionFingerprints) {
         if (recentActionFingerprints.size >= 6) recentActionFingerprints.removeFirst()

@@ -449,6 +449,38 @@ class BrowserUiModelsTest {
         assertEquals("136", extractChromeMajorVersion(null))
         assertEquals("136.0.0.0", extractChromeFullVersion("Mozilla/5.0"))
     }
+
+    @Test
+    fun computeBrowserSnapshotDiff_handlesEmptyTreesAndResetsContextAfterTopLevelItem() {
+        // Whitespace-only difference between two empty trees must never crash Myers diff (maxD == 0).
+        val emptyDiff = computeBrowserSnapshotDiff("   \n\n  ", "")
+        assertFalse(emptyDiff.changed)
+        assertEquals(0, emptyDiff.addedCount)
+        assertEquals(0, emptyDiff.removedCount)
+
+        // Crossing an unchanged top-level item after a group must reset group context.
+        val before = """
+            [row "Row 1"]
+              e1 button "Edit"
+            e2 button "Global Save"
+            [row "Row 1"]
+              e3 button "Old"
+        """.trimIndent()
+        val after = """
+            [row "Row 1"]
+              e1 button "Edit Updated"
+            e2 button "Global Save"
+            [row "Row 1"]
+              e3 button "New"
+        """.trimIndent()
+        val diff = computeBrowserSnapshotDiff(before, after)
+        assertTrue(diff.changed)
+        assertEquals(2, diff.removedCount)
+        assertEquals(2, diff.addedCount)
+        // Context header must be re-emitted for the second [row "Row 1"] block after passing top-level e2.
+        val headerMatches = Regex("""  \[row "Row 1"]""").findAll(diff.diffText).count()
+        assertEquals(2, headerMatches)
+    }
 }
 
 

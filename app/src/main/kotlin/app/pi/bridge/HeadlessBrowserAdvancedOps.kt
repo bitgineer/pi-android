@@ -310,13 +310,17 @@ internal fun buildBrowserRuntimeInitScript(
     desktop: Boolean = true,
     eventChannel: String? = null,
     binary: Boolean = false,
+    guardKey: String? = null,
 ): String {
+    val effectiveGuardKey = guardKey?.takeIf { it.isNotBlank() }
+        ?: if (!eventChannel.isNullOrEmpty()) "__g_${UUID.randomUUID().toString().replace("-", "").take(16)}" else null
     val cfg = JSONObject().apply {
         put("bridgeName", bridgeName)
         put("secret", secret)
         put("stealth", stealth)
         put("desktop", desktop)
         if (!eventChannel.isNullOrEmpty()) put("eventChannel", eventChannel)
+        if (!effectiveGuardKey.isNullOrEmpty()) put("guardKey", effectiveGuardKey)
         put("binary", binary)
     }
     var body = BrowserScriptLoader.pageRuntimeBody()
@@ -583,7 +587,7 @@ internal fun HeadlessBrowserEngine.fillFormImpl(spec: JSONObject): JSONObject {
         val beforeConsoleErr = countConsoleErrors(session)
         val beforeTabs = synchronized(session.openedChildSessionIds) { session.openedChildSessionIds.size }
         val beforeDownloads = synchronized(session.downloads) { session.downloads.size }
-        val beforeNavGen = session.navGeneration.get()
+        val beforePageNavSeq = session.pageNavSeq.get()
 
         val raw = callAgentOp(
             session = session,
@@ -595,7 +599,7 @@ internal fun HeadlessBrowserEngine.fillFormImpl(spec: JSONObject): JSONObject {
         )
         emitVisualFromAgentResult(session, "type", "Fill ${raw.optInt("filledCount", 0)}", raw)
         if (submit && raw.optInt("filledCount", 0) > 0) {
-            awaitPostActionNavigationIfStarted(session, beforeNavGen, initialWaitMs = waitMs.coerceAtLeast(120L))
+            awaitPostActionNavigationIfStarted(session, beforePageNavSeq, initialWaitMs = waitMs.coerceAtLeast(120L))
         } else if (waitMs > 0L) {
             awaitSessionPause(session, waitMs)
         }

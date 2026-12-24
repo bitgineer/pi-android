@@ -220,7 +220,7 @@ internal fun buildBrowserIsolatedWorldInitScript(
 
 private fun HeadlessBrowserEngine.awaitIsolatedReplyProxy(
     session: BrowserSession,
-    maxWaitMs: Long = 120L,
+    maxWaitMs: Long = 400L,
 ): androidx.webkit.JavaScriptReplyProxy? {
     if (!session.supportsIsolatedWorld) return null
     session.isolatedReplyProxy.get()?.let { return it }
@@ -245,44 +245,57 @@ internal fun HeadlessBrowserEngine.evalInternalJsSync(
 ): String {
     requireBackgroundThread("evalInternalJsSync")
     if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return "null"
-    val proxy = awaitIsolatedReplyProxy(session)
-    if (proxy == null) return evalJsSync(session, script, timeoutMs)
-    val latch = CountDownLatch(1)
-    val out = AtomicReference("null")
-    val failed = AtomicBoolean(false)
-    mainHandler.post {
-        if (session.destroyed || session.renderProcessGone) {
-            latch.countDown()
-            return@post
-        }
-        runCatching {
-            proxy.executeJavaScript(
-                script,
-                object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
-                    override fun onResult(result: String?) {
-                        out.set(result ?: "null")
-                        latch.countDown()
-                    }
-
-                    override fun onError(error: JavaScriptExecutionException) {
-                        if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
-                            session.isolatedReplyProxy.compareAndSet(proxy, null)
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
+    for (attempt in 0..1) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (rem <= 0L || session.destroyed || session.renderProcessGone) return "null"
+        val proxy = awaitIsolatedReplyProxy(session, if (attempt == 0) 400L else 500L)
+        if (proxy == null) return evalJsSync(session, script, rem)
+        val latch = CountDownLatch(1)
+        val out = AtomicReference("null")
+        val failed = AtomicBoolean(false)
+        val frameDestroyed = AtomicBoolean(false)
+        mainHandler.post {
+            if (session.destroyed || session.renderProcessGone) {
+                latch.countDown()
+                return@post
+            }
+            runCatching {
+                proxy.executeJavaScript(
+                    script,
+                    object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                        override fun onResult(result: String?) {
+                            out.set(result ?: "null")
+                            latch.countDown()
                         }
-                        failed.set(true)
-                        latch.countDown()
-                    }
-                },
-            )
-        }.onFailure {
-            failed.set(true)
-            latch.countDown()
+
+                        override fun onError(error: JavaScriptExecutionException) {
+                            if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                frameDestroyed.set(true)
+                            }
+                            failed.set(true)
+                            latch.countDown()
+                        }
+                    },
+                )
+            }.onFailure {
+                failed.set(true)
+                latch.countDown()
+            }
         }
+        latch.await(rem, TimeUnit.MILLISECONDS)
+        if (!failed.get()) return out.get()
+        if (frameDestroyed.get() && attempt == 0 && !session.destroyed && !session.renderProcessGone) {
+            continue
+        }
+        if (!session.destroyed && !session.renderProcessGone) {
+            val fallbackRem = (deadlineMs - System.currentTimeMillis()).coerceIn(500L, 3_000L)
+            return evalJsSync(session, script, fallbackRem)
+        }
+        return "null"
     }
-    latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-    if (failed.get() && !session.destroyed && !session.renderProcessGone) {
-        return evalJsSync(session, script, timeoutMs.coerceAtMost(3_000L))
-    }
-    return out.get()
+    return "null"
 }
 
 internal fun HeadlessBrowserEngine.evalInternalJsFireAndForget(
@@ -361,6 +374,43 @@ internal fun HeadlessBrowserEngine.callAgentOp(
  * (`click`, `type`, `drag`, `wait`, `smartSettle`), returning the settled result via [MsgBridge]
  * with zero polling and zero `eval`/`new Function`.
  */
+private fun HeadlessBrowserEngine.callAgentOpAsyncViaPoll(
+    session: BrowserSession,
+    op: String,
+    args: JSONObject,
+    timeoutMs: Long,
+): JSONObject {
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
+    val token = "slot_${System.nanoTime()}"
+    val opQ = JSONObject.quote(op)
+    val tokQ = JSONObject.quote(token)
+    val argsJson = args.toString()
+    val startJs = "globalThis.__piAgent ? __piAgent.execAsyncSlot($tokQ, $opQ, $argsJson) : '__NO_AGENT__'"
+    var started = evalJsSync(session, startJs, timeoutMs.coerceAtMost(3_000L))
+    if (started == "\"__NO_AGENT__\"" || started == "__NO_AGENT__" || started == "null") {
+        val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsyncSlot($tokQ, $opQ, $argsJson) : '{}';\n})()"
+        started = evalJsSync(session, bootJs, timeoutMs.coerceAtMost(3_000L))
+    }
+    if (started != "\"__pi_slot_started__\"" && started != "__pi_slot_started__") {
+        return parseJson(started)
+    }
+    val pollJs = "globalThis.__piAgent ? __piAgent.pollAsyncSlot($tokQ) : '__pi_slot_missing__'"
+    while (System.currentTimeMillis() < deadlineMs && !session.destroyed && !session.renderProcessGone) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(100L)
+        val polled = evalJsSync(session, pollJs, rem.coerceAtMost(2_000L))
+        when (polled) {
+            "\"__pi_slot_pending__\"", "__pi_slot_pending__" -> {
+                if (!awaitSessionPause(session, 25L)) return JSONObject()
+            }
+            "\"__pi_slot_missing__\"", "__pi_slot_missing__", "null" -> {
+                return JSONObject().put("navigated", true)
+            }
+            else -> return parseJson(polled)
+        }
+    }
+    return JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
+}
+
 internal fun HeadlessBrowserEngine.callAgentOpAsync(
     session: BrowserSession,
     op: String,
@@ -369,17 +419,27 @@ internal fun HeadlessBrowserEngine.callAgentOpAsync(
 ): JSONObject {
     requireBackgroundThread("callAgentOpAsync:$op")
     if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return JSONObject()
-    if (!session.supportsWebMessageListener) {
-        return callAgentOp(session, op, args, timeoutMs)
+    if (!session.supportsWebMessageForCurrentOrigin()) {
+        return callAgentOpAsyncViaPoll(session, op, args, timeoutMs)
     }
-    val (token, latch, valueRef) = session.msgBridge.register()
+    val deadlineMs = System.currentTimeMillis() + timeoutMs
     val opQ = JSONObject.quote(op)
-    val tokQ = JSONObject.quote(token)
     val argsJson = args.toString()
-    val fastCall = "globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '__NO_AGENT__'"
-    val proxy = awaitIsolatedReplyProxy(session)
-    return try {
-        val dispatch: (String, Boolean) -> Unit = { js, allowBootRetry ->
+
+    for (attempt in 0..1) {
+        val rem = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (rem <= 0L || session.destroyed || session.renderProcessGone) break
+        val proxy = awaitIsolatedReplyProxy(session, if (attempt == 0) 400L else 500L)
+        // If isolated world is configured (WebMessageListener bound ONLY to isolated world) and proxy
+        // is still unavailable after waiting, fall back to promise-slot polling so we never hang!
+        if (session.supportsIsolatedWorld && proxy == null) {
+            return callAgentOpAsyncViaPoll(session, op, args, rem)
+        }
+        val (token, latch, valueRef) = session.msgBridge.register()
+        val tokQ = JSONObject.quote(token)
+        val fastCall = "globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '__NO_AGENT__'"
+        val frameDestroyed = AtomicBoolean(false)
+        try {
             mainHandler.post {
                 if (session.destroyed || session.renderProcessGone) {
                     latch.countDown()
@@ -388,7 +448,7 @@ internal fun HeadlessBrowserEngine.callAgentOpAsync(
                 val handleResult: (String?) -> Unit = { rv ->
                     when {
                         rv == "\"__pi_async_pending__\"" || rv == "__pi_async_pending__" -> Unit
-                        allowBootRetry && (rv == "\"__NO_AGENT__\"" || rv == "__NO_AGENT__" || rv == "null") -> {
+                        rv == "\"__NO_AGENT__\"" || rv == "__NO_AGENT__" || rv == "null" -> {
                             val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '{}';\n})()"
                             if (proxy != null) {
                                 runCatching {
@@ -402,6 +462,10 @@ internal fun HeadlessBrowserEngine.callAgentOpAsync(
                                                 }
                                             }
                                             override fun onError(e: JavaScriptExecutionException) {
+                                                if (e.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
+                                                    session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                                    frameDestroyed.set(true)
+                                                }
                                                 latch.countDown()
                                             }
                                         },
@@ -427,14 +491,17 @@ internal fun HeadlessBrowserEngine.callAgentOpAsync(
                 if (proxy != null) {
                     runCatching {
                         proxy.executeJavaScript(
-                            js,
+                            fastCall,
                             object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
                                 override fun onResult(result: String?) = handleResult(result)
                                 override fun onError(error: JavaScriptExecutionException) {
                                     if (error.errorType == JavaScriptExecutionException.ERROR_FRAME_DESTROYED) {
                                         session.isolatedReplyProxy.compareAndSet(proxy, null)
+                                        frameDestroyed.set(true)
+                                        latch.countDown()
+                                        return
                                     }
-                                    // Fallback to main world WebView evaluateJavascript.
+                                    // Non-navigation execution failure: relay via main world with CustomEvent fallback.
                                     val bootJs = "(() => {\n${buildResidentBootJs(session)}\nreturn globalThis.__piAgent ? __piAgent.execAsync($tokQ, $opQ, $argsJson) : '{}';\n})()"
                                     runCatching {
                                         session.webView.evaluateJavascript(bootJs) { r2 ->
@@ -450,21 +517,24 @@ internal fun HeadlessBrowserEngine.callAgentOpAsync(
                     }.onFailure { latch.countDown() }
                 } else {
                     runCatching {
-                        session.webView.evaluateJavascript(js) { rv -> handleResult(rv) }
+                        session.webView.evaluateJavascript(fastCall) { rv -> handleResult(rv) }
                     }.onFailure { latch.countDown() }
                 }
             }
+            val done = latch.await(rem, TimeUnit.MILLISECONDS)
+            if (frameDestroyed.get() && attempt == 0 && !session.destroyed && !session.renderProcessGone) {
+                continue
+            }
+            return if (!done) {
+                JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
+            } else {
+                parseJson(valueRef.get())
+            }
+        } finally {
+            session.msgBridge.remove(token)
         }
-        dispatch(fastCall, true)
-        val done = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        if (!done) {
-            JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
-        } else {
-            parseJson(valueRef.get())
-        }
-    } finally {
-        session.msgBridge.remove(token)
     }
+    return JSONObject().put("error", "浏览器操作执行超时（${timeoutMs}ms）。")
 }
 
 internal fun HeadlessBrowserEngine.callAgentOpFireAndForget(
@@ -1142,11 +1212,14 @@ internal fun HeadlessBrowserEngine.evalJsSync(session: BrowserSession, script: S
 internal fun HeadlessBrowserEngine.evalJsAsyncAware(session: BrowserSession, script: String, timeoutMs: Long): String {
     requireBackgroundThread("evalJsAsyncAware")
     if (timeoutMs <= 0L || session.destroyed || session.renderProcessGone) return "null"
-    if (!session.supportsWebMessageListener) {
+    if (!session.supportsWebMessageForCurrentOrigin()) {
         return evalJsSync(session, script, timeoutMs)
     }
-    val useEventChannel = session.supportsIsolatedWorld && session.isolatedReplyProxy.get() != null
-    val channel = if (useEventChannel) session.customEventChannel else null
+    val isolatedProxy = if (session.supportsIsolatedWorld) awaitIsolatedReplyProxy(session, 400L) else null
+    if (session.supportsIsolatedWorld && isolatedProxy == null) {
+        return evalJsSync(session, script, timeoutMs)
+    }
+    val channel = if (session.supportsIsolatedWorld) session.customEventChannel else null
     val (token, latch, valueRef) = session.msgBridge.register()
     val trimmedExpr = script.trimEnd().removeSuffix(";").trimEnd()
     val exprWrapper = buildCspSafeAsyncEvalWrapper(
