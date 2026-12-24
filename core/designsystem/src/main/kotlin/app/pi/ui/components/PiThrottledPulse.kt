@@ -27,11 +27,11 @@ import kotlinx.coroutines.isActive
  *  - the returned [State] is meant to be read only in the draw phase
  *    (`Canvas` draw lambda / `graphicsLayer` / `drawBehind`), so a value change
  *    redraws only that leaf node — it never recomposes parents/transcript;
- *  - but the state is written at most once per 33 ms bucket (~30 Hz) instead of
- *    every vsync, so those leaf redraws drop from ~120 fps to ~30 fps.
+ *  - but the state is written at most once per 50 ms bucket (~20 Hz) instead of
+ *    every vsync, so those leaf redraws drop from ~120 fps to ~20 fps.
  *
  * Driver choice: `withFrameNanos` quantisation (variant A of the design) rather than a
- * `delay(33)` + `repeatOnLifecycle(RESUMED)` ticker. `core:designsystem` does not depend
+ * `delay(50)` + `repeatOnLifecycle(RESUMED)` ticker. `core:designsystem` does not depend
  * on `lifecycle-runtime-compose` (only `:app` does; see `gradle/libs.versions.toml` and
  * the module build files), and no new dependency is added. Quantised `withFrameNanos`
  * needs no lifecycle dep and auto-pauses when there is no vsync at all
@@ -82,5 +82,5 @@ fun rememberThrottledPulseState(
     return state
 }
 
-/** State-write throttle: 33 ms buckets ≈ 30 fps, independent of the panel vsync rate. */
-private const val PULSE_BUCKET_MS = 33L
+/** State-write throttle: 50 ms buckets ≈ 20 fps, independent of the panel vsync rate. */
+private const val PULSE_BUCKET_MS = 50L
