@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-variant-only override for zh-rCN locales (see ../values/strings.xml). -->
+<resources>
+    <string name="app_name">Pi Dev</string>
+</resources>

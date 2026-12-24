@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-variant-only override (src/debug source set beats src/main values):
+     manifest android:label="@string/app_name" resolves to "Pi Dev" in debug
+     builds (app.pi.dev), while release keeps src/main "PI" (app.pi). -->
+<resources>
+    <string name="app_name">Pi Dev</string>
+</resources>

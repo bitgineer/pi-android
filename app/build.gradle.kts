@@ -84,6 +84,14 @@ android {
     }
 
     buildTypes {
+        // Side-by-side dev variant: debug builds install as app.pi.dev labelled
+        // "Pi Dev" (label via src/debug/res/values*/strings.xml app_name override;
+        // the manifest uses @string/app_name) so they can be installed next to the
+        // release app.pi without overwriting it. Release below is unchanged:
+        // defaultConfig applicationId stays "app.pi" with no suffix.
+        debug {
+            applicationIdSuffix = ".dev"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
