@@ -152,6 +152,7 @@ jobs:
               print(f"repinned {name}: seeded {old} from {url.rsplit('/', 1)[1]}")
           lock_path.write_text(json.dumps(lock, indent="\t") + "\n")
           PYEOF
+          sed -i 's#usr/lib/libtalloc\.so\.2\.5\.0#usr/lib/libtalloc.so.2.6.0#' tools/fetch-runtime.mjs
       - name: Assemble runtime (proot, Ubuntu, Node, rg/fd, pi)
         run: |
           sudo apt-get install -y -qq dpkg-dev xz-utils
