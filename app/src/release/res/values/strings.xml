@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release-variant override ON THIS BRANCH ONLY (fix/spinner-30fps-leaf):
+     release is the dev test variant here, so src/release app_name beats src/main
+     and the release APK installs as app.pi.dev labelled "Pi Dev" (mirrors the
+     src/debug override). Upstream release keeps src/main "PI" (app.pi). -->
+<resources>
+    <string name="app_name">Pi Dev</string>
+</resources>

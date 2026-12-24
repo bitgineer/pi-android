@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release-variant override ON THIS BRANCH ONLY (see ../values/strings.xml). -->
+<resources>
+    <string name="app_name">Pi Dev</string>
+</resources>

@@ -87,12 +87,17 @@ android {
         // Side-by-side dev variant: debug builds install as app.pi.dev labelled
         // "Pi Dev" (label via src/debug/res/values*/strings.xml app_name override;
         // the manifest uses @string/app_name) so they can be installed next to the
-        // release app.pi without overwriting it. Release below is unchanged:
-        // defaultConfig applicationId stays "app.pi" with no suffix.
+        // release app.pi without overwriting it.
+        // On THIS branch (fix/spinner-30fps-leaf) release is ALSO the dev test
+        // variant: release below carries applicationIdSuffix = ".dev" too, so the
+        // CI release APK (R8/minified like stock app.pi) installs side-by-side as
+        // app.pi.dev / "Pi Dev" (label via src/release/res/values*/strings.xml).
+        // Debug builds crash upstream (VerifyError); release is the testable path.
         debug {
             applicationIdSuffix = ".dev"
         }
         release {
+            applicationIdSuffix = ".dev"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

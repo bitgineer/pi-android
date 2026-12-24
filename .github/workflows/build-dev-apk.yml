@@ -13,7 +13,7 @@
 # over stock app.pi if the suffix is absent (debug signature differs from the
 # sideload release key, so `pm install -r` would fail signature check anyway).
 # To be committed as .github/workflows/build-dev-apk.yml in the fork/branch repo.
-name: Build dev APK (debug, targetSdk 36)
+name: Build dev APK (debug + release-dev, targetSdk 36)
 
 on:
   push:
@@ -168,10 +168,32 @@ jobs:
             -Pkotlin.incremental=true \
             --console=plain 2>&1 | tee /tmp/assemble-debug.log
       - name: List produced APK
-        run: ls -lh app/build/outputs/apk/debug/
+        run: ls -lhR app/build/outputs/apk/
       - uses: actions/upload-artifact@v4
         with:
           name: pi-dev-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      # Release-dev test variant: on this branch release also has
+      # applicationIdSuffix=".dev" + src/release "Pi Dev" label, so this is the
+      # R8/minified (like stock app.pi) side-by-side test APK. Task name and JVM
+      # args mirror upstream release.yml's `:app:assembleRelease` step.
+      - name: Assemble arm64 release APK (dev test variant, targetSdk 36)
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleRelease -Ppi.targetSdk=36 --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.parallel=true \
+            -Dorg.gradle.workers.max=4 \
+            -Pkotlin.daemon.jvmargs=-Xmx2g \
+            -Pkotlin.incremental=true \
+            --console=plain 2>&1 | tee /tmp/assemble-release.log
+      - name: List produced release APK
+        run: ls -lh app/build/outputs/apk/release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-dev-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
