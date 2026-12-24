@@ -696,6 +696,7 @@ internal object StudioMedia3Pipeline {
                             staticFadeInMs = 0L,
                             staticFadeOutMs = 0L,
                             transparentBackground = ir.videoClips.isNotEmpty(),
+                            fps = ir.fps,
                         ),
                     )
                 }
